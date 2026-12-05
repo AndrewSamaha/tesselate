@@ -1,7 +1,7 @@
 use clap::Parser;
 use std::{process::ExitCode, sync::Arc};
 use tesselate::{
-    cli::{execute, prepare_state_dir, print_json, Cli, Command},
+    cli::{execute, prepare_state_dir, print_json, run_feature, Cli, Command},
     coordination::{application::Application, Coordination},
     core::SessionAuthenticator,
     mcp::serve_coordinator,
@@ -23,6 +23,12 @@ async fn main() -> ExitCode {
     {
         return match tesselate::status::run(&state_dir, *watch, *interval_ms, *all) {
             Ok(()) => ExitCode::SUCCESS,
+            Err(error) => report(error),
+        };
+    }
+    if let Command::Feature { action, request } = &cli.command {
+        return match run_feature(&state_dir, cli.credential_file.as_deref(), *action, request.as_deref()) {
+            Ok(status) => ExitCode::from(status.code().unwrap_or(2) as u8),
             Err(error) => report(error),
         };
     }

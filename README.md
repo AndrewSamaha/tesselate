@@ -366,6 +366,62 @@ services in task worktrees. Bitwars' configured ignored files are copied into
 the integration checkout only after approval; absent optional files are skipped.
 No automatic push, PR creation, or merge into local `main`.
 
+## Freehand integration
+
+Freehand is a driver and worker harness for **custom workflow graphs**. Start a
+new Freehand session in a Git repository and ask it to design a Tesselate team
+for the feature you agree on. It defines each role, brief, dependency, and
+decision owner, then drives the graph. Presets are optional starting points.
+
+Build Tesselate, then install into `~/.freehand/skills` (or `FREEHAND_HOME`):
+
+```sh
+cargo build --bin tesselate
+./target/debug/tesselate install freehand
+```
+
+Requires Freehand 0.1.2 or compatible and Node.js 22.18+ on `PATH`. The driver
+command and Freehand workers use the same Tesselate state as OMP by default
+(`~/Development/.tesselate`), but each run resumes in the harness it started
+with. Workers are separate `freehand -p --json` sessions in isolated Git
+checkouts using your Freehand model settings unless overridden in the graph.
+Advisors and reviewers are told to use the shell only to inspect evidence;
+this is role guidance, not an OS sandbox. No OMP process or MCP daemon is needed.
+
+In a new Freehand conversation, say **“Use Tesselate to design a team for this
+spec”** or use `/tesselate-workflow`. It will show you the exact base, graph,
+and validation command before launching workers. Graphs can pause for new
+assignments, driver-owned decisions, or human choices. Reviewed output is
+integrated and validated on its own branch; nothing is pushed or merged into
+`main`. See the [Freehand skill](freehand/SKILL.md) for the graph and checkpoint
+contracts.
+
+The shell interface is available separately. From the repository, use
+`tesselate feature templates` or `tesselate feature status`; pass `--request -`
+with JSON on stdin to target a run or make a graph change. For example:
+
+```sh
+tesselate feature status --request - <<'JSON'
+{"repo":"/absolute/path/to/repository"}
+JSON
+```
+
+For `start`, `resume`, and `continue`, an `awaiting_input` response contains
+prompt IDs and the questions to show the person. Supply their answers in
+`answers` as a map of prompt ID to exact response. Replay `start` if no run
+exists yet; if a checkpoint returns a `run_id`, use `resume` for the answer.
+`continue` is for an append-only graph batch or a driver-owned decision. It
+saves either before executing the next stage, so after an interruption use
+`resume` instead of reappending it. Run `tesselate uninstall freehand` to remove
+unmodified installation files while keeping your state and runs.
+
+To exercise the integration without contacting a model provider:
+
+```sh
+cargo build --bin tesselate
+python3 freehand/smoke.py
+```
+
 ## Live status
 
 Watch active OMP-coordinated runs, grouped by `run_id`, with one line per agent:

@@ -258,6 +258,7 @@ impl Coordination for PersistedCoordination {
             .map_err(internal)
     }
     unused_methods! {
+        repair_task(ctx: &SessionContext, request: RepairTask, key: IdempotencyKey) -> CoreResult<Mutation<RepairResult>>;
         list_repositories(ctx: &SessionContext, project: ProjectId, page: PageRequest) -> CoreResult<Page<Repository>>;
         list_agents(ctx: &SessionContext, project: ProjectId, page: PageRequest) -> CoreResult<Page<Agent>>;
         available_work(ctx: &SessionContext, project: ProjectId, page: PageRequest) -> CoreResult<Page<Task>>;

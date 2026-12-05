@@ -56,6 +56,7 @@ impl Cli {
             Command::Install { .. }
                 | Command::Uninstall { .. }
                 | Command::Status { .. }
+                | Command::Feature { .. }
                 | Command::Project {
                     action: ProjectAction::Ensure { .. } | ProjectAction::Provision { .. }
                 }
@@ -70,11 +71,19 @@ impl Cli {
 pub enum Command {
     Install {
         #[command(subcommand)]
-        action: OmpAction,
+        action: HarnessAction,
     },
     Uninstall {
         #[command(subcommand)]
-        action: OmpAction,
+        action: HarnessAction,
+    },
+    /// Drive custom workflow graphs with Freehand workers.
+    Feature {
+        #[arg(value_enum)]
+        action: GraphAction,
+        /// Read a JSON request from this file (use - for stdin).
+        #[arg(long)]
+        request: Option<PathBuf>,
     },
     Credential {
         #[command(subcommand)]
@@ -124,8 +133,22 @@ pub enum Command {
 }
 
 #[derive(Debug, Subcommand)]
-pub enum OmpAction {
+pub enum HarnessAction {
     Omp,
+    Freehand,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum GraphAction {
+    Start,
+    Resume,
+    Continue,
+    Status,
+    Templates,
+}
+
+pub fn run_feature(state: &Path, credential: Option<&Path>, action: GraphAction, request: Option<&Path>) -> Result<std::process::ExitStatus, CliError> {
+    omp_install::freehand::run(state, credential, action, request)
 }
 
 #[derive(Debug, Subcommand)]
@@ -161,9 +184,16 @@ pub enum CredentialRole {
 
 #[derive(Debug, Subcommand)]
 pub enum ProjectAction {
+    #[command(hide = true)]
+    Settings {
+        #[arg(long)]
+        repo: PathBuf,
+    },
     Ensure {
         #[arg(long)]
         repo: PathBuf,
+        #[arg(long, hide = true)]
+        workspace_root: Option<PathBuf>,
     },
     /// Configure ignored local files copied only to OMP integration worktrees.
     Provision {
@@ -316,16 +346,18 @@ pub fn execute(
     command: Command,
 ) -> Result<Value, CliError> {
     match command {
-        Command::Status { .. } => Err(CoreError::Internal(
-            "status is handled before the coordinator CLI dispatcher".into(),
+        Command::Status { .. } | Command::Feature { .. } => Err(CoreError::Internal(
+            "bridge commands are handled before the coordinator CLI dispatcher".into(),
         )
         .into()),
         Command::Install {
-            action: OmpAction::Omp,
+            action: HarnessAction::Omp,
         } => omp_install::install(app, state_dir, credential_file),
         Command::Uninstall {
-            action: OmpAction::Omp,
+            action: HarnessAction::Omp,
         } => omp_install::uninstall(state_dir),
+        Command::Install { action: HarnessAction::Freehand } => omp_install::freehand::install(app, state_dir, credential_file),
+        Command::Uninstall { action: HarnessAction::Freehand } => omp_install::freehand::uninstall(state_dir),
         Command::Credential { action } => match action {
             CredentialAction::Bootstrap { actor_name } => {
                 let bootstrap_secret = app.prepare_bootstrap()?;
@@ -365,6 +397,16 @@ pub fn execute(
             }
         },
         Command::Project { action } => match action {
+            ProjectAction::Settings { repo } => {
+                let path = repo.join(".tesselate.toml");
+                if !fs::symlink_metadata(&path)?.file_type().is_file() {
+                    return Err(CoreError::Invalid("expected a regular .tesselate.toml file".into()).into());
+                }
+                let settings = fs::read_to_string(path)?.parse::<toml::Table>()
+                    .map_err(|error| CoreError::Invalid(error.to_string()))?;
+                to_value(settings)
+            }
+
             ProjectAction::Register {
                 config,
                 idempotency_key,
@@ -379,8 +421,11 @@ pub fn execute(
                     IdempotencyKey(idempotency_key),
                 )?)
             }
-            ProjectAction::Ensure { repo } => {
-                ensure_project(app, state_dir, credential_file, &repo)
+            ProjectAction::Ensure { repo, workspace_root } => {
+                match workspace_root {
+                    Some(root) => omp_install::ensure_project_with_workspace(app, state_dir, credential_file, &repo, &fs::canonicalize(root)?),
+                    None => ensure_project(app, state_dir, credential_file, &repo),
+                }
             }
             ProjectAction::Provision { repo, copy, replace } => {
                 omp_install::provision_project(app, state_dir, credential_file, &repo, &copy, replace)

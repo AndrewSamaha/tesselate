@@ -1,4 +1,7 @@
 //! User-scoped OMP installation and default per-repository registration.
+#[path = "freehand_install.rs"]
+pub(super) mod freehand;
+
 use super::{credential_response, supervisor_context, CliError};
 use crate::{
     config::parse_project_config,
@@ -370,7 +373,7 @@ pub(super) fn ensure_project(app: &Application, state: &Path, credential: Option
     ensure_project_with_workspace(app, state, credential, repo, &workspace)
 }
 
-fn ensure_project_with_workspace(app: &Application, state: &Path, credential: Option<&Path>, repo: &Path, workspace: &Path) -> Result<Value, CliError> {
+pub(super) fn ensure_project_with_workspace(app: &Application, state: &Path, credential: Option<&Path>, repo: &Path, workspace: &Path) -> Result<Value, CliError> {
     if !repo.is_absolute() { return Err(CoreError::Invalid("--repo must be an absolute path".into()).into()); }
     let directory = fs::canonicalize(repo)?;
     if !directory.is_dir() { return Err(CoreError::Invalid("--repo must be a directory".into()).into()); }
