@@ -18,8 +18,10 @@ use std::{
 use uuid::Uuid;
 
 const EXTENSION: &str = include_str!("../omp/tesselate.ts");
+const WORKFLOW_MODULE: &str = include_str!("../omp/workflow.ts");
 const SKILL: &str = include_str!("../omp/skills/tesselate-feature/SKILL.md");
 const MANIFEST: &str = "omp-install.json";
+const LEGACY_ASSET_COUNT: usize = 3;
 
 #[derive(Serialize, Deserialize)]
 struct BridgeConfig {
@@ -90,8 +92,13 @@ fn agent_dir() -> Result<PathBuf, CliError> {
     }
 }
 
-fn targets(agent: &Path) -> [PathBuf; 3] {
-    [agent.join("extensions/tesselate.ts"), agent.join("skills/tesselate-feature/SKILL.md"), agent.join("extensions/tesselate.config.json")]
+fn targets(agent: &Path) -> [PathBuf; 4] {
+    [
+        agent.join("extensions/tesselate.ts"),
+        agent.join("skills/tesselate-feature/SKILL.md"),
+        agent.join("extensions/tesselate.config.json"),
+        agent.join("extensions/workflow.ts"),
+    ]
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -154,10 +161,15 @@ fn create_directory(path: &Path) -> Result<(), CliError> {
     }
 }
 
-fn verify_ownership(manifest: Option<&Manifest>, agent: &Path, paths: &[PathBuf; 3]) -> Result<(), CliError> {
+fn manifest_matches(manifest: &Manifest, agent: &Path, paths: &[PathBuf]) -> bool {
+    manifest.agent_dir == agent
+        && [LEGACY_ASSET_COUNT, paths.len()].contains(&manifest.files.len())
+        && manifest.files.iter().zip(paths).all(|(owned, path)| owned.path == *path)
+}
+
+fn verify_ownership(manifest: Option<&Manifest>, agent: &Path, paths: &[PathBuf]) -> Result<(), CliError> {
     if let Some(manifest) = manifest {
-        if manifest.agent_dir != agent || manifest.files.len() != paths.len()
-            || manifest.files.iter().zip(paths).any(|(owned, path)| owned.path != *path) {
+        if !manifest_matches(manifest, agent, paths) {
             return Err(CoreError::Invalid("OMP installation manifest belongs to a different profile or has unexpected paths".into()).into());
         }
     }
@@ -275,7 +287,7 @@ pub(super) fn install(app: &Application, state: &Path, credential: Option<&Path>
 fn install_with_agent(app: &Application, state: &Path, credential: Option<&Path>, agent: &Path, workspace: &Path, binary: &Path) -> Result<Value, CliError> {
     let paths = targets(agent);
     let prior = read_manifest(state)?;
-    verify_ownership(prior.as_ref(), &agent, &paths)?;
+    verify_ownership(prior.as_ref(), agent, &paths)?;
     let workspace = workspace.to_owned();
     let selected = select_credential(app, state, credential, prior.as_ref())?;
     let config = BridgeConfig {
@@ -284,7 +296,8 @@ fn install_with_agent(app: &Application, state: &Path, credential: Option<&Path>
         workspace_root: workspace,
         supervisor_credential_file: selected.clone(),
     };
-    let contents = [EXTENSION.as_bytes().to_vec(), SKILL.as_bytes().to_vec(), serde_json::to_vec_pretty(&config)?];
+    let config = serde_json::to_vec_pretty(&config)?;
+    let contents = [EXTENSION.as_bytes(), SKILL.as_bytes(), config.as_slice(), WORKFLOW_MODULE.as_bytes()];
     let manifest = Manifest {
         agent_dir: agent.to_owned(), credential_file: selected,
         files: paths.iter().zip(&contents).enumerate().map(|(index, (path, bytes))| {
@@ -302,10 +315,11 @@ fn install_with_agent(app: &Application, state: &Path, credential: Option<&Path>
     } else {
         atomic_private_file(&state.join(MANIFEST), &serde_json::to_vec_pretty(&manifest)?)?;
     }
-    for (index, (path, content)) in paths.iter().zip(contents.iter()).enumerate() {
+    // Publish the companion module before the extension that imports it.
+    for (index, (path, content)) in paths.iter().zip(contents.iter()).enumerate().rev() {
         create_directory(path.parent().expect("OMP asset has parent"))?;
         match existing_file(path)? {
-            Some(bytes) if bytes == *content => {}
+            Some(bytes) if bytes.as_slice() == *content => {}
             Some(bytes) => {
                 let owned = &manifest.files[index];
                 if owned.previous_sha256.as_deref() != Some(digest(&bytes).as_str()) {
@@ -335,8 +349,7 @@ pub(super) fn uninstall(state: &Path) -> Result<Value, CliError> {
 fn uninstall_with_agent(state: &Path, agent: &Path) -> Result<Value, CliError> {
     let Some(manifest) = read_manifest(state)? else { return Ok(json!({"uninstalled": false, "preserved_modified": []})); };
     let paths = targets(agent);
-    if manifest.agent_dir != agent || manifest.files.len() != paths.len()
-        || manifest.files.iter().zip(&paths).any(|(owned, path)| owned.path != *path) {
+    if !manifest_matches(&manifest, agent, &paths) {
         return Err(CoreError::Invalid("OMP installation belongs to another profile or manifest paths changed".into()).into());
     }
     let mut preserved = Vec::new();
@@ -379,7 +392,9 @@ fn ensure_project_with_workspace(app: &Application, state: &Path, credential: Op
             loop {
                 let repos = app.list_repositories(&ctx, project.id, PageRequest { limit: 500, after: repo_next.map(EventCursor) })?;
                 if let Some(found) = repos.items.iter().find(|entry| entry.canonical_path == path) {
-                    return Ok(json!({"project_id": project.id, "repository_id": found.id, "canonical_path": path}));
+                    let minimum = app.project_min_independent_reviewers(project.id)?;
+                    return Ok(json!({"project_id": project.id, "repository_id": found.id, "canonical_path": path,
+                        "min_independent_reviewers": minimum}));
                 }
                 repo_next = repos.next_cursor;
                 if repo_next.is_none() { break; }
@@ -405,11 +420,13 @@ fn ensure_project_with_workspace(app: &Application, state: &Path, credential: Op
             return Err(CoreError::Invalid(format!("existing project configuration {} differs from generated default", config_path.display())).into());
         }
     } else { private_file(&config_path, config.as_bytes())?; }
+    let minimum = validated.review_policy.min_independent_reviewers;
     let registered = app.register_project(&ctx, validated, &config_path, IdempotencyKey(format!("project.ensure:{hash}")))?;
     let repos = app.list_repositories(&ctx, registered.value.id, PageRequest { limit: 10, after: None })?;
     let found = repos.items.into_iter().find(|item| item.canonical_path == path)
         .ok_or_else(|| CoreError::Internal("registered repository was not found".into()))?;
-    Ok(json!({"project_id": registered.value.id, "repository_id": found.id, "canonical_path": path}))
+    Ok(json!({"project_id": registered.value.id, "repository_id": found.id, "canonical_path": path,
+        "min_independent_reviewers": minimum}))
 }
 pub(super) fn provision_project(app: &Application, state: &Path, credential: Option<&Path>, repo: &Path, copy: &[PathBuf], replace: bool) -> Result<Value, CliError> {
     let workspace = fs::canonicalize(configured_workspace_root(state)?)?;
@@ -528,6 +545,7 @@ mod tests {
         assert!(!paths[0].exists());
         assert_eq!(fs::read_to_string(&paths[1]).unwrap(), "edited by user");
         assert!(!paths[2].exists());
+        assert!(!paths[3].exists());
         assert!(!state.join(MANIFEST).exists());
     }
 
@@ -543,11 +561,37 @@ mod tests {
         let second = install_with_agent(&app, &state, Some(&credential), &agent, &workspace, &binary).unwrap();
         assert_eq!(first, second);
         let manifest = read_manifest(&state).unwrap().unwrap();
-        assert_eq!(manifest.files.len(), 3);
         let paths = targets(&agent);
+        assert_eq!(manifest.files.len(), paths.len());
+        assert_eq!(paths[3], agent.join("extensions/workflow.ts"));
+        assert_eq!(fs::read(&paths[3]).unwrap().as_slice(), WORKFLOW_MODULE.as_bytes());
         fs::write(&paths[0], "user extension edit").unwrap();
         assert!(install_with_agent(&app, &state, Some(&credential), &agent, &workspace, &binary).is_err());
         assert_eq!(fs::read_to_string(&paths[0]).unwrap(), "user extension edit");
+    }
+
+    #[test]
+    fn legacy_install_adds_the_module_without_adopting_an_unowned_file() {
+        let fixture = Fixture::new();
+        let (app, state, credential) = fixture.app();
+        let agent = fixture.0.join("agent");
+        let workspace = fixture.0.join("Development");
+        fs::create_dir_all(&workspace).unwrap();
+        let binary = env::current_exe().unwrap();
+        install_with_agent(&app, &state, Some(&credential), &agent, &workspace, &binary).unwrap();
+        let mut legacy = read_manifest(&state).unwrap().unwrap();
+        legacy.files.truncate(LEGACY_ASSET_COUNT);
+        atomic_private_file(&state.join(MANIFEST), &serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let module = agent.join("extensions/workflow.ts");
+        fs::write(&module, "unowned").unwrap();
+        assert!(install_with_agent(&app, &state, Some(&credential), &agent, &workspace, &binary).is_err());
+        assert_eq!(fs::read_to_string(&module).unwrap(), "unowned");
+        fs::remove_file(&module).unwrap();
+
+        install_with_agent(&app, &state, Some(&credential), &agent, &workspace, &binary).unwrap();
+        assert_eq!(fs::read(&module).unwrap().as_slice(), WORKFLOW_MODULE.as_bytes());
+        uninstall_with_agent(&state, &agent).unwrap();
+        assert!(!module.exists());
     }
 
     #[test]

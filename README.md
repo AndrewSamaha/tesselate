@@ -280,6 +280,41 @@ The per-candidate reviewer count cannot be below the project's minimum.
 Comparison requires two assignment slots, exactly one comparison reviewer,
 and human approval.
 
+### Driver-authored workflows
+
+Ask the driving agent to use a custom roster, start from `standard@1` or
+`compare@1`, or inspect and customize a saved template. The unversioned
+`standard` and `compare` presets above retain their guided UX and comparison
+flows. Use `/feature --workflow split-feature@2 <goal>` to select a particular
+saved revision, or set `default_workflow = "split-feature@2"` in
+`.tesselate.toml`. An unversioned custom name selects its latest revision.
+
+For an ad hoc run, the driver sends `workflow_graph` (a JSON string) to
+`tesselate_feature_start`. A format-1 graph names assignments by ID. Every
+assignment has a `role` and `brief` and may specify a `model`.
+
+| Assignment kind | Relationships and result |
+| --- | --- |
+| `advisory` | Read-only worker; optional `after` inputs; returns evidence. |
+| `code` | Isolated implementation; optional `after` inputs and `base` commit-producing assignment. `combine` names two or more contributions whose exact tips the integrator must merge. |
+| `review` | Independent reviewer of the code assignment named by `subject`. Include at least two and meet any higher project minimum. |
+| `choose` | Selects one of `alternatives`, all advisory results or all reviewed commits. `owner` is `driver`, `worker`, or `human`; optional `after` inputs supply additional evidence. Commit alternatives must pass the approved validation command in isolated checkouts before selection. |
+
+Set `output` to the code or choice assignment whose reviewed commit should
+advance the integration branch. Omit it to get results back without integrating;
+the driver can then append another batch or set the output. The run snapshots
+the graph and selected revision, so `/feature resume` never reloads a template.
+Custom role labels do not grant credentials or bypass approvals.
+
+The driver uses `tesselate_feature_workflow` to `list`, `inspect`, `save`,
+`revise`, or `continue`. `continue` takes the run ID and either an append-only
+format-1 graph batch or the pending driver's `decision` and `reason`. `save`
+publishes revision 1; `revise` takes the exact latest revision and publishes the
+next one. Both take a graph or a run ID. Revisions are ordinary Git-trackable
+files under `.tesselate/workflows/<name>/<revision>.json`; publish does not
+commit them or change the repo default. Commit those files before starting
+from the checkout, or use an ad hoc graph without writing any template files.
+
 ### Provisioning and validation
 
 To opt into copying ignored local files for a repository, configure an

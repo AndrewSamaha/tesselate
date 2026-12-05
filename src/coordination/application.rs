@@ -169,6 +169,11 @@ impl Application {
         &self.db
     }
 
+    pub(crate) fn project_min_independent_reviewers(&self, project: ProjectId) -> CoreResult<u32> {
+        let policies = ProjectPolicies { db: self.db.clone() };
+        Ok(policies.project_config(project)?.review_policy.min_independent_reviewers)
+    }
+
     pub fn sessions(&self) -> &SessionManager {
         &self.sessions
     }

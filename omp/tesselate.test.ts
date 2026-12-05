@@ -120,13 +120,15 @@ const fs=require('node:fs'),cp=require('node:child_process'),path=require('node:
 const a=process.argv.slice(2),cwd=a[a.indexOf('--cwd')+1],prompt=a[a.length-1];
 const role=prompt.startsWith('Independent planner')?'planner':prompt.startsWith('Select a Tesselate plan')?'plan selector':
   prompt.startsWith('Independent UI/UX designer')?'UX designer':prompt.startsWith('Reconcile Tesselate architecture')?'design reconciler':
-  prompt.startsWith('Compare alternate')?'comparison':prompt.startsWith('Independent reviewer')?'reviewer':'coder';
+  prompt.startsWith('Compare alternate')?'comparison':prompt.startsWith('Independent reviewer')?'reviewer':
+  prompt.startsWith('Advisory assignment')?'advisory':'coder';
 const session=a[a.indexOf('--session-dir')+1];
 const slot=path.basename(session).match(/^session-candidate-([ab])-/)?.[1];
 const start=cp.execFileSync('git',['-C',cwd,'rev-parse','HEAD'],{encoding:'utf8'}).trim();
 const brief=prompt.split('\n').find(line=>line.startsWith('Agreed UX brief: '))?.slice('Agreed UX brief: '.length);
 fs.appendFileSync(path.join(process.env.FIXTURE_STATE,'worker-launches.jsonl'),JSON.stringify({role,cwd,slot,start,brief,readOnly:a.includes('--tools=read,grep,glob'),workerEnv:process.env.TESSELATE_WORKER,model:a[a.indexOf('--model')+1]})+'\n');
 const round = Number(prompt.match(/round (\d+)/)?.[1] ?? 1);
+const custom = process.env.FIXTURE_CUSTOM_WORKFLOW==='1';
 if(role==='planner') {
   const proposal=prompt.match(/^Independent planner ([AB])/)[1];
   if(proposal==='B' && process.env.FIXTURE_BAD_PLANNER==='1') {
@@ -152,17 +154,34 @@ if(role==='planner') {
     {status:'ready',recommendation:'B',reason:'Plan B directly verifies the acceptance criterion.',
       ux:{flow:['Submit the action'],states:[checklist?'Keep existing feedback':'Show success only after acceptance'],verification:['Observe feedback after submitting']}};
   process.stdout.write(JSON.stringify(decision)+'\n');
+} else if(role==='advisory') {
+  const contract = prompt.startsWith('Advisory assignment scout ') && prompt.includes('Read the contract');
+  const compatibility = prompt.startsWith('Advisory assignment check ') && prompt.includes('Inspect current behavior');
+  if (!contract && !compatibility) throw Error('Advisory assignment needs its graph brief.');
+  process.stdout.write(JSON.stringify({summary:contract?'Use feature.txt as the acceptance artifact.':'Keep the original README unchanged.'})+'\n');
 } else if(role==='coder') {
-  if(!prompt.includes('Supervisor-selected implementation plan: {"approach":"Proposal B"')||prompt.includes('Proposal A')) {
+  if(custom && !prompt.startsWith('Implement Tesselate task')) throw Error('Expected a coder assignment.');
+  if(!custom && (!prompt.includes('Supervisor-selected implementation plan: {"approach":"Proposal B"')||prompt.includes('Proposal A'))) {
     throw Error('Expected only the selected proposal in the coder brief.');
   }
-  fs.writeFileSync(path.join(cwd,'feature.txt'),round===1?'implemented in task worktree\n':'feature.txt is committed (review correction)\n');
+  if (custom && prompt.includes('Your assignment (Integrator)')) {
+    const tips = prompt.match(/integrate the exact contribution commits ([0-9a-f]+), ([0-9a-f]+)/)?.slice(1);
+    if (!tips || tips.length !== 2) throw Error('Integrator needs the two captured contribution commits.');
+    for (const tip of tips) cp.execFileSync('git',['-C',cwd,'-c','user.name=Fixture Integrator','-c','user.email=integrator@example.invalid','merge','--no-ff','--no-edit',tip]);
+    process.stdout.write('Merged both contributions.\n');
+    process.exit(0);
+  }
+  if (custom && (!prompt.includes('Use feature.txt as the acceptance artifact.') || prompt.includes('Keep the original README unchanged.'))) {
+    throw Error('Implementer must see only the selected plan.');
+  }
+  const file = custom && prompt.includes('Your assignment (Notes implementer)') ? 'notes.txt' : 'feature.txt';
+  fs.writeFileSync(path.join(cwd,file),round===1?'implemented in task worktree\n':'feature.txt is committed (review correction)\n');
   if(slot) fs.appendFileSync(path.join(cwd,'feature.txt'),'Candidate '+slot+'\n');
   if(slot==='a' && process.env.FIXTURE_REJECT_CANDIDATE_A==='1') {
     fs.appendFileSync(path.join(cwd,'README.md'),'Out-of-scope candidate change\n');
     cp.execFileSync('git',['-C',cwd,'add','README.md']);
   }
-  cp.execFileSync('git',['-C',cwd,'add','feature.txt']);
+  cp.execFileSync('git',['-C',cwd,'add',file]);
   if(process.env.FIXTURE_TRACK_IGNORED==='1') {
     fs.writeFileSync(path.join(cwd,'.env'),'worker-dummy-not-the-source-secret\n');
     cp.execFileSync('git',['-C',cwd,'add','-f','.env']);
@@ -181,7 +200,7 @@ if(role==='planner') {
     process.stdout.write('Working...\nCodex error event: usage limit reached (code=usage_limit_reached)\n');
     process.exit(1);
   }
-  const review = slot!=='b' && round===1 && prompt.startsWith('Independent reviewer 1')
+  const review = !custom && slot!=='b' && round===1 && prompt.startsWith('Independent reviewer 1')
     ? {passed:false,summary:'Missing explicit acceptance text',findings:[{severity:'medium',location:'feature.txt:1',evidence:'Expected acceptance phrase absent',proposed_correction:'Include acceptance phrase'}]}
     : {passed:true,summary:'Reviewed committed change independently',findings:[]};
   process.stdout.write('Working...\n');
@@ -193,6 +212,16 @@ if(role==='planner') {
 function git(repo: string, ...args: string[]): string {
   return execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" }).trim();
 }
+
+function copyExtension(dir: string): string {
+  for (const name of ["tesselate.ts", "workflow.ts"]) copyFileSync(join(here, name), join(dir, name));
+  return join(dir, "tesselate.ts");
+}
+
+const fixtureZod = { object: () => ({}), string: () => ({ optional: () => ({}) }), enum: () => ({}) };
+
+type FeatureTool = (callId: string, params: Record<string, string>, signal: undefined, update: undefined, ctx: unknown) =>
+  Promise<{ content: Array<{ text: string }>; details?: unknown; isError?: boolean }>;
 
 type OmpMessageEnd = (event: { message: { role: "user" | "toolResult"; content: unknown; toolName?: string;
   toolCallId?: string; isError?: boolean; details?: unknown } }, ctx: unknown) => Promise<void>;
@@ -233,7 +262,7 @@ export async function runSmoke(trackIgnored = false, trailingReview = false, ret
     process.env.FIXTURE_REPO = repo; process.env.FIXTURE_STATE = state_dir;
     const supervisor_credential_file = join(state_dir, "supervisor.token");
     writeFileSync(supervisor_credential_file, "supervisor-token", { mode: 0o600 });
-    copyFileSync(join(here, "tesselate.ts"), join(ext, "tesselate.ts"));
+    const extPath = copyExtension(ext);
     writeFileSync(join(ext, "tesselate.config.json"), JSON.stringify({ binary, state_dir, workspace_root, supervisor_credential_file }), { mode: 0o600 });
     const canonicalRepo = realpathSync(repo);
     const policyDir = join(state_dir, "projects", createHash("sha256").update(canonicalRepo).digest("hex"));
@@ -241,10 +270,10 @@ export async function runSmoke(trackIgnored = false, trailingReview = false, ret
     writeFileSync(join(policyDir, "omp-provisioning.json"), JSON.stringify({
       version: 1, repository: canonicalRepo, integration: { copy: [".env", ".env.local", "packages/content/.revisions"] }
     }), { mode: 0o600 });
-    const extension = (await import(pathToFileURL(join(ext, "tesselate.ts")).href)).default;
+    const extension = (await import(pathToFileURL(extPath).href)).default;
     let inputHandler: ((event: { text: string; source: string }, ctx: unknown) => Promise<unknown>) | undefined;
     let messageEnd!: OmpMessageEnd;
-    let tool: { execute: (...args: unknown[]) => Promise<{ content: Array<{ text: string }>; details?: unknown }> } | undefined;
+    let tool: { name: string; execute: (...args: unknown[]) => Promise<{ content: Array<{ text: string }>; details?: unknown }> } | undefined;
     const messages: string[] = [];
     const notifications: string[] = [];
     const repairPrompts: string[] = [];
@@ -270,12 +299,12 @@ export async function runSmoke(trackIgnored = false, trailingReview = false, ret
         }
         throw new Error(`Unexpected resume selection: ${question}`);
       }, notify: (message: string) => { notifications.push(message); } };
-    const pi = { zod: { object: () => ({}), string: () => ({ optional: () => ({}) }) }, on: (event: string, handler: typeof inputHandler | OmpMessageEnd) => {
+    const pi = { zod: fixtureZod, on: (event: string, handler: typeof inputHandler | OmpMessageEnd) => {
       if (event === "input") inputHandler = handler as typeof inputHandler;
       if (event === "message_end") messageEnd = handler as OmpMessageEnd;
     },
       registerCommand: (name: string, definition: { handler: NonNullable<typeof featureCommand> }) => { if (name === "feature") featureCommand = definition.handler; },
-      registerTool: (definition: typeof tool) => { tool = definition; },
+      registerTool: (definition: NonNullable<typeof tool>) => { if (definition.name === "tesselate_feature_start") tool = definition; },
       sendUserMessage: (message: string) => { messages.push(message); } };
     // The test intentionally imports the installed extension by its runtime-selected user path.
     extension(pi as unknown as Parameters<typeof extension>[0]);
@@ -351,7 +380,7 @@ export async function runSmoke(trackIgnored = false, trailingReview = false, ret
     }
     notifications.length = 0;
     // A second interruption after role-token persistence replays issuance without the secret.
-    const { startFeature } = await import(pathToFileURL(join(ext, "tesselate.ts")).href);
+    const { startFeature } = await import(pathToFileURL(extPath).href);
     const config = { binary, state_dir, workspace_root, supervisor_credential_file };
     const spec = { goal: "Write feature.txt", acceptance_criteria: "feature.txt is committed", constraints: "", validation_command: "git diff --exit-code HEAD -- README.md", base_branch: "" };
     process.env.FIXTURE_FAIL_AFTER_CODER_ISSUE = "1";
@@ -542,9 +571,9 @@ command = "${rejectA ? "git status --short" : validation}"
     const base = git(repo, "rev-parse", "HEAD");
     const cli = (...args: string[]) => execFileSync(binary, ["--state-dir", state_dir, ...args], { encoding: "utf8" });
     const { credential_file } = JSON.parse(cli("credential", "bootstrap", "--actor-name", "test-supervisor"));
-    const extPath = join(root, "tesselate.ts");
-    copyFileSync(join(here, "tesselate.ts"), extPath);
+    const extPath = copyExtension(root);
     writeFileSync(join(root, "tesselate.config.json"), JSON.stringify({ binary, state_dir, workspace_root: root, supervisor_credential_file: credential_file }));
+    // Load the copied installation so the extension reads this fixture's adjacent config.
     const ext = (await import(pathToFileURL(extPath).href)).default;
     const ui = {
       input: async (question: string) => {
@@ -576,10 +605,10 @@ command = "${rejectA ? "git status --short" : validation}"
     const register = () => {
       let feature!: Feature, start!: Start;
       ext({
-        zod: { object: () => ({}), string: () => ({ optional: () => ({}) }) },
+        zod: fixtureZod,
         on: (event: string, handler: OmpMessageEnd) => { if (event === "message_end") messageEnd = handler; },
         registerCommand: (_: string, definition: { handler: Feature }) => { feature = definition.handler; },
-        registerTool: (definition: { execute: Start }) => { start = definition.execute; },
+        registerTool: (definition: { name: string; execute: Start }) => { if (definition.name === "tesselate_feature_start") start = definition.execute; },
         sendUserMessage: (message: string) => {
           if (/selected workflow "experiment"/.test(message)) return;
           assert.match(message, /Tesselate run .*: (done|paused)/);
@@ -661,6 +690,158 @@ command = "${rejectA ? "git status --short" : validation}"
     assert.match(status, /complete · selected B/);
     if (!rejectA) assert.match(status, /comparison\s+compare candidates A and B/);
     console.log(status.trimEnd());
+  } finally {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+export async function runWorkflowSmoke(binary: string): Promise<void> {
+  binary = resolve(binary);
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "tesselate-workflow-")));
+  const repo = join(root, "sample"), state_dir = join(root, "state"), bin = join(root, "bin");
+  const env = { PATH: `${bin}:${process.env.PATH}`, TESSELATE_WORKSPACE_ROOT: root, FIXTURE_STATE: state_dir, FIXTURE_CUSTOM_WORKFLOW: "1" };
+  const previous = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
+  Object.assign(process.env, env);
+  try {
+    mkdirSync(bin); mkdirSync(state_dir);
+    writeFileSync(join(bin, "omp"), fakeOmp, { mode: 0o755 });
+    execFileSync("git", ["init", "-q", "-b", "main", repo]);
+    writeFileSync(join(repo, "README.md"), "Original\n");
+    writeFileSync(join(repo, ".gitignore"), ".workmux-local/\n");
+    git(repo, "add", ".");
+    git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Base");
+    const cli = (...args: string[]) => execFileSync(binary, ["--state-dir", state_dir, ...args], { encoding: "utf8" });
+    const { credential_file } = JSON.parse(cli("credential", "bootstrap", "--actor-name", "test-supervisor"));
+    const call = (method: string, params: unknown) => JSON.parse(cli("--credential-file", credential_file, "call", method, "--params", JSON.stringify(params)));
+    const extPath = copyExtension(root);
+    writeFileSync(join(root, "tesselate.config.json"), JSON.stringify({ binary, state_dir, workspace_root: root, supervisor_credential_file: credential_file }));
+    // Load the copied installation so the extension reads this fixture's adjacent config.
+    const ext = (await import(pathToFileURL(extPath).href)).default;
+    const register = () => {
+      const tools = new Map<string, FeatureTool>();
+      ext({
+        zod: fixtureZod,
+        on: () => {},
+        registerCommand: () => {},
+        registerTool: ({ name, execute }: { name: string; execute: FeatureTool }) => { tools.set(name, execute); },
+        sendUserMessage: () => {},
+      } as unknown as Parameters<typeof ext>[0]);
+      return tools;
+    };
+    const validation = "git show HEAD:feature.txt";
+    const ui = {
+      input: async (question: string) => { throw new Error(`Unexpected input: ${question}`); },
+      select: async (question: string, choices: string[]) => {
+        if (choices.includes("main")) return "main";
+        if (question.startsWith("What UI/UX")) return choices.find(choice => choice.startsWith("No UX stage"));
+        throw new Error(`Unexpected selection: ${question}`);
+      },
+      confirm: async (question: string) => {
+        if (question.startsWith("Start Tesselate feature")) assert.ok(question.includes(validation), question);
+        return true;
+      },
+      notify: (message: string, level: string) => { if (level === "error") throw new Error(message); },
+    };
+    const ctx = { cwd: repo, ui };
+    const start = register().get("tesselate_feature_start");
+    assert.ok(start);
+    const manage = register().get("tesselate_feature_workflow");
+    assert.ok(manage);
+    const seed = { format: 1, nodes: [
+      { id: "scout", kind: "advisory", role: "Contract scout", brief: "Read the contract" },
+      { id: "check", kind: "advisory", role: "Compatibility scout", brief: "Inspect current behavior" },
+      { id: "plan", kind: "choose", role: "Select an approach", brief: "Pick the evidence to use", owner: "driver",
+        alternatives: ["scout", "check"] },
+    ] };
+    const saved = await manage("save-seed", { action: "save", name: "feature-scout", workflow_graph: JSON.stringify(seed) },
+      undefined, undefined, ctx);
+    assert.match(saved.content[0].text, /Published feature-scout@1/);
+    git(repo, "add", ".tesselate");
+    git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Publish template");
+    const base = git(repo, "rev-parse", "main");
+    const initial = await start("graph-start", {
+      goal: "Write feature.txt", acceptance_criteria: "feature.txt is committed", constraints: "", validation_command: validation,
+      workflow: "feature-scout@1",
+    }, undefined, undefined, ctx);
+    const initialText = initial.content.map(item => item.text).join("\n");
+    assert.ok(!initial.isError, initialText);
+    assert.match(initialText, /Use feature\.txt as the acceptance artifact\./);
+    const runId = initialText.match(/\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/i)?.[0];
+    assert.ok(runId, initialText);
+
+    const runDir = join(state_dir, "omp-runs", runId);
+    const recordPath = join(runDir, "record.json");
+    const launchesPath = join(state_dir, "worker-launches.jsonl");
+    const before = JSON.parse(readFileSync(recordPath, "utf8"));
+    assert.notEqual(before.phase, "done");
+    assert.equal(git(before.integration_dir, "rev-parse", "HEAD"), base);
+    assert.equal(before.graph.source, "feature-scout@1");
+    const advisors = readFileSync(launchesPath, "utf8").trim().split("\n").map(line => JSON.parse(line));
+    assert.equal(advisors.length, 2);
+    assert.ok(advisors.every(worker => worker.role === "advisory" && worker.readOnly === true));
+
+    const revision = { format: 1, nodes: [
+      { id: "new-survey", kind: "advisory", role: "New scout", brief: "Survey all acceptance checks" },
+    ] };
+    const revise = { action: "revise", name: "feature-scout", reference: "feature-scout@1", workflow_graph: JSON.stringify(revision) };
+    const latest = await manage("publish-revision", revise, undefined, undefined, ctx);
+    assert.match(latest.content[0].text, /Published feature-scout@2/);
+    const stale = await manage("stale-revision", revise, undefined, undefined, ctx);
+    assert.ok(stale.isError);
+    assert.match(stale.content[0].text, /not the latest revision/);
+    const inspect = await manage("inspect-latest", { action: "inspect", reference: "feature-scout" }, undefined, undefined, ctx);
+    const resolved = JSON.parse(inspect.content[0].text);
+    assert.equal(resolved.source, "feature-scout@2");
+    assert.equal(resolved.graph.nodes[0].id, "new-survey");
+
+    // A new driving extension instance must continue the same durable run.
+    const continueGraph = register().get("tesselate_feature_workflow");
+    assert.ok(continueGraph);
+    const chosen = await continueGraph("graph-choice", {
+      action: "continue", run_id: runId, decision: "scout", reason: "Use the direct contract inspection.",
+    }, undefined, undefined, ctx);
+    assert.ok(!chosen.isError, chosen.content[0].text);
+    const assignments = [
+      { id: "build", kind: "code", role: "Implementer", brief: "Write feature.txt", after: ["plan"] },
+      { id: "notes", kind: "code", role: "Notes implementer", brief: "Write notes.txt", after: ["plan"] },
+      { id: "integrate", kind: "code", role: "Integrator", brief: "Combine the two contributions", combine: ["build", "notes"] },
+    ];
+    assert.match(chosen.content[0].text, /waiting for the next driver batch/);
+    const continued = await continueGraph("graph-continue", {
+      action: "continue", run_id: runId,
+      workflow_graph: JSON.stringify({ format: 1, nodes: assignments.flatMap(code => [code,
+        { id: `${code.id}-correctness`, kind: "review", role: "Correctness reviewer", brief: "Check behavior", subject: code.id },
+        { id: `${code.id}-compatibility`, kind: "review", role: "Compatibility reviewer", brief: "Check contracts", subject: code.id },
+      ]), output: "integrate" }),
+    }, undefined, undefined, ctx);
+    assert.ok(!continued.isError, continued.content.map(item => item.text).join("\n"));
+    const after = JSON.parse(readFileSync(recordPath, "utf8"));
+    assert.equal(after.phase, "done");
+    assert.equal(after.validation_passed, true);
+    assert.notEqual(after.branch, "main");
+    const head = git(repo, "rev-parse", `refs/heads/${after.branch}`);
+    assert.notEqual(head, base);
+    assert.equal(git(after.integration_dir, "rev-parse", "HEAD"), head);
+    assert.equal(git(repo, "show", `${head}:notes.txt`), "implemented in task worktree");
+    for (const id of ["build", "notes"]) git(repo, "merge-base", "--is-ancestor", after.graph.results[id].commit, head);
+    assert.equal(git(repo, "show", `${head}:feature.txt`), "implemented in task worktree");
+    assert.equal(git(repo, "rev-parse", "main"), base);
+    assert.equal(existsSync(join(repo, "feature.txt")), false);
+    const workers = readFileSync(launchesPath, "utf8").trim().split("\n").map(line => JSON.parse(line));
+    assert.deepEqual(workers.map(({ role }) => role).sort(),
+      ["advisory", "advisory", "coder", "coder", "coder", "reviewer", "reviewer", "reviewer", "reviewer", "reviewer", "reviewer"]);
+
+    const runs = call("tesselate.v1.runs.list", { project_id: after.project_id, page: { limit: 20, after: null } });
+    const completed = runs.items.find((run: { id: string }) => run.id === runId);
+    assert.equal(completed?.status, "completed");
+    assert.deepEqual(new Set(completed.reviewed_commits.map(({ commit_id }: { commit_id: string }) => commit_id)),
+      new Set([after.graph.results.build.commit, after.graph.results.notes.commit, head, git(repo, "rev-parse", `${head}^1`)]));
+    const timeline = call("tesselate.v1.timeline.read", { scope: { run_id: runId }, page: { limit: 500, after: null } }).items;
+    const reviews = timeline.filter((event: { event_type: string }) => event.event_type === "review.submitted");
+    assert.deepEqual(reviews.map((event: { payload: { passed: boolean } }) => event.payload.passed), Array(6).fill(true));
   } finally {
     for (const [key, value] of Object.entries(previous)) {
       if (value === undefined) delete process.env[key]; else process.env[key] = value;
