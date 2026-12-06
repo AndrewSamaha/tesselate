@@ -31,7 +31,7 @@ If a command returns `awaiting_input`, show the exact question and choices to th
 
 Use `{ "format": 1, "nodes": [...], "output": "optional-final-node-id" }`. Each node has a stable lowercase kebab-case `id`, `kind`, a descriptive `role`, and a specific `brief` describing the input, task, and expected output. A worker node can optionally set `model` to a Freehand model ID.
 
-- `advisory`: research, architecture, UX, or other findings; optional `after` names prerequisite nodes. Its output is a structured summary.
+- `advisory`: research, architecture, UX, or other findings; optional `after` names prerequisite nodes. Its output is a structured summary (up to 4,000 characters) with optional full Markdown in an `artifact` string (up to 256 KiB). Tesselate stores the artifact and passes its path to dependent roles; tell reviewers to read the full artifact when auditing details.
 - `code`: owns an isolated task checkout and submits commits. Use `after` for evidence, `base` for one prior reviewed commit, or `combine` for two or more named reviewed contributions it must merge in that task branch. Include the reviewers in the same batch as the coder.
 - `review`: names a `subject` code node; give each reviewer a distinct focus appropriate to the spec. Provide at least two independent reviews per code node (more if project policy requires it).
 - `choose`: names at least two `alternatives` (all findings or all commit-producing), optional `after` for extra evidence, and an `owner`: `worker`, `driver`, or `human`. A choice among commits advances only an eligible validated result.

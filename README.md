@@ -306,6 +306,16 @@ the driver can then append another batch or set the output. The run snapshots
 the graph and selected revision, so `/feature resume` never reloads a template.
 Custom role labels do not grant credentials or bypass approvals.
 
+Advisory workers return a `summary` of at most 4,000 characters and may include
+an `artifact` string with their full Markdown findings (up to 256 KiB in UTF-8).
+Tesselate writes the Markdown to a private, run-local file outside Git
+worktrees. Declared downstream dependencies receive the summary and an artifact
+path, not the full body, so workers can search or read the file as needed. A
+`choose` result retains the selected artifact; code reviewers receive the
+subject's prerequisite evidence too. Inspect the paths in the run's `results`
+with `tesselate feature status`. These local handoff files are not part of the
+portable coordinator artifact export.
+
 The driver uses `tesselate_feature_workflow` to `list`, `inspect`, `save`,
 `revise`, or `continue`. `continue` takes the run ID and either an append-only
 format-1 graph batch or the pending driver's `decision` and `reason`. `save`
