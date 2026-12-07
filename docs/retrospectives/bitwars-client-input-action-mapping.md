@@ -158,6 +158,26 @@ manually and decide whether to retry. Nothing watched for slow or stuck reviews.
 - Watchdog cannot expand scope or approve provisioning.
 - An LLM supervisor action set is enforced by the tool schema, not the prompt.
 
+## 6. Watch: per-agent duration
+
+**Observed.** The watch view showed only the run's status, so a long review could
+not be distinguished from a run that was simply old without inspecting logs.
+
+**Implemented in `453de57`.**
+- Each agent line has an elapsed-time column.
+- A live agent counts up from its recorded `started_at`.
+- A finished agent's duration comes from its log's last write. The final heartbeat
+  rewrites every worker's `updated_at`, so heartbeat timestamps cannot give a
+  finish time.
+- The supervisor line shows the whole-run duration: earliest worker start to the
+  latest finish (or now, while active).
+- `cargo test --lib status` covers the duration column and whole-run duration.
+
+**Residual.** A worker's log write can lag its actual exit by a moment, and a
+failed attempt whose log was renamed for retry gets no per-attempt duration.
+Recording `finished_at` at worker completion would make this exact; that change
+also removes the need to derive run duration from logs.
+
 ## Lifecycle papercuts found in the run
 
 - Validation logs written inside the integration checkout made it dirty and
