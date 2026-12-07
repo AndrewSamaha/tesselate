@@ -77,6 +77,10 @@ struct WorkerRecord {
     #[serde(default)]
     role: String,
     #[serde(default)]
+    started_at: Option<String>,
+    #[serde(default)]
+    log: Option<String>,
+    #[serde(default)]
     pid: Option<u32>,
     #[serde(default)]
     finished: bool,
@@ -90,6 +94,8 @@ struct WorkerRecord {
 struct Heartbeat {
     #[serde(default)]
     assignment: String,
+    #[serde(default)]
+    started_at: Option<String>,
     #[serde(default)]
     status: String,
     #[serde(default)]
@@ -108,7 +114,68 @@ struct AgentView {
     assignment: String,
     status: String,
     working: bool,
+    elapsed: Option<Duration>,
     order: (u8, u32, u32),
+}
+
+/// Elapsed time for a finished agent comes from its log's last write, because the
+/// final heartbeat rewrites updated_at for every worker. A running agent uses now.
+fn worker_elapsed(worker: &WorkerRecord, working: bool) -> Option<Duration> {
+    let started = worker.started_at.as_deref().and_then(rfc3339)?;
+    let ended: SystemTime = if working {
+        SystemTime::now()
+    } else {
+        worker.log.as_deref()
+            .and_then(|path| fs::metadata(path).and_then(|meta| meta.modified()).ok())
+            .unwrap_or(started)
+    };
+    Some(ended.duration_since(started).unwrap_or_default())
+}
+
+/// Whole-run duration for the supervisor line: earliest recorded start to the
+/// latest worker log write (or now while the run is active).
+fn run_elapsed(record: &RunRecord, live: bool) -> Option<Duration> {
+    let started = record.workers.values()
+        .filter_map(|worker| worker.started_at.as_deref())
+        .filter_map(rfc3339)
+        .min()?;
+    let ended: SystemTime = if live {
+        SystemTime::now()
+    } else {
+        record.workers.values()
+            .filter_map(|worker| worker.log.as_deref())
+            .filter_map(|path| fs::metadata(path).and_then(|meta| meta.modified()).ok())
+            .max()
+            .unwrap_or(started)
+    };
+    Some(ended.duration_since(started).unwrap_or_default())
+}
+
+fn heartbeat_elapsed(heartbeat: &Heartbeat, working: bool) -> Option<Duration> {
+    let started = heartbeat.started_at.as_deref().and_then(rfc3339)?;
+    let ended: SystemTime = if working {
+        SystemTime::now()
+    } else {
+        rfc3339(heartbeat.updated_at.as_deref()?)?
+    };
+    Some(ended.duration_since(started).unwrap_or_default())
+}
+
+fn rfc3339(value: &str) -> Option<SystemTime> {
+    DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|parsed| parsed.with_timezone(&Utc).into())
+}
+
+fn format_duration(span: Duration) -> String {
+    let seconds = span.as_secs();
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else if seconds < 3_600 {
+        format!("{}m{:02}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{}h{:02}m", seconds / 3_600, seconds % 3_600 / 60)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -248,6 +315,7 @@ fn build_run(dir: &Path, record: RunRecord) -> RunView {
     let goal = nonempty(&record.spec.goal).unwrap_or_else(|| "(no goal)".into());
     let supervisor_assignment = shorten(&goal, 80);
     let mut heartbeat_error = None;
+    let done = record.phase == "done";
     let (supervisor, supervisor_stale) = match supervisor_heartbeat.as_ref().filter(|_| supervisor_fresh) {
         Some(heartbeat) => {
             heartbeat_error = heartbeat.error.clone();
@@ -257,13 +325,21 @@ fn build_run(dir: &Path, record: RunRecord) -> RunView {
                     assignment: nonempty(&heartbeat.assignment).unwrap_or(supervisor_assignment.clone()),
                     status: heartbeat_status(heartbeat, &record),
                     working: heartbeat.working,
+                    // The final heartbeat rewrites every updated_at, so a completed run's
+                    // supervisor duration is unknown. Elapsed time is only meaningful live.
+                    elapsed: if done {
+                        run_elapsed(&record, false)
+                    } else if heartbeat.working {
+                        heartbeat_elapsed(heartbeat, true)
+                    } else {
+                        None
+                    },
                     order: (0, 0, 0),
                 },
                 false,
             )
         }
         None => {
-            let done = record.phase == "done";
             let comparison = record.comparison.as_ref();
             let selected = comparison.and_then(|state| {
                 let winner = state.winner.as_ref()?;
@@ -283,6 +359,7 @@ fn build_run(dir: &Path, record: RunRecord) -> RunView {
                         waiting.unwrap_or("no supervisor heartbeat").into()
                     },
                     working: false,
+                    elapsed: run_elapsed(&record, !done),
                     order: (0, 0, 0),
                 },
                 !done && !paused,
@@ -319,6 +396,7 @@ fn build_run(dir: &Path, record: RunRecord) -> RunView {
                 assignment,
                 status,
                 working,
+                elapsed: worker_elapsed(worker, working),
                 order: label_order(label),
             }
         })
@@ -573,15 +651,24 @@ fn render(runs: &[RunView], frame: usize, width: usize) -> String {
             .max()
             .unwrap_or(8)
             .clamp(8, 14);
-        let assignment_width = ((width.saturating_sub(role_width + 4)) * 55 / 100).clamp(18, 58);
+        let elapsed_width = std::iter::once(run.supervisor.elapsed)
+            .chain(run.agents.iter().map(|agent| agent.elapsed))
+            .flatten()
+            .map(|_| 8)
+            .max()
+            .unwrap_or(0);
+        let elapsed_column = if elapsed_width > 0 { elapsed_width + 1 } else { 0 };
+        let assignment_width = ((width.saturating_sub(role_width + elapsed_column + 4)) * 55 / 100)
+            .clamp(18, 58);
         let status_width = width
-            .saturating_sub(role_width + assignment_width + 4)
+            .saturating_sub(role_width + assignment_width + elapsed_column + 4)
             .max(8);
         output.push_str(&agent_line(
             &run.supervisor,
             spinner,
             role_width,
             assignment_width,
+            elapsed_width,
             status_width,
         ));
         output.push('\n');
@@ -591,6 +678,7 @@ fn render(runs: &[RunView], frame: usize, width: usize) -> String {
                 spinner,
                 role_width,
                 assignment_width,
+                elapsed_width,
                 status_width,
             ));
             output.push('\n');
@@ -610,13 +698,29 @@ fn agent_line(
     spinner: &str,
     role_width: usize,
     assignment_width: usize,
+    elapsed_width: usize,
     status_width: usize,
 ) -> String {
     let cursor = if agent.working { spinner } else { "·" };
     let role = pad(&truncate(&agent.role, role_width), role_width);
     let assignment = pad(&truncate(&agent.assignment, assignment_width), assignment_width);
     let status = truncate(&agent.status, status_width.max(1));
-    format!("{cursor} {role} {assignment} {status}")
+    if elapsed_width == 0 {
+        return format!("{cursor} {role} {assignment} {status}");
+    }
+    let elapsed = agent
+        .elapsed
+        .map(format_duration)
+        .unwrap_or_else(|| "-".into());
+    format!("{cursor} {role} {assignment} {} {status}", pad_left(&elapsed, elapsed_width, ' '))
+}
+
+fn pad_left(text: &str, width: usize, fill: char) -> String {
+    let length = text.chars().count();
+    if length >= width {
+        return text.to_owned();
+    }
+    format!("{}{text}", fill.to_string().repeat(width - length))
 }
 
 fn pad(text: &str, width: usize) -> String {
@@ -698,6 +802,10 @@ mod tests {
         }
     }
 
+    fn when(seconds_ago: i64) -> String {
+        (Utc::now() - chrono::Duration::seconds(seconds_ago)).to_rfc3339()
+    }
+
     fn write_record(dir: &Path, workers: &str) {
         let record = format!(
             r#"{{"version":1,"run_id":"12345678-90ab-4cde-8f01-234567890abc","repository":"/tmp/demo","branch":"tesselate/demo","phase":"coding","round":2,"spec":{{"goal":"Make idle units return after combat"}},"workers":{{{workers}}},"error":null}}"#
@@ -748,6 +856,47 @@ mod tests {
         for line in rendered.lines() {
             assert!(line.chars().count() <= 120);
         }
+    }
+
+    #[test]
+    fn finished_agents_show_duration_from_log_mtime() {
+        let temp = TempDir::new();
+        let run = temp.0.join("omp-runs/12345678-90ab-4cde-8f01-234567890abc");
+        fs::create_dir_all(run.join("heartbeat")).unwrap();
+        let log = run.join("reviewer-0-round-1.log");
+        fs::write(&log, "").unwrap();
+        let started = when(95);
+        write_record(
+            &run,
+            &format!(r#""reviewer-0-round-1":{{"role":"reviewer","finished":true,"started_at":"{started}","log":"{}"}}"#, log.display()),
+        );
+        let runs = snapshot(&temp.0, true);
+        assert_eq!(runs.len(), 1);
+        let duration = runs[0].agents[0].elapsed.expect("finished worker has a duration");
+        // The log was written after start; allow for scheduling and second truncation.
+        assert!((90..=100).contains(&(duration.as_secs() as i64)), "unexpected duration: {duration:?}");
+        assert!(runs[0].supervisor.elapsed.is_some(), "supervisor shows whole-run duration");
+        let rendered = render(&runs, 0, 120);
+        assert!(rendered.contains("1m3"), "rendered: {rendered}");
+    }
+
+    #[test]
+    fn finished_run_uses_earliest_worker_start_for_supervisor() {
+        let temp = TempDir::new();
+        let run = temp.0.join("omp-runs/12345678-90ab-4cde-8f01-234567890abc");
+        fs::create_dir_all(run.join("heartbeat")).unwrap();
+        let first = run.join("planner.log");
+        let second = run.join("coder.log");
+        fs::write(&first, "").unwrap();
+        fs::write(&second, "").unwrap();
+        let workers = format!(
+            r#""planner":{{"role":"advisory","finished":true,"started_at":"{}","log":"{}"}},"coder-round-1":{{"role":"coder","finished":true,"started_at":"{}","log":"{}"}}"#,
+            when(7200), first.display(), when(3600), second.display()
+        );
+        write_record(&run, &workers);
+        let runs = snapshot(&temp.0, true);
+        let duration = runs[0].supervisor.elapsed.expect("run duration");
+        assert!(duration.as_secs() >= 3_500, "unexpected run duration: {duration:?}");
     }
 
     #[test]

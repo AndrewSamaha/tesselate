@@ -444,8 +444,12 @@ Completed, stopped, and paused runs are hidden while any run is active. When no
 run is active, the most recent run is shown with a “No active runs” notice. Use
 `tesselate status --all` or `tesselate status --watch --all` to include every run.
 
-Each line shows the role, its assignment, and current status. Active agents show
-an animated cursor. The OMP bridge writes supervisor and worker heartbeats every
+Each line shows the role, its assignment, elapsed time, and current status.
+Active agents show an animated cursor and a duration that keeps counting; a
+finished agent shows its final duration. Finished durations come from the
+worker's log's last write, since the final heartbeat rewrites every updated_at;
+the supervisor line shows the whole-run duration from the earliest worker start
+to the latest finish. Active agents show The OMP bridge writes supervisor and worker heartbeats every
 two seconds; a heartbeat older than 15 seconds is stale. Runs created before
 heartbeat support fall back to worker PID and OMP session activity. `tesselate
 status` without `--watch` prints one snapshot. This view is read-only and does
