@@ -79,25 +79,55 @@ had marked the run stopped.
 - A ghost record like the one in this run is repaired by status or a documented
   reconcile command, without editing SQLite.
 
-## 3. Remember approvals; keep the secret boundary
+## 3. Approvals: gate capabilities, not invocations
 
-**Observed.** Two provisioning/start confirmation prompts appeared twice per
-run for the same project and identical file list. This delayed each launch and
-added no safety.
+**Observed.** Two provisioning/start confirmation prompts appeared twice per run
+for the same project and identical file list, and the start confirmation repeated
+information already present in the `start` request. Resume and retry prompts
+blocked an otherwise unattended driver. The interactive gates added latency and
+no safety.
 
-**Proposal.**
-- Persist approval per project as `(copy paths, content hash of each source
-  file, configuration hash)`. Re-prompt only when that tuple changes.
-- `feature start --dry-run` prints the exact preview and exits.
-- `--auto-approve` scoped to a trusted project and session; refusal is the
-  default for a new tuple.
-- Do not add a global `--yes`: provisioning copies ignored files and is a
-  secrets boundary.
+**Principle.** Approvals should grant a capability to a project or run, once,
+and be remembered. They should not re-ask for each invocation. Most prompts in
+the current flow are ceremony.
+
+**Remove.**
+- The "Start Tesselate feature ..." confirmation. The `start`/`continue` request
+  is the approval. Print the resolved scope, base, workflow, and validation
+  command in the result and in `status`.
+- Interactive resume and retry prompts. Represent these as recorded states with
+  explicit `--resume` / `--retry` actions named in the error message and surfaced
+  by `feature await`, so a driver can act without answering a question.
+- Repeated approval of the same provisioning file list for the same project.
+
+**Keep, as remembered capabilities.**
+- **Provisioning:** approve the `(copy paths, per-file content hash,
+  configuration hash)` tuple once per project. Re-prompt only when the tuple
+  changes. `--dry-run` prints the preview without approving.
+- **Publish:** authorize pushing and opening a PR for a run. Gate stays because
+  publishing is outward-facing and irreversible; pre-authorization is a field on
+  the run, not an interactive question.
+- **Destructive cleanup:** discarding a worktree with uncommitted changes or
+  removing a retained task checkout. `--force` is explicit and recorded.
+- **Human `choose` nodes:** a decision the graph author explicitly delegated to a
+  human. These are intentional and should remain; they are not incidental prompts.
+
+**Implementation.**
+- Store approvals keyed by project and capability, with the approving actor, time,
+  and the hashed tuple that was approved.
+- A new tuple is refused by default and reported by `await` as
+  `needs-approval`, so an unattended driver can decide or surface it.
+- `status` shows granted capabilities and any pending approval request.
+- Do not add a global `--yes`. Provisioning copies ignored files and remains a
+  secrets boundary; publish and destructive cleanup remain irreversible.
 
 **Checks.**
-- A second run with unchanged inputs starts without prompts.
-- Changing `.env` or the copy list re-prompts.
-- `--dry-run` never writes state or starts a worker.
+- A second run with unchanged inputs and an approved project starts without prompts.
+- Changing `.env`, the copy list, or a configuration hash re-prompts.
+- `--dry-run` prints the preview and writes no state.
+- Publishing without the capability fails with a `needs-approval` result and
+  leaves the run resumable.
+- A human `choose` node still waits for and records a human decision.
 
 ## 4. Review scope: steer with roles, not hard stops
 
