@@ -261,6 +261,32 @@ also removes the need to derive run duration from logs.
 - The advisory artifact fix worked, but the limit and format are only in the
   prompt. Enforce both at the node schema when a graph is parsed.
 
+## Implementation status
+
+Implemented in `045be3d`:
+
+- **Publish:** `feature publish` / `approve-publish` push a validated SHA to a
+  human-readable branch without checking it out; draft state and the branch are
+  recorded on the run.
+- **Await and reconcile:** `feature await` blocks on durable state; `feature
+  reconcile` reports or clears a stale record with no live supervisor or worker.
+- **Approvals:** provisioning and publish are remembered capabilities keyed by
+  file or target hashes. The start confirmation and interactive resume/retry
+  prompts are gone; `resume` takes an explicit `retry` flag.
+- **Roles and review scope:** `role_preset` on review nodes, a preset library,
+  soft budgets with warnings, and `--stat` plus changed files in the brief.
+- **Steering:** `feature steer` writes durable control messages; Freehand workers
+  get a `tesselate_check_messages` tool and a control protocol in their brief.
+- **Supervision groundwork:** conventional-commit validation at capture,
+  resumable duration expiry, `feature prune` for a finished run's worktrees, and
+  a `needs-driver` label in watch.
+- **Watch:** per-agent and whole-run durations.
+
+Still open: notification hooks, automatic retry and model fallback for transient
+provider failures, network-safe message delivery, and the narrow LLM supervisor.
+The session-affinity delivery option for steering remains a design choice for
+Freehand.
+
 ## Suggested order
 
 1. Publishing refs, conventional-commit validation, explicit draft state.
