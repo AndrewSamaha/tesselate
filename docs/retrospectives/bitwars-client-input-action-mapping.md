@@ -99,7 +99,7 @@ added no safety.
 - Changing `.env` or the copy list re-prompts.
 - `--dry-run` never writes state or starts a worker.
 
-## 4. Review scope and role library
+## 4. Review scope: steer with roles, not hard stops
 
 **Observed.** Reviewers exceeded their brief. One integration API review spent
 most of its 83 minutes on HUD tests, minimap memory, renderer code, Vitest setup,
@@ -107,31 +107,68 @@ and dependency configuration. The supplied integration briefs were also broad,
 which compounded the effect. Two rounds were spent largely on missing test
 completeness rather than product defects.
 
-**Proposal.** Add first-class fields to `review` nodes:
-- `scope_paths`: changed files plus named dependencies; the prompt says inspect
-  only these.
-- `max_tool_calls` and `max_minutes`: at the limit, return a verdict with explicit
-  unverified items instead of continuing.
-- `stop_if_diff_over`: return "too large; split" rather than reviewing everything.
+Hard limits (`max_tool_calls`, `stop_if_diff_over`, path allow-lists) are the
+wrong default here. Hitting them turns a judgment problem into a recovery
+problem, and the run stops without a verdict. Prefer nudges: a better brief, a
+visible budget, and a steering channel. Hard limits only where the cost is
+unbounded or the action is irreversible.
+
+**Proposal: role library, not enforcement.**
+- Ship preset roles with a brief prefix, expected evidence, an output schema,
+  suggested budgets, and negative examples ("do not inspect lockfiles, dependency
+  setup, or unrelated tests").
+- Initial roles: `api-seam-reviewer`, `behavior-parity-reviewer`,
+  `integration-reviewer`, `final-spec-auditor`.
+- `tesselate templates` can list them; a graph can reference one by name, and the
+  role text is inlined into the review brief. Nothing changes about the coordinator
+  contract.
+- Give each review a **soft budget** in its prompt and record usage in status. At
+  the soft limit the prompt asks for a verdict plus explicit unverified items,
+  rather than terminating the process.
 - Include the diff, `--stat`, and changed-file list in the prompt; instruct
   reviewers to read the supplied diff rather than re-derive it with repo-wide
   `git diff`.
-- Record per-review tool calls and elapsed time in the run record and status.
-
-Alongside this, ship a small role library with brief prefixes, output schemas,
-budgets, and negative examples:
-- `api-seam-reviewer` — exports, call sites, duplication.
-- `behavior-parity-reviewer` — changed branches, payloads, authority, cost.
-- `integration-reviewer` — cross-surface evidence only; no slice re-review.
-- `final-spec-auditor` — spec and plan coverage, capped tool budget.
+- Keep a hard stop only for path safety (for example, refusing to read secrets)
+  or an explicitly chosen `hard_stop` flag. Document recovery: the run pauses in
+  `review`, the driver can widen the scope, replace the role, or accept a partial
+  verdict with recorded unverified items.
 
 **Checks.**
-- A review exceeding `scope_paths` is rejected by the harness or reported as a
-  budget violation.
-- A capped review returns a valid verdict at the limit.
-- Run status shows tool calls and elapsed minutes per review.
+- A role-based review with the same diff uses materially fewer tool calls than
+  the broad brief used in this run.
+- A review that exceeds its soft budget still returns a valid verdict and lists
+  unverified items.
+- An explicit hard stop leaves the run resumable with one documented action.
 
-## 5. Supervisor and watchdog
+## 5. Steering a worker that goes off course
+
+**Gap.** Tesselate has durable `messages.send`/`read` and human requests, but the
+worker prompts never mention messages, and running workers are not resumed
+sessions: `launch` spawns a fresh process and only reuses a completed attempt if
+its log has a usable final result. There is no way to say "you are reviewing
+outside your scope; return a verdict now" to a live worker.
+
+**Proposal: make steerability explicit.**
+- Every brief ends with a short protocol: check `messages.read` at the start of
+  each tool loop and obey a control message (`NARROW_SCOPE <paths>`,
+  `STOP_AND_REPORT`, `RETURN_VERDICT`), acknowledging it in the final summary.
+- The driver or supervisor can `feature steer --run-id --label <worker> --message <kind>`
+  which writes a message through the existing message store and records an event.
+- For the Freehand harness, a preferred implementation uses session affinity:
+  resume the worker's Freehand session with an appended instruction instead of
+  spawning a new process. That is better than prompt polling because it reaches
+  the model even when it is already mid-thought. Record the session id on the
+  worker so resume is possible.
+- Status shows unread control messages and whether a steer was acknowledged.
+- A steer is advisory for in-flight work, except that `STOP_AND_REPORT` makes the
+  wrapper terminate the process and keep its log for recovery.
+
+**Checks.**
+- A worker finds and acknowledges a queued `NARROW_SCOPE` message without restart.
+- A `STOP_AND_REPORT` leaves a resumable task and a readable partial result.
+- Steering produces one event and no duplicate work.
+
+## 6. Supervisor and watchdog
 
 **Observed.** Transient failures (HTTP 429, DNS loss, gateway restart) killed
 workers that had already produced useful output. The driver had to resume
@@ -158,7 +195,7 @@ manually and decide whether to retry. Nothing watched for slow or stuck reviews.
 - Watchdog cannot expand scope or approve provisioning.
 - An LLM supervisor action set is enforced by the tool schema, not the prompt.
 
-## 6. Watch: per-agent duration
+## 7. Watch: per-agent duration
 
 **Observed.** The watch view showed only the run's status, so a long review could
 not be distinguished from a run that was simply old without inspecting logs.
