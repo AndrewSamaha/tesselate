@@ -236,7 +236,7 @@ also removes the need to derive run duration from logs.
 1. Publishing refs, conventional-commit validation, explicit draft state.
 2. `feature await`, status reconciliation, orphan reaping.
 3. Approval memory with preview hashing.
-4. Review budgets and role library.
+4. Role library and the `--stat`/diff review prompt, then the steering channel.
 5. Watchdog daemon, then the narrow LLM supervisor.
 
 Items 1-4 are mechanical and testable without model calls. Item 5 can be
