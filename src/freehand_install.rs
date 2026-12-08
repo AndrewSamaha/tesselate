@@ -6,6 +6,7 @@ use std::process::ExitStatus;
 
 const FREEHAND_MANIFEST: &str = "freehand-install.json";
 const BRIDGE: &str = include_str!("../freehand/bridge.ts");
+const ROLES_MODULE: &str = include_str!("../omp/roles.ts");
 const FREEHAND_SKILL: &str = include_str!("../freehand/SKILL.md");
 
 fn freehand_home() -> Result<PathBuf, CliError> {
@@ -16,10 +17,11 @@ fn freehand_home() -> Result<PathBuf, CliError> {
     Ok(std::path::absolute(path)?)
 }
 
-fn paths(state: &Path, user: &Path) -> [PathBuf; 5] {
+fn paths(state: &Path, user: &Path) -> [PathBuf; 6] {
     let runtime = state.join("freehand-bridge");
     [
         runtime.join("workflow.ts"),
+        runtime.join("roles.ts"),
         runtime.join("tesselate.ts"),
         runtime.join("bridge.ts"),
         runtime.join("config.json"),
@@ -33,14 +35,32 @@ fn manifest(state: &Path) -> Result<Option<Manifest>, CliError> {
         .transpose()
 }
 
-fn check_targets(prior: &Manifest, user: &Path, paths: &[PathBuf]) -> Result<(), CliError> {
-    if prior.files.len() != paths.len() || !manifest_matches(prior, user, paths) {
+/// A prior install may predate `roles.ts`; its files are still owned by path.
+fn legacy_paths(state: &Path, user: &Path) -> Vec<PathBuf> {
+    paths(state, user)
+        .into_iter()
+        .filter(|path| path.file_name().is_some_and(|name| name != "roles.ts"))
+        .collect()
+}
+
+fn check_targets(state: &Path, prior: &Manifest, user: &Path) -> Result<(), CliError> {
+    let paths = paths(state, user);
+    let legacy = legacy_paths(state, user);
+    let matches = (prior.files.len() == paths.len() && manifest_matches(prior, user, &paths))
+        || (prior.files.len() == legacy.len() && manifest_matches(prior, user, &legacy));
+    if !matches {
         return Err(CoreError::Invalid(
             "Freehand installation belongs to a different home or has unexpected paths".into(),
         )
         .into());
     }
     Ok(())
+}
+
+fn prior_owned(prior: &Manifest, path: &Path) -> bool {
+    prior.files.iter().find(|file| file.path == path).is_some_and(|file| {
+        existing_file(path).ok().flatten().is_some_and(|bytes| owned(file, &bytes))
+    })
 }
 
 fn owned(file: &OwnedFile, bytes: &[u8]) -> bool {
@@ -65,15 +85,12 @@ pub(in crate::cli) fn install(
     let manifest_path = state.join(FREEHAND_MANIFEST);
     let prior = manifest(state)?;
     if let Some(prior) = &prior {
-        check_targets(prior, &user, &paths)?;
+        check_targets(state, prior, &user)?;
     }
-    for (i, path) in paths.iter().enumerate() {
+    for path in &paths {
         create_directory(path.parent().expect("Freehand asset has a parent"))?;
-        if let Some(bytes) = existing_file(path)? {
-            if !prior
-                .as_ref()
-                .is_some_and(|prior| owned(&prior.files[i], &bytes))
-            {
+        if existing_file(path)?.is_some() {
+            if !prior.as_ref().is_some_and(|prior| prior_owned(prior, path)) {
                 return Err(CoreError::Invalid(format!(
                     "refusing to overwrite unowned or modified Freehand file {}",
                     path.display()
@@ -106,6 +123,7 @@ pub(in crate::cli) fn install(
     );
     let contents = [
         WORKFLOW_MODULE.as_bytes(),
+        ROLES_MODULE.as_bytes(),
         EXTENSION.as_bytes(),
         BRIDGE.as_bytes(),
         config.as_slice(),
@@ -151,7 +169,7 @@ pub(in crate::cli) fn install(
         file.previous_sha256 = None;
     }
     atomic_private_file(&manifest_path, &serde_json::to_vec_pretty(&next)?)?;
-    Ok(json!({"installed":true,"skill":paths[4],"state_dir":state,"binary":binary}))
+    Ok(json!({"installed":true,"skill":paths[5],"state_dir":state,"binary":binary}))
 }
 
 pub(in crate::cli) fn uninstall(state: &Path) -> Result<Value, CliError> {
@@ -159,7 +177,7 @@ pub(in crate::cli) fn uninstall(state: &Path) -> Result<Value, CliError> {
         return Ok(json!({"uninstalled":false}));
     };
     let user = freehand_home()?;
-    check_targets(&prior, &user, &paths(state, &user))?;
+    check_targets(state, &prior, &user)?;
     let mut preserved = Vec::new();
     for file in prior.files {
         match existing_file(&file.path) {
@@ -183,8 +201,8 @@ pub(in crate::cli) fn run(
     })?;
     let user = freehand_home()?;
     let paths = paths(state, &user);
-    check_targets(&prior, &user, &paths)?;
-    for file in &prior.files[..4] {
+    check_targets(state, &prior, &user)?;
+    for file in &prior.files {
         if !existing_file(&file.path)?.is_some_and(|bytes| owned(file, &bytes)) {
             return Err(CoreError::Invalid(
                 "Freehand runtime is missing or modified; inspect and reinstall".into(),
@@ -192,7 +210,7 @@ pub(in crate::cli) fn run(
             .into());
         }
     }
-    let cfg: BridgeConfig = serde_json::from_slice(&fs::read(&paths[3])?)?;
+    let cfg: BridgeConfig = serde_json::from_slice(&fs::read(&paths[4])?)?;
     if cfg.state_dir != state || cfg.supervisor_credential_file != prior.credential_file {
         return Err(CoreError::Invalid(
             "Freehand installation configuration does not match its state directory".into(),
@@ -201,9 +219,9 @@ pub(in crate::cli) fn run(
     }
     let mut cmd = Command::new("node");
     cmd.arg("--disable-warning=ExperimentalWarning")
-        .arg(&paths[2])
-        .arg(action.to_possible_value().unwrap().get_name())
         .arg(&paths[3])
+        .arg(action.to_possible_value().unwrap().get_name())
+        .arg(&paths[4])
         .arg(state)
         .arg(env::current_exe()?)
         .arg(request.unwrap_or(Path::new("")));

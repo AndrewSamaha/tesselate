@@ -355,8 +355,12 @@ fn build_run(dir: &Path, record: RunRecord) -> RunView {
                         format!("complete · selected {}", candidate.slot)
                     } else if done {
                         "complete".into()
+                    } else if let Some(waiting) = waiting {
+                        waiting.into()
+                    } else if record.error.is_some() {
+                        "needs driver · run stopped".into()
                     } else {
-                        waiting.unwrap_or("no supervisor heartbeat").into()
+                        "needs driver · no supervisor heartbeat".into()
                     },
                     working: false,
                     elapsed: run_elapsed(&record, !done),
@@ -928,7 +932,7 @@ mod tests {
         let runs = snapshot(&temp.0, true);
         assert!(runs[0].supervisor_stale);
         assert!(!runs[0].supervisor.working);
-        assert_eq!(runs[0].supervisor.status, "no supervisor heartbeat");
+        assert_eq!(runs[0].supervisor.status, "needs driver · no supervisor heartbeat");
         assert_eq!(runs[0].agents.len(), 1);
         assert!(runs[0].agents[0].working);
         assert!(runs[0].agents[0].status.starts_with("editing files"));

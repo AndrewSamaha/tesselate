@@ -111,13 +111,9 @@ with tempfile.TemporaryDirectory(prefix='tess-fh-smoke-') as temp:
                      node('alpha', 'advisory', model='fixture-special'), node('beta', 'advisory'),
                      node('compare', 'choose', alternatives=['alpha', 'beta'], owner='worker'),
                      node('pick', 'choose', alternatives=['alpha', 'beta'], owner='driver')]})
-    preview = cli('feature', 'start', request=start)
-    assert preview['status'] == 'awaiting_input' and not launches.exists()
-    question = preview['prompts'][0]
-    assert base[:12] in question['question'] and 'feature.txt' in question['question']
-    start['answers'] = {question['id']: 'yes'}
-    assert cli('feature', 'start', request={**start, 'goal': 'Changed goal'})['status'] == 'awaiting_input'
-    assert not launches.exists()
+    # Start is its own approval: the first call launches without a confirmation
+    # prompt. This fixture fails its advisory worker, so it returns an error and
+    # leaves a resumable run.
     env['INCOMPLETE_WORKER'] = '1'
     failed = cli('feature', 'start', request=start, rc=2)
     del env['INCOMPLETE_WORKER']
@@ -145,9 +141,14 @@ with tempfile.TemporaryDirectory(prefix='tess-fh-smoke-') as temp:
     status = cli('feature', 'status', request=ref)
     assert status['waiting']['kind'] == 'human' and 'human' not in status['results']
     assert cli('feature', 'resume', request={**ref, 'answers': {q['id']: q['choices'][0]}})['waiting']['kind'] == 'batch'
-    final = cli('feature', 'continue', request={**ref, 'batch': {'format': 1, 'nodes': [
+    request = {**ref, 'batch': {'format': 1, 'nodes': [
         node('build', 'code', after=['pick', 'human']), node('functional', 'review', subject='build'),
-        node('scope', 'review', subject='build')], 'output': 'build'}})
+        node('scope', 'review', subject='build')], 'output': 'build'}}
+    waiver = cli('feature', 'continue', request=request, rc=0)
+    assert waiver.get('status') == 'awaiting_input' and 'conventional subjects' in waiver['prompts'][0]['question']
+    # The waiver arrives while the code task is in progress, so resume rather than
+    # appending another batch.
+    final = cli('feature', 'resume', request={**ref, 'answers': {waiver['prompts'][0]['id']: 'yes'}})
     assert final['phase'] == 'done' and final['validation_passed'] and final['harness'] == 'freehand'
     assert git('rev-parse', 'main') == base
     assert git('show', final['branch'] + ':feature.txt') == 'reviewed change'

@@ -22,9 +22,11 @@ use uuid::Uuid;
 
 const EXTENSION: &str = include_str!("../omp/tesselate.ts");
 const WORKFLOW_MODULE: &str = include_str!("../omp/workflow.ts");
+const ROLES_MODULE: &str = include_str!("../omp/roles.ts");
 const SKILL: &str = include_str!("../omp/skills/tesselate-feature/SKILL.md");
 const MANIFEST: &str = "omp-install.json";
 const LEGACY_ASSET_COUNT: usize = 3;
+const WORKFLOW_ASSET_COUNT: usize = 4;
 
 #[derive(Serialize, Deserialize)]
 struct BridgeConfig {
@@ -95,12 +97,13 @@ fn agent_dir() -> Result<PathBuf, CliError> {
     }
 }
 
-fn targets(agent: &Path) -> [PathBuf; 4] {
+fn targets(agent: &Path) -> [PathBuf; 5] {
     [
         agent.join("extensions/tesselate.ts"),
         agent.join("skills/tesselate-feature/SKILL.md"),
         agent.join("extensions/tesselate.config.json"),
         agent.join("extensions/workflow.ts"),
+        agent.join("extensions/roles.ts"),
     ]
 }
 
@@ -166,7 +169,7 @@ fn create_directory(path: &Path) -> Result<(), CliError> {
 
 fn manifest_matches(manifest: &Manifest, agent: &Path, paths: &[PathBuf]) -> bool {
     manifest.agent_dir == agent
-        && [LEGACY_ASSET_COUNT, paths.len()].contains(&manifest.files.len())
+        && [LEGACY_ASSET_COUNT, WORKFLOW_ASSET_COUNT, paths.len()].contains(&manifest.files.len())
         && manifest.files.iter().zip(paths).all(|(owned, path)| owned.path == *path)
 }
 
@@ -300,7 +303,7 @@ fn install_with_agent(app: &Application, state: &Path, credential: Option<&Path>
         supervisor_credential_file: selected.clone(),
     };
     let config = serde_json::to_vec_pretty(&config)?;
-    let contents = [EXTENSION.as_bytes(), SKILL.as_bytes(), config.as_slice(), WORKFLOW_MODULE.as_bytes()];
+    let contents = [EXTENSION.as_bytes(), SKILL.as_bytes(), config.as_slice(), WORKFLOW_MODULE.as_bytes(), ROLES_MODULE.as_bytes()];
     let manifest = Manifest {
         agent_dir: agent.to_owned(), credential_file: selected,
         files: paths.iter().zip(&contents).enumerate().map(|(index, (path, bytes))| {
@@ -568,6 +571,8 @@ mod tests {
         assert_eq!(manifest.files.len(), paths.len());
         assert_eq!(paths[3], agent.join("extensions/workflow.ts"));
         assert_eq!(fs::read(&paths[3]).unwrap().as_slice(), WORKFLOW_MODULE.as_bytes());
+        assert_eq!(fs::read(&paths[4]).unwrap().as_slice(), ROLES_MODULE.as_bytes());
+        assert_eq!(paths[4], agent.join("extensions/roles.ts"));
         fs::write(&paths[0], "user extension edit").unwrap();
         assert!(install_with_agent(&app, &state, Some(&credential), &agent, &workspace, &binary).is_err());
         assert_eq!(fs::read_to_string(&paths[0]).unwrap(), "user extension edit");
@@ -586,15 +591,20 @@ mod tests {
         legacy.files.truncate(LEGACY_ASSET_COUNT);
         atomic_private_file(&state.join(MANIFEST), &serde_json::to_vec(&legacy).unwrap()).unwrap();
         let module = agent.join("extensions/workflow.ts");
+        let roles = agent.join("extensions/roles.ts");
         fs::write(&module, "unowned").unwrap();
         assert!(install_with_agent(&app, &state, Some(&credential), &agent, &workspace, &binary).is_err());
         assert_eq!(fs::read_to_string(&module).unwrap(), "unowned");
         fs::remove_file(&module).unwrap();
+        // Files added after the legacy manifest are unowned until removed too.
+        fs::remove_file(&roles).unwrap();
 
         install_with_agent(&app, &state, Some(&credential), &agent, &workspace, &binary).unwrap();
         assert_eq!(fs::read(&module).unwrap().as_slice(), WORKFLOW_MODULE.as_bytes());
+        assert_eq!(fs::read(&roles).unwrap().as_slice(), ROLES_MODULE.as_bytes());
         uninstall_with_agent(&state, &agent).unwrap();
         assert!(!module.exists());
+        assert!(!roles.exists());
     }
 
     #[test]

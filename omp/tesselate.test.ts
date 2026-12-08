@@ -214,11 +214,12 @@ function git(repo: string, ...args: string[]): string {
 }
 
 function copyExtension(dir: string): string {
-  for (const name of ["tesselate.ts", "workflow.ts"]) copyFileSync(join(here, name), join(dir, name));
+  for (const name of ["tesselate.ts", "workflow.ts", "roles.ts"]) copyFileSync(join(here, name), join(dir, name));
   return join(dir, "tesselate.ts");
 }
 
-const fixtureZod = { object: () => ({}), string: () => ({ optional: () => ({}) }), enum: () => ({}) };
+const fixtureZod = { object: () => ({}), string: () => ({ optional: () => ({}) }), enum: () => ({}),
+  boolean: () => ({ optional: () => ({}) }), number: () => ({ optional: () => ({}) }) };
 
 type FeatureTool = (callId: string, params: Record<string, string>, signal: undefined, update: undefined, ctx: unknown) =>
   Promise<{ content: Array<{ text: string }>; details?: unknown; isError?: boolean }>;

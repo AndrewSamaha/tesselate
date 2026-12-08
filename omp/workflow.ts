@@ -5,7 +5,7 @@ import {
 } from "node:fs";
 import { join, resolve } from "node:path";
 
-type NodeLabel = { id: string; role: string; brief: string; model?: string };
+type NodeLabel = { id: string; role: string; brief: string; model?: string; role_preset?: string };
 export type WorkflowNode = NodeLabel & (
   | { kind: "advisory"; after?: string[] }
   | { kind: "code"; after?: string[]; base?: string; combine?: string[] }
@@ -15,7 +15,7 @@ export type WorkflowNode = NodeLabel & (
 export type WorkflowGraph = { format: 1; nodes: WorkflowNode[]; output?: string };
 
 const kebab = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
-const nodeFields = ["id", "kind", "role", "brief", "model"];
+const nodeFields = ["id", "kind", "role", "brief", "model", "role_preset"];
 
 function isKebab(value: unknown): value is string {
   return typeof value === "string" && value.length <= 64 && kebab.test(value);
@@ -66,6 +66,7 @@ function parseNode(value: unknown, index: number): WorkflowNode {
   const label = `node ${id}`;
   const common: NodeLabel = { id, role: text(raw.role, `${label}.role`, 128), brief: text(raw.brief, `${label}.brief`, 32_768) };
   if (raw.model !== undefined) common.model = text(raw.model, `${label}.model`, 256);
+  if (raw.role_preset !== undefined) common.role_preset = identifier(raw.role_preset, `${label}.role_preset`);
   switch (raw.kind) {
     case "advisory": {
       onlyFields(raw, [...nodeFields, "after"], label);

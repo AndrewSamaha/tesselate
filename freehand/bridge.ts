@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
-import { AwaitingInput, continueWorkflow, isRunId, repoFor, resumeFeature, startFeature,
-  workflowRecord, workflowSettings, workflowStatus } from "./tesselate.ts";
+import { AwaitingInput, approvePublish, awaitRun, continueWorkflow, isRunId, publishRun, reconcileRun, repoFor,
+  pruneRun, resumeFeature, startFeature, steerRun, workflowRecord, workflowSettings, workflowStatus } from "./tesselate.ts";
 import type { Config, Spec, UIOps } from "./tesselate.ts";
 import { parseWorkflowGraph } from "./workflow.ts";
+import { ROLE_PRESETS } from "./roles.ts";
 
 const [action, configPath, stateDir, binary, requestPath, credentialFile] = process.argv.slice(2);
 let runId: string | undefined;
@@ -34,14 +35,26 @@ async function main(): Promise<void> {
   const answers = a === undefined ? {} : object(a);
   repo = await repoFor(string(request.repo, "repo", true) ?? process.cwd(), config);
   const allowed = {
-    start: ["goal", "acceptance_criteria", "constraints", "base_branch", "validation_command", "graph", "template", "model"],
-    status: ["run_id"], templates: ["reference"], resume: ["run_id", "model"], continue: ["run_id", "batch", "decision", "reason"],
+    start: ["goal", "acceptance_criteria", "constraints", "base_branch", "validation_command", "graph", "template", "model",
+      "accept_provisioning", "publish_branch"],
+    status: ["run_id"], templates: ["reference"], resume: ["run_id", "model", "retry"],
+    continue: ["run_id", "batch", "decision", "reason"],
+    publish: ["run_id", "branch", "title", "body", "draft", "accept"],
+    approve_publish: ["run_id", "accept"],
+    await: ["run_id", "until", "timeout_seconds"],
+    reconcile: ["run_id", "apply"],
+    steer: ["run_id", "worker", "kind", "note"], prune: ["run_id"],
   }[action];
   if (!allowed || Object.keys(request).some(key => key !== "repo" && !allowed.includes(key))) throw new Error(`Unknown ${action} request field.`);
   const id = string(request.run_id, "run_id", true);
   if (id && !isRunId(id)) throw new Error("A full run UUID is required.");
   if (action === "status") { print(workflowStatus(config, repo, id)); return; }
-  if (action === "templates") { print(workflowSettings(config, repo, string(request.reference, "reference", true))); return; }
+  if (action === "templates") {
+    const reference = string(request.reference, "reference", true);
+    print(workflowSettings(config, repo, reference));
+    if (!reference) process.stderr.write(`Role presets: ${Object.keys(ROLE_PRESETS).join(", ")}\n`);
+    return;
+  }
   const model = string(request.model, "model", true);
   const ask = (kind: "text" | "select" | "confirm", question: string, choices?: string[]): string => {
     const scope = runId ? { runId } : { action, repo, request };
@@ -69,6 +82,8 @@ async function main(): Promise<void> {
       goal: string(request.goal, "goal")!, acceptance_criteria: string(request.acceptance_criteria, "acceptance_criteria")!,
       constraints: request.constraints === "" || request.constraints === undefined ? "" : string(request.constraints, "constraints")!,
       base_branch: string(request.base_branch, "base_branch")!,
+      ...(request.accept_provisioning === true ? { accept_provisioning: true } : {}),
+      ...(request.publish_branch ? { publish_branch: string(request.publish_branch, "publish_branch")! } : {}),
       validation_command: string(request.validation_command, "validation_command", true) ?? settings.validation_command ?? "",
     };
     const workflow = template ? workflowSettings(config, repo, template) : { graph: parseWorkflowGraph(request.graph) };
@@ -77,8 +92,39 @@ async function main(): Promise<void> {
     runId = record.run_id;
   } else if (action === "resume") {
     if (id) runId = id;
-    const record = await resumeFeature(config, repo, ui, id, model);
+    const record = await resumeFeature(config, repo, ui, id, model, request.retry === true);
     runId = record.run_id;
+  } else if (action === "publish") {
+    if (!id) throw new Error("A full run UUID is required.");
+    runId = id;
+    await publishRun(config, repo, id, {
+      branch: string(request.branch, "branch", true), title: string(request.title, "title", true),
+      body: string(request.body, "body", true), draft: request.draft !== false, accept: request.accept === true,
+    });
+  } else if (action === "approve-publish" || action === "approve_publish") {
+    if (!id) throw new Error("A full run UUID is required.");
+    runId = id;
+    await approvePublish(config, repo, id, request.accept === true);
+  } else if (action === "await") {
+    if (!id) throw new Error("A full run UUID is required.");
+    runId = id;
+    const until = Array.isArray(request.until) ? request.until.map(value => string(value, "until")!) : undefined;
+    const timeout = typeof request.timeout_seconds === "number" ? request.timeout_seconds : 600;
+    print(await awaitRun(config, repo, id, until as never, timeout));
+    return;
+  } else if (action === "reconcile") {
+    if (!id) throw new Error("A full run UUID is required.");
+    runId = id;
+    print(await reconcileRun(config, repo, id, request.apply === true));
+    return;
+  } else if (action === "prune") {
+    if (!id) throw new Error("A full run UUID is required.");
+    runId = id;
+    print(pruneRun(config, repo, id));
+  } else if (action === "steer") {
+    if (!id) throw new Error("A full run UUID is required.");
+    runId = id;
+    print(await steerRun(config, repo, id, string(request.worker, "worker")!, string(request.kind, "kind")!, string(request.note, "note", true)));
   } else if (action === "continue") {
     if (!id) throw new Error("A full run UUID is required.");
     runId = id;

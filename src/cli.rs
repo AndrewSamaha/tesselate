@@ -145,6 +145,12 @@ pub enum GraphAction {
     Continue,
     Status,
     Templates,
+    Publish,
+    ApprovePublish,
+    Await,
+    Reconcile,
+    Steer,
+    Prune,
 }
 
 pub fn run_feature(state: &Path, credential: Option<&Path>, action: GraphAction, request: Option<&Path>) -> Result<std::process::ExitStatus, CliError> {

@@ -1484,9 +1484,45 @@ impl TaskEngine {
             return Err(CoreError::Invalid("run is not active".into()));
         }
         if duration_expired(run) {
-            self.stop_for_limit(ctx, run, revision, "run duration limit reached")?;
+            // Expiry is a recorded state, not a permanent stop. The supervisor may
+            // deliberately extend the limit and resume instead of starting over.
+            let mut expired = run.clone();
+            expired.outcome = Some(RunOutcome {
+                reason: "run duration limit reached".into(),
+                remaining_task_ids: self
+                    .all_tasks(run.id)?
+                    .into_iter()
+                    .filter(|record| record.task.status != TaskStatus::Completed)
+                    .map(|record| record.task.id)
+                    .collect(),
+            });
+            let event = event_for(
+                ctx,
+                Some(run.project_id),
+                Some(run.id),
+                None,
+                "run.limit_expired",
+                json!({"reason":"run duration limit reached","remaining_task_ids":expired.outcome.as_ref().unwrap().remaining_task_ids}),
+            );
+            let mut updated = run.clone();
+            // Mark the run stopped so it is not offered as available work; the
+            // recorded outcome explains how a supervisor may resume it.
+            updated.status = RunStatus::Stopped;
+            updated.outcome = expired.outcome;
+            let changes = vec![self.bump_run(&mut updated, revision)?];
+            self.commit_run(
+                ctx,
+                "runs.limit_expired",
+                &IdempotencyKey(format!("expired:{}", run.id.0)),
+                &json!({"run_id":run.id}),
+                &updated,
+                changes,
+                Vec::new(),
+                event,
+            )?;
+            *run = updated;
             return Err(CoreError::Recoverable(
-                "run duration limit reached; run stopped".into(),
+                "run duration limit reached; resume after extending it".into(),
             ));
         }
         Ok(())

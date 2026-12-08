@@ -432,6 +432,26 @@ cargo build --bin tesselate
 python3 freehand/smoke.py
 ```
 
+## Publishing, awaiting, and steering
+
+`feature publish --request` pushes the validated head to a human-readable branch
+without checking it out; `approve-publish` records the capability for that exact
+branch and SHA. `feature await` blocks until a run reaches `needs-driver`,
+`needs-approval`, `needs-retry`, `finished`, `stopped`, or `failed`.
+`feature reconcile` reports or clears a stale record left by a dead driver, and
+`feature steer` writes a control message for a live worker. `feature prune`
+removes a finished run's worktrees while keeping logs, artifacts, and the branch.
+
+Review nodes accept `role_preset` (`api-seam-reviewer`,
+`behavior-parity-reviewer`, `integration-reviewer`, `final-spec-auditor`), which
+adds a scoped brief and a soft budget. Budgets never terminate a review; they
+prompt a verdict with explicit unverified items.
+
+Provisioning approvals are remembered per project as a hash of the copy list and
+file contents. Start requests are their own approval; the only remaining
+interactive gates are a deliberate human `choose` node and an explicit waiver of
+non-conventional commits.
+
 ## Live status
 
 Watch active OMP-coordinated runs, grouped by `run_id`, with one line per agent:
