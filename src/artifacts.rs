@@ -518,6 +518,7 @@ fn is_credential_event(event_type: &str) -> bool {
 fn role_label(role: crate::core::Role) -> &'static str {
     match role {
         crate::core::Role::Supervisor => "supervisor",
+        crate::core::Role::Driver => "driver",
         crate::core::Role::Coder => "coder",
         crate::core::Role::Reviewer => "reviewer",
         crate::core::Role::Cli => "cli",

@@ -194,6 +194,7 @@ fn fixture(repo_count: usize) -> Fixture {
         outstanding_integration_steps: vec![],
         outcome: None,
         comparison: None,
+        driver: None,
     };
     insert(
         &db,

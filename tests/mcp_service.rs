@@ -139,6 +139,7 @@ impl Coordination for PersistedCoordination {
             outstanding_integration_steps: vec![],
             outcome: None,
             comparison: None,
+        driver: None,
         };
         self.db
             .commit_mutation(MutationInput {

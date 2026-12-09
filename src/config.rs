@@ -33,6 +33,7 @@ struct RawProjectConfig {
     workflow: WorkflowLimits,
     review: ReviewPolicy,
     human: Option<HumanGatePolicy>,
+    notify: Option<crate::core::NotificationRoutes>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -146,6 +147,7 @@ fn validate(raw: RawProjectConfig, base_dir: &Path) -> Result<ValidatedProjectCo
         workflow_limits: raw.workflow,
         review_policy: raw.review,
         human_gates: raw.human,
+        notify: raw.notify,
     })
 }
 

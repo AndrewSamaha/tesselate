@@ -96,6 +96,7 @@ fn seed_run(db: &Database, ctx: &SessionContext, run_id: RunId) -> ProjectId {
         outstanding_integration_steps: Vec::new(),
         outcome: None,
         comparison: None,
+        driver: None,
     };
     let changes = vec![
         StateChange::insert(
