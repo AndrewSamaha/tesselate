@@ -164,7 +164,7 @@ pub enum CredentialAction {
         #[arg(long, default_value = "local-supervisor")]
         actor_name: String,
     },
-    /// Issue a coder, reviewer, or CLI credential from a supervisor credential.
+    /// Issue a driver, coder, reviewer, or CLI credential from a supervisor credential.
     Issue {
         #[arg(long)]
         actor_name: String,
@@ -183,6 +183,7 @@ pub enum CredentialAction {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum CredentialRole {
+    Driver,
     Coder,
     Reviewer,
     Cli,
@@ -382,6 +383,7 @@ pub fn execute(
                 let ctx = supervisor_context(app, credential_file)?;
                 let key = IdempotencyKey(idempotency_key);
                 let issued = match role {
+                    CredentialRole::Driver => app.issue_driver(&ctx, &actor_name, key)?,
                     CredentialRole::Coder => {
                         app.issue_agent(&ctx, &actor_name, AgentRole::Coder, key)?
                     }

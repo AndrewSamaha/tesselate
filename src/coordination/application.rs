@@ -215,6 +215,10 @@ impl Application {
         self.sessions.issue_agent(supervisor, actor_name, role, key)
     }
 
+    pub fn issue_driver(&self, supervisor: &SessionContext, actor_name: &str, key: IdempotencyKey) -> CoreResult<IssuedCredential> {
+        self.sessions.issue_driver(supervisor, actor_name, key)
+    }
+
     pub fn issue_cli(
         &self,
         supervisor: &SessionContext,

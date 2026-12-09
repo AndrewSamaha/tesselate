@@ -837,3 +837,14 @@ fn seed<T: Serialize + for<'de> Deserialize<'de>>(
     })
     .unwrap();
 }
+
+#[test]
+fn driver_credential_is_distinct_and_secret_is_returned_once() {
+    let f = fixture();
+    let issued = f.manager.issue_driver(&f.supervisor, "driver", IdempotencyKey("driver".into())).unwrap();
+    let driver = f.manager.authenticate(credential_secret(&issued)).unwrap();
+    assert_eq!(driver.role(), Role::Driver);
+    let replay = f.manager.issue_driver(&f.supervisor, "driver", IdempotencyKey("driver".into())).unwrap();
+    assert!(replay.secret.is_none());
+    assert!(matches!(f.manager.issue_driver(&driver, "other", IdempotencyKey("other".into())), Err(CoreError::Forbidden)));
+}
