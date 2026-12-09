@@ -243,6 +243,7 @@ impl TaskEngine {
             outstanding_integration_steps: Vec::new(),
             outcome: None,
             comparison,
+            driver: None,
         };
         self.ensure_transition(
             ctx,
@@ -607,6 +608,7 @@ impl TaskEngine {
         if let Some(prior) = self.prior_task(ctx, OP, &key, &request)? {
             return Ok(prior);
         }
+        super::capabilities::require(ctx, OP)?;
         require_role(ctx, Role::Coder)?;
         let (mut run, run_revision) = self.load_task_run(request.task_id)?;
         self.ensure_run_active(ctx, &mut run, run_revision)?;
@@ -1020,6 +1022,7 @@ impl TaskEngine {
         if let Some(prior) = self.prior_task(ctx, OP, &key, &request)? {
             return Ok(prior);
         }
+        super::capabilities::require(ctx, OP)?;
         require_role(ctx, Role::Coder)?;
         if request.commits.is_empty() {
             return Err(CoreError::Invalid(
@@ -1125,7 +1128,7 @@ impl TaskEngine {
         if let Some(prior) = self.prior_task(ctx, OP, &key, &request)? {
             return Ok(prior);
         }
-        require_role(ctx, Role::Supervisor)?;
+        super::capabilities::require(ctx, OP)?;
         let (mut run, run_revision) = self.load_task_run(request.task_id)?;
         self.ensure_run_active(ctx, &mut run, run_revision)?;
         let (mut record, task_revision) = self.load_task(request.task_id)?;
@@ -1213,7 +1216,7 @@ impl TaskEngine {
         if let Some(prior) = self.prior_run(ctx, OP, &key, &request)? {
             return Ok(prior);
         }
-        require_role(ctx, Role::Supervisor)?;
+        super::capabilities::require(ctx, OP)?;
         if request.commit_id.trim().is_empty() || request.reason.trim().is_empty() {
             return Err(CoreError::Invalid(
                 "a comparison selection requires a commit ID and approval reason".into(),
@@ -1296,7 +1299,7 @@ impl TaskEngine {
         {
             return Ok(prior);
         }
-        require_role(ctx, Role::Supervisor)?;
+        super::capabilities::require(ctx, OP)?;
         if request.reason.trim().is_empty() {
             return Err(CoreError::Invalid("repair reason is required".into()));
         }
@@ -1419,7 +1422,7 @@ impl TaskEngine {
         if let Some(prior) = self.prior_run(ctx, OP, &key, &request)? {
             return Ok(prior);
         }
-        require_role(ctx, Role::Supervisor)?;
+        super::capabilities::require(ctx, OP)?;
         let (mut run, run_revision) = self.load_run(request.run_id)?;
         self.ensure_run_active(ctx, &mut run, run_revision)?;
         let selected = if let Some(comparison) = &run.comparison {
@@ -1909,11 +1912,12 @@ impl TaskEngine {
 }
 
 fn require_role(ctx: &SessionContext, role: Role) -> CoreResult<()> {
-    if ctx.role() == role {
-        Ok(())
-    } else {
-        Err(CoreError::Forbidden)
-    }
+    super::capabilities::require(ctx, match role {
+        Role::Supervisor => "supervisor",
+        Role::Coder => "coder",
+        Role::Reviewer => "reviewer",
+        Role::Driver | Role::Cli => return Err(CoreError::Forbidden),
+    })
 }
 
 fn validate_limits(limits: &WorkflowLimits) -> CoreResult<()> {

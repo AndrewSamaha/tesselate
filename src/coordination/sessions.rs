@@ -735,9 +735,7 @@ impl SessionManager {
         key: IdempotencyKey,
     ) -> CoreResult<Mutation<Message>> {
         let context_guard = self.context_guard(ctx)?;
-        if !matches!(ctx.role(), Role::Supervisor | Role::Coder | Role::Reviewer) {
-            return Err(CoreError::Forbidden);
-        }
+        super::capabilities::require(ctx, "messages.send")?;
         if request.body.trim().is_empty() {
             return Err(CoreError::Invalid("message body is required".into()));
         }
@@ -841,9 +839,7 @@ impl SessionManager {
         request: ReadMessages,
     ) -> CoreResult<Page<Message>> {
         self.context_guard(ctx)?;
-        if !matches!(ctx.role(), Role::Supervisor | Role::Coder | Role::Reviewer) {
-            return Err(CoreError::Forbidden);
-        }
+        super::capabilities::require(ctx, "messages.read")?;
         self.db
             .load::<Project>(EntityKind::Project, &request.project_id.0.to_string())
             .map_err(storage_error)?

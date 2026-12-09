@@ -45,7 +45,7 @@ impl HumanCoordinator {
         if let Some(prior) = self.prior(ctx, OP_REQUEST, &key, &request)? {
             return Ok(prior);
         }
-        require_role(ctx, Role::Supervisor)?;
+        super::capabilities::require(ctx, "human.request")?;
         validate_request(&request)?;
         let run_id = self.validate_scope(request.project_id, request.run_id, request.task_id)?;
         let decision = HumanDecision {
@@ -623,22 +623,11 @@ fn full_hash(value: &str) -> String {
         .collect()
 }
 
-fn require_role(ctx: &SessionContext, role: Role) -> CoreResult<()> {
-    if ctx.role() == role {
-        Ok(())
-    } else {
-        Err(CoreError::Forbidden)
-    }
-}
 fn require_reader(ctx: &SessionContext) -> CoreResult<()> {
-    if matches!(ctx.role(), Role::Supervisor | Role::Cli) {
-        Ok(())
-    } else {
-        Err(CoreError::Forbidden)
-    }
+    super::capabilities::require(ctx, "human.list")
 }
 fn require_resolver(ctx: &SessionContext) -> CoreResult<()> {
-    require_reader(ctx)
+    super::capabilities::require(ctx, "human.resolve")
 }
 fn storage_error(error: PersistenceError) -> CoreError {
     match error {
@@ -771,6 +760,7 @@ mod tests {
             outstanding_integration_steps: Vec::new(),
             outcome: None,
             comparison: None,
+        driver: None,
         };
         insert(
             &db,

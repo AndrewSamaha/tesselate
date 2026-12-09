@@ -961,7 +961,7 @@ impl GitWorkspaceManager {
         ctx: &SessionContext,
         task_id: TaskId,
     ) -> CoreResult<(Run, i64, AssignmentRecord, i64)> {
-        if !matches!(ctx.role(), Role::Coder | Role::Supervisor) {
+        if !crate::coordination::capabilities::allows(ctx.role(), "workspaces.request") {
             return Err(CoreError::Forbidden);
         }
         let (task, _) = self
@@ -1057,7 +1057,7 @@ impl GitWorkspaceManager {
                     Err(CoreError::Forbidden)
                 }
             }
-            _ => Err(CoreError::Forbidden),
+            Role::Driver | Role::Cli | Role::Coder => Err(CoreError::Forbidden),
         }
     }
 

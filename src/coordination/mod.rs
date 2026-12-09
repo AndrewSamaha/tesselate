@@ -1,6 +1,7 @@
 //! Transport-independent coordination operations.
 
 pub mod application;
+pub mod capabilities;
 pub mod human;
 pub mod reviews;
 pub mod sessions;
