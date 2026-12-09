@@ -1,0 +1,8 @@
+# Launch Codex with prompt support; agents need no shared build state here.
+agent: codex
+files:
+  symlink: []
+panes:
+  - command: <agent>
+    focus: true
+  - split: horizontal
