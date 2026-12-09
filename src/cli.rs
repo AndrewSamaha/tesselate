@@ -140,6 +140,8 @@ pub enum HarnessAction {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum GraphAction {
+    Attach,
+    Detach,
     Start,
     Resume,
     Continue,
@@ -755,6 +757,9 @@ fn dispatch(
             CreateComparisonRun,
             |a: &Application, c, r, k| a.create_comparison_run(c, r, k)
         ),
+        "tesselate.v1.runs.driver.attach" => mutation!(DriverTransition, |a: &Application, c, r, k| a.attach_driver(c, r, k)),
+        "tesselate.v1.runs.driver.detach" => mutation!(DriverTransition, |a: &Application, c, r, k| a.detach_driver(c, r, k)),
+        "tesselate.v1.runs.driver.decision" => mutation!(DriverDecision, |a: &Application, c, r, k| a.driver_decision(c, r, k)),
         "tesselate.v1.runs.select_candidate" => mutation!(
             SelectCandidate,
             |a: &Application, c, r, k| a.select_candidate(c, r, k)
@@ -1322,6 +1327,78 @@ completion_approval = {completion_gate}
                     actor_name: "coder".into(),
                     role: CredentialRole::Coder,
                     idempotency_key: "issue-coder".into(),
+                },
+            },
+        )
+        .unwrap();
+        assert!(replay["credential"].is_null());
+        assert!(replay["replayed"].as_bool().unwrap());
+    }
+
+    #[test]
+    fn driver_credentials_use_existing_private_file_contract() {
+        let fixture = Fixture::new();
+        let app = fixture.app();
+        let state = fixture.0.join("state");
+        let bootstrap = execute(
+            &app,
+            &state,
+            None,
+            Command::Credential {
+                action: CredentialAction::Bootstrap {
+                    actor_name: "supervisor".into(),
+                },
+            },
+        )
+        .unwrap();
+        let supervisor_path = PathBuf::from(bootstrap["credential_file"].as_str().unwrap());
+        assert_eq!(
+            fs::read_to_string(&supervisor_path).unwrap(),
+            bootstrap["credential"].as_str().unwrap()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&supervisor_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        let issued = execute(
+            &app,
+            &state,
+            Some(&supervisor_path),
+            Command::Credential {
+                action: CredentialAction::Issue {
+                    actor_name: "driver".into(),
+                    role: CredentialRole::Driver,
+                    idempotency_key: "issue-driver".into(),
+                },
+            },
+        )
+        .unwrap();
+        assert!(issued["credential"].as_str().is_some());
+        let coder_path = PathBuf::from(issued["credential_file"].as_str().unwrap());
+        assert_eq!(
+            fs::read_to_string(&coder_path).unwrap(),
+            issued["credential"].as_str().unwrap()
+        );
+        assert_eq!(app.authenticate(issued["credential"].as_str().unwrap()).unwrap().role(), Role::Driver);
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&coder_path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(fs::metadata(state.join("credentials")).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        let replay = execute(
+            &app,
+            &state,
+            Some(&supervisor_path),
+            Command::Credential {
+                action: CredentialAction::Issue {
+                    actor_name: "driver".into(),
+                    role: CredentialRole::Driver,
+                    idempotency_key: "issue-driver".into(),
                 },
             },
         )

@@ -1202,3 +1202,133 @@ fn repair_reset_attempts_restores_a_fresh_attempt_budget() {
         .value;
     assert_eq!(claimed.attempts, 1);
 }
+
+#[test]
+fn driver_attachment_history_fences_stale_sessions_and_survives_reopen() {
+    let temp = TempDb::new();
+    let db = Database::open(&temp.0).unwrap();
+    let supervisor = context(Role::Supervisor);
+    let project = seed_project(&db, &supervisor);
+    let engine = engine(db.clone());
+    let run = engine
+        .create_run(
+            &supervisor,
+            CreateRun {
+                project_id: project,
+                goal: "driver run".into(),
+            },
+            IdempotencyKey("run".into()),
+        )
+        .unwrap()
+        .value;
+    // SQLite stores JSON; records written before ADR-0013 omit driver entirely.
+    let mut legacy = serde_json::to_value(&run).unwrap();
+    legacy.as_object_mut().unwrap().remove("driver");
+    assert!(serde_json::from_value::<Run>(legacy)
+        .unwrap()
+        .driver
+        .is_none());
+    let driver = context(Role::Driver);
+    let other = context(Role::Driver);
+    let decision = DriverDecision {
+        run_id: run.id,
+        reason: "retry validation after fixing environment".into(),
+        decision: DriverDecisionKind::Retry,
+    };
+    assert!(
+        matches!(engine.driver_decision(&driver, decision.clone(), IdempotencyKey("retry".into())), Err(CoreError::Recoverable(message)) if message.contains("no driver attached"))
+    );
+    let request = DriverTransition {
+        run_id: run.id,
+        reason: "human asked this session to drive".into(),
+    };
+    assert!(matches!(
+        engine.driver_attachment(
+            &context(Role::Coder),
+            request.clone(),
+            IdempotencyKey("forbidden".into()),
+            true
+        ),
+        Err(CoreError::Forbidden)
+    ));
+    let attached = engine
+        .driver_attachment(
+            &driver,
+            request.clone(),
+            IdempotencyKey("attach".into()),
+            true,
+        )
+        .unwrap();
+    assert_eq!(
+        attached.value.driver.as_ref().unwrap().session_id,
+        driver.session_id()
+    );
+    assert!(
+        engine
+            .driver_attachment(
+                &driver,
+                request.clone(),
+                IdempotencyKey("attach".into()),
+                true
+            )
+            .unwrap()
+            .replayed
+    );
+    assert!(matches!(
+        engine.driver_decision(&other, decision.clone(), IdempotencyKey("stale".into())),
+        Err(CoreError::Recoverable(_))
+    ));
+    engine
+        .driver_decision(&driver, decision.clone(), IdempotencyKey("retry".into()))
+        .unwrap();
+    let detached = engine
+        .driver_attachment(
+            &driver,
+            request.clone(),
+            IdempotencyKey("detach".into()),
+            false,
+        )
+        .unwrap();
+    assert!(detached.value.driver.unwrap().detached_at.is_some());
+    assert!(matches!(
+        engine.driver_decision(
+            &driver,
+            decision.clone(),
+            IdempotencyKey("retry-new".into())
+        ),
+        Err(CoreError::Recoverable(_))
+    ));
+    engine
+        .driver_attachment(&other, request, IdempotencyKey("reattach".into()), true)
+        .unwrap();
+    let reopened = Database::open(&temp.0).unwrap();
+    let stored = reopened
+        .load::<Run>(EntityKind::Run, &run.id.0.to_string())
+        .unwrap()
+        .unwrap()
+        .0;
+    assert_eq!(stored.driver.unwrap().actor_id, other.actor_id());
+    let events = reopened
+        .events_after(
+            EventScope {
+                project_id: None,
+                run_id: Some(run.id),
+                task_id: None,
+            },
+            None,
+            100,
+        )
+        .unwrap()
+        .items;
+    let driver_events: Vec<_> = events
+        .iter()
+        .filter(|event| event.event_type.starts_with("run.driver_"))
+        .collect();
+    assert_eq!(driver_events.len(), 4);
+    assert!(driver_events
+        .iter()
+        .all(|event| event.payload["role"] == "driver"
+            && event.payload["reason"]
+                .as_str()
+                .is_some_and(|reason| !reason.is_empty())));
+}

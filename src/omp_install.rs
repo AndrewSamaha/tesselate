@@ -34,6 +34,8 @@ struct BridgeConfig {
     state_dir: PathBuf,
     workspace_root: PathBuf,
     supervisor_credential_file: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    driver_credential_file: Option<PathBuf>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -283,6 +285,21 @@ fn select_credential(app: &Application, state: &Path, explicit: Option<&Path>, p
     Ok(file)
 }
 
+fn select_driver_credential(app: &Application, state: &Path, supervisor: &Path, prior_config: &Path) -> Result<PathBuf, CliError> {
+    if let Some(config) = existing_file(prior_config)? {
+        let config: BridgeConfig = serde_json::from_slice(&config)?;
+        if let Some(path) = config.driver_credential_file {
+            let path = credential_path(&path)?;
+            if app.authenticate(fs::read_to_string(&path)?.trim()).is_ok_and(|ctx| ctx.role() == Role::Driver) {
+                return Ok(path);
+            }
+        }
+    }
+    let ctx = local_supervisor_context(app, supervisor)?;
+    let response = credential_response(state, app.issue_driver(&ctx, "local-driver", IdempotencyKey(format!("driver-install:{}", Uuid::new_v4())))?)?;
+    Ok(serde_json::from_value(response["credential_file"].clone())?)
+}
+
 pub(super) fn install(app: &Application, state: &Path, credential: Option<&Path>) -> Result<Value, CliError> {
     let agent = agent_dir()?;
     let workspace = fs::canonicalize(workspace_root()?)?;
@@ -301,6 +318,7 @@ fn install_with_agent(app: &Application, state: &Path, credential: Option<&Path>
         state_dir: state.to_owned(),
         workspace_root: workspace,
         supervisor_credential_file: selected.clone(),
+        driver_credential_file: Some(select_driver_credential(app, state, &selected, &paths[2])?),
     };
     let config = serde_json::to_vec_pretty(&config)?;
     let contents = [EXTENSION.as_bytes(), SKILL.as_bytes(), config.as_slice(), WORKFLOW_MODULE.as_bytes(), ROLES_MODULE.as_bytes()];

@@ -9,7 +9,7 @@ import { listWorkflowTemplates, parseWorkflowGraph, producesCommit, readWorkflow
 import { ROLE_PRESETS, rolePreset, rolePrompt } from "./roles.ts";
 import type { WorkflowGraph, WorkflowNode } from "./workflow.ts";
 
-export type Config = { binary: string; state_dir: string; workspace_root: string; supervisor_credential_file: string; harness?: "freehand"; notify_webhook?: string };
+export type Config = { binary: string; state_dir: string; workspace_root: string; supervisor_credential_file: string; driver_credential_file?: string; harness?: "freehand"; notify_webhook?: string };
 type Harness = "omp" | "freehand";
 function requireHarness(config: Config, handoff: { harness?: Harness }): void {
   const harness = handoff.harness ?? "omp";
@@ -35,7 +35,8 @@ type DesignDecision = ({ status: "ready"; ux: UXBrief } & PlanChoice)
   | { status: "blocked"; reason: string };
 type SelectedPlan = PlanChoice & { proposal: PlanProposal; ux?: UXBrief };
 type Limits = { max_task_retries: number; max_review_rounds: number; max_concurrent_assignments?: number };
-type RunSummary = { id: string; status: string; goal: string; limits?: Limits;
+type DriverAttachment = { actor_id: string; session_id: string; attached_at: string; detached_at: string | null };
+type RunSummary = { driver?: DriverAttachment; id: string; status: string; goal: string; limits?: Limits;
   comparison?: { workflow: Workflow; candidates: [string, string]; winner?: Winner | null } };
 type RepairResult = { run: RunSummary; task: TaskState };
 type TaskState = { id: string; status: string; attempts?: number };
@@ -72,6 +73,7 @@ type GraphState = WorkflowSelection & {
 };
 type FeatureWorkflow = Workflow | WorkflowSelection;
 export type RunRecord = TaskLane & ValidationState & {
+  driver?: DriverAttachment;
   harness?: Harness;
   version: 1; project_id: string; repository_id: string; repository: string; run_id: string;
   base: string; base_branch: string; branch: string; integration_dir: string;
@@ -101,6 +103,7 @@ function configAt(path: string): Config {
   for (const key of ["binary", "state_dir", "workspace_root", "supervisor_credential_file"]) {
     if (typeof c[key] !== "string" || !isAbsolute(c[key] as string)) throw new Error(`Invalid ${key} in Tesselate OMP configuration; reinstall the extension.`);
   }
+  if (c.driver_credential_file !== undefined && (typeof c.driver_credential_file !== "string" || !isAbsolute(c.driver_credential_file))) throw new Error("Invalid driver_credential_file.");
   return c as Config;
 }
 function selectedModel(ctx: { model?: unknown; models?: { current?: () => unknown } }): string | undefined {
@@ -220,6 +223,22 @@ function mutationKey(record: RunRecord, action: string): string { return `omp:${
 async function mutate<T = Record<string, unknown>>(config: Config, record: RunRecord, op: string, params: unknown, action: string, credential = config.supervisor_credential_file): Promise<T> {
   return value(await call<{ value: T }>(config, credential, op, params, mutationKey(record, action)));
 }
+function driverCredential(config: Config): string {
+  if (!config.driver_credential_file) throw new Error("No driver credential configured; issue --role driver and set driver_credential_file, then explicitly attach the session.");
+  return config.driver_credential_file;
+}
+export async function attachDriver(config: Config, record: RunRecord, reason: string, attach = true): Promise<RunRecord> {
+  if (!reason.trim()) throw new Error("Supply a reason for driver attachment or detachment.");
+  const run = value(await call<{ value: RunSummary }>(config, driverCredential(config),
+    attach ? "runs.driver.attach" : "runs.driver.detach", { run_id: record.run_id, reason }, randomUUID()));
+  record.driver = run.driver; save(record, config);
+  return record;
+}
+async function driverDecision(config: Config, record: RunRecord, decision: "retry" | "publish_approval", reason?: string): Promise<void> {
+  if (!reason?.trim()) throw new Error("Supply a reason for the driver decision.");
+  await call(config, driverCredential(config), "runs.driver.decision", { run_id: record.run_id, decision, reason }, randomUUID());
+}
+
 type NotificationChannel = "tool_result" | "agent_message";
 type TimelineEvent =
   | { kind: "worker_attempt_started"; attempt_id: string; worker: string; role: string; model?: string }
@@ -2002,16 +2021,23 @@ async function runsForRepo(config: Config, repo: string): Promise<Array<{ run: R
   const runs = await listed<RunSummary>(config, config.supervisor_credential_file, "runs.list", { project_id: ensured.project_id });
   return runs.flatMap(run => {
     const record = load(config, run.id);
+    if (record?.repository === repo) record.driver = run.driver;
     return record?.repository === repo ? [{ run, record }] : [];
   });
 }
 async function resumableRuns(config: Config, repo: string): Promise<Array<{ run: RunSummary; record: RunRecord }>> {
   return (await runsForRepo(config, repo)).filter(item => item.run.status === "active" || item.run.status === "completed");
 }
-async function resumeRecord(config: Config, record: RunRecord, ui: UIOps, workerModel?: string): Promise<RunRecord> {
+export async function resumeRecord(config: Config, record: RunRecord, ui: UIOps, workerModel?: string, retry = false, reason?: string): Promise<RunRecord> {
   requireHarness(config, record);
   ui.onRun?.(record.run_id);
   if (record.phase === "done") { writeCompletion(config, record); return record; }
+  const failedValidation = [record, ...Object.values(record.graph?.lanes ?? {}), ...(record.comparison?.lanes ?? [])]
+    .some(state => Boolean(state.validation_log && !state.validation_passed));
+  if (failedValidation || (config.driver_credential_file && record.error)) {
+    if (!retry) throw new Error("Prior validation failed or was interrupted; explicitly attach a driver and resume with retry=true and a reason.");
+    await driverDecision(config, record, "retry", reason);
+  }
   record.error = undefined;
   save(record, config);
   try { unlinkSync(completionPath(config, record.run_id)); } catch { /* No stale completion report. */ }
@@ -2033,7 +2059,7 @@ async function resumeRecord(config: Config, record: RunRecord, ui: UIOps, worker
   ui.notify(`Resuming Tesselate run ${record.run_id} on ${record.branch}; no new run will be created.`, "info");
   return supervise(config, record, ui);
 }
-export async function resumeFeature(config: Config, cwd: string, ui: UIOps, requestedId?: string, workerModel?: string, retry = false): Promise<RunRecord> {
+export async function resumeFeature(config: Config, cwd: string, ui: UIOps, requestedId?: string, workerModel?: string, retry = false, reason?: string): Promise<RunRecord> {
   const repo = await chooseRepo(cwd, config, ui);
   const intent = readIntent(config, repo);
   if (intent && (!requestedId || requestedId === intent.run_id)) {
@@ -2052,7 +2078,7 @@ export async function resumeFeature(config: Config, cwd: string, ui: UIOps, requ
     chosen = runs[labels.indexOf(selection)];
   }
   if (!chosen) throw new Error(`Tesselate run ${requestedId ?? "selection"} was not found for ${repo}.`);
-  return resumeRecord(config, chosen.record, ui, workerModel);
+  return resumeRecord(config, chosen.record, ui, workerModel, retry, reason);
 }
 
 function workflowReply(record: RunRecord) {
@@ -2128,7 +2154,7 @@ async function clearPublishApproval(config: Config, record: RunRecord): Promise<
 // Publishing is outward-facing. The driver pre-authorizes the exact target SHA;
 // a push is then local and leaves the working retryable on failure.
 export async function publishRun(config: Config, repo: string, id: string, options: {
-  branch?: string; title?: string; body?: string; draft?: boolean; accept?: boolean;
+  branch?: string; title?: string; body?: string; draft?: boolean; accept?: boolean; reason?: string;
 } = {}): Promise<RunRecord> {
   const record = workflowRecord(config, repo, id);
   if (record.phase !== "done" || !record.validation_passed || !record.last_head) {
@@ -2153,6 +2179,7 @@ export async function publishRun(config: Config, repo: string, id: string, optio
     return record;
   }
   if (options.accept) {
+    await driverDecision(config, record, "publish_approval", options.reason);
     writeApproval(config, repo, `publish:${branch}`, tuple, "driver");
     save(record, config);
     return publishRun(config, repo, id, { ...options, accept: false });
@@ -2160,10 +2187,11 @@ export async function publishRun(config: Config, repo: string, id: string, optio
   save(record, config);
   return record;
 }
-export async function approvePublish(config: Config, repo: string, id: string, accept: boolean): Promise<RunRecord> {
+export async function approvePublish(config: Config, repo: string, id: string, accept: boolean, reason?: string): Promise<RunRecord> {
   const record = workflowRecord(config, repo, id);
   if (!record.publish) throw new Error("Call publish first to name the target branch and SHA.");
   if (!accept) throw new Error("Publish was not approved.");
+  await driverDecision(config, record, "publish_approval", reason);
   writeApproval(config, repo, `publish:${record.publish.branch!}`,
     publishTuple(record.repository, record.publish.branch!, record.publish.sha!), "human");
   return publishRun(config, repo, id, {});
@@ -2278,13 +2306,20 @@ export function pruneRun(config: Config, repo: string, id: string): { run_id: st
   return { run_id: id, state, removed, skipped };
 }
 
-export function workflowStatus(config: Config, repo: string, id?: string) {
+export async function workflowStatus(config: Config, repo: string, id?: string) {
   const root = join(config.state_dir, "omp-runs");
   const entries = existsSync(root) ? readdirSync(root) : [];
-  const runs = (id ? [id] : entries.filter(isRunId)).flatMap(id => {
+  const ids = id ? [id] : entries.filter(isRunId);
+  const projects = new Set(ids.map(id => load(config, id)).filter(record => record?.repository === repo).map(record => record!.project_id));
+  const canonical = new Map<string, RunSummary>();
+  for (const project_id of projects) {
+    for (const run of await listed<RunSummary>(config, config.driver_credential_file ?? config.supervisor_credential_file, "runs.list", { project_id })) canonical.set(run.id, run);
+  }
+  const runs = ids.flatMap(id => {
     const record = load(config, id);
+    if (record) record.driver = canonical.get(id)?.driver;
     return record?.repository === repo ? [{ run_id: id, harness: record.harness ?? "omp", goal: record.spec.goal,
-      phase: record.phase, state: runState(record), waiting: record.graph?.waiting, error: record.error, branch: record.branch,
+      phase: record.phase, state: runState(record), driver: record.driver, driver_attached: Boolean(record.driver && !record.driver.detached_at), waiting: record.graph?.waiting, error: record.error, branch: record.branch,
       integration_dir: record.integration_dir, validation_log: record.validation_log, validation_passed: record.validation_passed,
       publish: record.publish, approvals: Object.keys(readApprovals(config, repo)), updated: recordUpdated(config, id) }] : [];
   }).sort((a, b) => b.updated - a.updated);
@@ -2550,7 +2585,7 @@ export default function tesselateExtension(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "tesselate_feature_workflow",
     label: "Manage Tesselate workflows",
-    description: "Manage a driver-authored Tesselate run: continue a batch or decision; await a state (needs-driver, needs-approval, needs-retry, finished, stopped, failed) instead of polling; resume with retry when validation was interrupted; publish a completed run to a human-readable branch; approve-publish; reconcile a stale record; or steer a live worker with STOP_AND_REPORT, NARROW_SCOPE, or RETURN_VERDICT. Inspect, save, and revise workflow templates here too.",
+    description: "Manage a driver-authored Tesselate run: attach or detach a driver with a reason; continue a batch or decision; await a state (needs-driver, needs-approval, needs-retry, finished, stopped, failed) instead of polling; resume with retry when validation was interrupted; publish a completed run to a human-readable branch; approve-publish; reconcile a stale record; or steer a live worker with STOP_AND_REPORT, NARROW_SCOPE, or RETURN_VERDICT. Inspect, save, and revise workflow templates here too.",
     parameters: pi.zod.object({
       action: pi.zod.string(), reference: pi.zod.string().optional(), name: pi.zod.string().optional(),
       run_id: pi.zod.string().optional(), workflow_graph: pi.zod.string().optional(),
@@ -2602,12 +2637,12 @@ export default function tesselateExtension(pi: ExtensionAPI): void {
         if (action === "publish") {
           if (!run_id) throw new Error("Specify a completed run to publish.");
           const result = await publishRun(config, repo, run_id, { branch: params.branch, title: params.title,
-            body: params.body, draft: params.draft, accept: params.accept });
+            body: params.body, draft: params.draft, accept: params.accept, reason });
           return reply(JSON.stringify(result.publish, null, 2), result.publish?.status === "needs-approval");
         }
         if (action === "approve-publish") {
           if (!run_id) throw new Error("Specify a run whose publish is pending.");
-          const result = await approvePublish(config, repo, run_id, params.accept === true);
+          const result = await approvePublish(config, repo, run_id, params.accept === true, reason);
           return reply(JSON.stringify(result.publish, null, 2));
         }
         if (action === "reconcile") {
@@ -2618,11 +2653,15 @@ export default function tesselateExtension(pi: ExtensionAPI): void {
           if (!run_id || !params.worker || !params.steer_kind) throw new Error("Specify run_id, worker, and steer_kind.");
           return reply(JSON.stringify(await steerRun(config, repo, run_id, params.worker, params.steer_kind, params.note), null, 2));
         }
+        if (action === "attach" || action === "detach") {
+          if (!record || !reason) throw new Error("Supply run_id and reason to attach or detach the driver.");
+          return reply(JSON.stringify((await attachDriver(config, record, reason, action === "attach")).driver));
+        }
         if (action === "resume") {
           if (!run_id) throw new Error("Specify a run ID to resume.");
-          return workflowReply(await resumeFeature(config, repo, ctx.ui, run_id, selectedModel(ctx), params.retry === true));
+          return workflowReply(await resumeFeature(config, repo, ctx.ui, run_id, selectedModel(ctx), params.retry === true, reason));
         }
-        if (action !== "continue") throw new Error("Actions: list, inspect, save, revise, continue, await, publish, approve-publish, reconcile, steer, resume.");
+        if (action !== "continue") throw new Error("Actions: list, inspect, save, revise, attach, detach, continue, await, publish, approve-publish, reconcile, steer, resume.");
         if (!record) throw new Error("Choose an unfinished driver-authored run to continue.");
         return workflowReply(await continueWorkflow(config, record, ctx.ui, {
           batch: workflow_graph === undefined ? undefined : JSON.parse(workflow_graph), decision, reason,

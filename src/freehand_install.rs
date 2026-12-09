@@ -112,6 +112,7 @@ pub(in crate::cli) fn install(
         state_dir: state.to_owned(),
         workspace_root,
         supervisor_credential_file: selected.clone(),
+        driver_credential_file: Some(select_driver_credential(app, state, &selected, &paths[4])?),
     })?;
     let skill = FREEHAND_SKILL.replace(
         "@FEATURE_COMMAND@",

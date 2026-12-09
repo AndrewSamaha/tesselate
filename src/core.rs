@@ -666,6 +666,12 @@ pub trait CredentialIssuer: Send + Sync {
         actor_name: &str,
         key: IdempotencyKey,
     ) -> CoreResult<IssuedCredential>;
+    fn issue_driver(
+        &self,
+        supervisor: &SessionContext,
+        actor_name: &str,
+        key: IdempotencyKey,
+    ) -> CoreResult<IssuedCredential>;
     fn issue_agent(
         &self,
         supervisor: &SessionContext,
@@ -744,3 +750,20 @@ mod authentication_contract_tests {
             .is_err());
     }
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DriverTransition {
+    pub run_id: RunId,
+    pub reason: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DriverDecision {
+    pub run_id: RunId,
+    pub reason: String,
+    pub decision: DriverDecisionKind,
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DriverDecisionKind { Retry, PublishApproval }

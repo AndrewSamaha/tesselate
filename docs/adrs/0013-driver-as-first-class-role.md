@@ -127,3 +127,48 @@ norm a checked rule rather than a convention.
   `require_role`, or as a declarative table consumed by the MCP service.
 - Whether driver attachment should expire on a TTL like an assignment lease,
   and what a run should do when it does.
+
+## Phase 1 implementation
+
+F05 issues `credential issue --role driver` through the existing credential
+issuance and private-file path. OMP/Freehand installation also creates a
+separate `driver_credential_file` (reinstall to upgrade an existing installation).
+The supervisor credential remains the graph engine's credential; driver control
+operations authenticate with the driver credential.
+
+F04 exposes `runs.driver.attach` and `runs.driver.detach`, each taking `run_id`
+and a nonempty `reason`. In the CLI use `call tesselate.v1.runs.driver.attach`
+with the driver credential and an idempotency key, or `feature attach` with a
+JSON request containing `run_id` and `reason` (and `repo` when needed). The OMP
+workflow tool accepts `attach` and `detach` actions with the same fields.
+An active attachment must be detached before another session attaches. The
+latest attachment is on the run; each immutable attach/detach event preserves
+the full attachment and reason, including earlier drivers.
+
+`runs.driver.decision` records `retry` or `publish_approval` and its supplied
+reason. It checks that the authenticated actor **and session** match the active
+attachment, guarded against concurrent detachment. Validation retries require
+`retry: true` and `reason`; publish approvals also require `reason`. A missing
+attachment or a stale session is recoverable and never clears failed validation
+state. Canonical run reads include the attachment; feature status includes
+`driver_attached`.
+
+The F02 run and validated-project rows contain JSON. `Run.driver` and
+`ValidatedProjectConfig.notify` use serde defaults for absent fields, so existing
+SQLite rows and exported records need no SQL migration. Existing role strings
+and credentials are unchanged. Attachment history uses the existing event table;
+there is no new log or scheduler.
+
+The capability table is a role ceiling: existing assignment/ownership and
+coder/reviewer-only checks still apply, including where the supervisor must use
+a worker credential. It does not grant supervisors new worker authority.
+
+**D5 follow-up — notification delivery:** `[notify]` routes parse into typed
+recipients (`driver`, `supervisor`, `human`) and persist with project policy;
+role-based delivery and per-run subscription overrides are not wired.
+
+**D7 follow-up — gate ownership enforcement:** `GateOwner` has typed serde
+parsing; workflow `choose.owner` already parses worker/driver/human. Binding
+answers to the authenticated owner, including human approval provenance, remains
+a separate change. Recording a publish approval here is audit evidence, not new
+ownership enforcement.

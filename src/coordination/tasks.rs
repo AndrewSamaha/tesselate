@@ -164,6 +164,93 @@ impl TaskEngine {
         )
     }
 
+    pub fn driver_attachment(
+        &self,
+        ctx: &SessionContext,
+        request: DriverTransition,
+        key: IdempotencyKey,
+        attach: bool,
+    ) -> CoreResult<Mutation<Run>> {
+        let op = if attach {
+            "runs.driver.attach"
+        } else {
+            "runs.driver.detach"
+        };
+        super::capabilities::require(ctx, op)?;
+        if request.reason.trim().is_empty() {
+            return Err(CoreError::Invalid(
+                "driver attachment reason is required".into(),
+            ));
+        }
+        if let Some(prior) = self.prior_run(ctx, op, &key, &request)? {
+            return Ok(prior);
+        }
+        let (mut run, revision) = self.load_run(request.run_id)?;
+        if attach {
+            if run.driver.as_ref().is_some_and(|d| d.detached_at.is_none()) {
+                return Err(CoreError::Recoverable(
+                    "detach the current driver before attaching a new session".into(),
+                ));
+            }
+            run.driver = Some(DriverAttachment {
+                actor_id: ctx.actor_id(),
+                session_id: ctx.session_id(),
+                attached_at: Utc::now(),
+                detached_at: None,
+            });
+        } else {
+            ensure_attached_driver(ctx, &run)?;
+            run.driver.as_mut().unwrap().detached_at = Some(Utc::now());
+        }
+        let event = event_for(
+            ctx,
+            Some(run.project_id),
+            Some(run.id),
+            None,
+            if attach {
+                "run.driver_attached"
+            } else {
+                "run.driver_detached"
+            },
+            json!({"role":ctx.role(),"reason":request.reason,"driver":run.driver}),
+        );
+        let change = self.bump_run(&mut run, revision)?;
+        self.commit_run(ctx, op, &key, &request, &run, vec![change], vec![], event)
+    }
+
+    pub fn driver_decision(
+        &self,
+        ctx: &SessionContext,
+        request: DriverDecision,
+        key: IdempotencyKey,
+    ) -> CoreResult<Mutation<Run>> {
+        const OP: &str = "runs.driver.decision";
+        super::capabilities::require(ctx, OP)?;
+        if request.reason.trim().is_empty() {
+            return Err(CoreError::Invalid(
+                "driver decision reason is required".into(),
+            ));
+        }
+        if let Some(prior) = self.prior_run(ctx, OP, &key, &request)? {
+            return Ok(prior);
+        }
+        let (mut run, revision) = self.load_run(request.run_id)?;
+        ensure_attached_driver(ctx, &run)?;
+        let event = event_for(
+            ctx,
+            Some(run.project_id),
+            Some(run.id),
+            None,
+            match request.decision {
+                DriverDecisionKind::Retry => "run.driver_retry",
+                DriverDecisionKind::PublishApproval => "run.publish_approved",
+            },
+            json!({"role":ctx.role(),"reason":request.reason,"decision":request.decision}),
+        );
+        // A revision guard prevents a concurrent detach from racing this decision.
+        let change = self.bump_run(&mut run, revision)?;
+        self.commit_run(ctx, OP, &key, &request, &run, vec![change], vec![], event)
+    }
     pub fn create_run(
         &self,
         ctx: &SessionContext,
@@ -1270,7 +1357,7 @@ impl TaskEngine {
             Some(run.id),
             Some(selected.id),
             "run.candidate_selected",
-            json!({"task_id":selected.id,"commit_id":request.commit_id,"reason":request.reason}),
+            json!({"role":ctx.role(),"task_id":selected.id,"commit_id":request.commit_id,"reason":request.reason}),
         );
         run.comparison.as_mut().unwrap().winner = Some(ComparisonWinner {
             task_id: selected.id,
@@ -2062,3 +2149,10 @@ fn storage_error(error: PersistenceError) -> CoreError {
 
 #[cfg(test)]
 mod tests;
+
+fn ensure_attached_driver(ctx: &SessionContext, run: &Run) -> CoreResult<()> {
+    match &run.driver {
+        Some(driver) if driver.detached_at.is_none() && driver.actor_id == ctx.actor_id() && driver.session_id == ctx.session_id() => Ok(()),
+        _ => Err(CoreError::Recoverable("no driver attached for this session; explicitly attach a driver before resuming after validation failure or making a driver decision".into())),
+    }
+}

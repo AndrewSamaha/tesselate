@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
-import { AwaitingInput, approvePublish, awaitRun, continueWorkflow, isRunId, publishRun, reconcileRun, repoFor,
+import { AwaitingInput, attachDriver, approvePublish, awaitRun, continueWorkflow, isRunId, publishRun, reconcileRun, repoFor,
   pruneRun, resumeFeature, startFeature, steerRun, workflowRecord, workflowSettings, workflowStatus } from "./tesselate.ts";
 import type { Config, Spec, UIOps } from "./tesselate.ts";
 import { parseWorkflowGraph } from "./workflow.ts";
@@ -37,10 +37,12 @@ async function main(): Promise<void> {
   const allowed = {
     start: ["goal", "acceptance_criteria", "constraints", "base_branch", "validation_command", "graph", "template", "model",
       "accept_provisioning", "publish_branch"],
-    status: ["run_id"], templates: ["reference"], resume: ["run_id", "model", "retry"],
+    status: ["run_id"], templates: ["reference"], resume: ["run_id", "model", "retry", "reason"],
+    attach: ["run_id", "reason"], detach: ["run_id", "reason"],
     continue: ["run_id", "batch", "decision", "reason"],
-    publish: ["run_id", "branch", "title", "body", "draft", "accept"],
-    approve_publish: ["run_id", "accept"],
+    publish: ["run_id", "branch", "title", "body", "draft", "accept", "reason"],
+    "approve-publish": ["run_id", "accept", "reason"],
+    approve_publish: ["run_id", "accept", "reason"],
     await: ["run_id", "until", "timeout_seconds"],
     reconcile: ["run_id", "apply"],
     steer: ["run_id", "worker", "kind", "note"], prune: ["run_id"],
@@ -48,7 +50,7 @@ async function main(): Promise<void> {
   if (!allowed || Object.keys(request).some(key => key !== "repo" && !allowed.includes(key))) throw new Error(`Unknown ${action} request field.`);
   const id = string(request.run_id, "run_id", true);
   if (id && !isRunId(id)) throw new Error("A full run UUID is required.");
-  if (action === "status") { print(workflowStatus(config, repo, id)); return; }
+  if (action === "status") { print(await workflowStatus(config, repo, id)); return; }
   if (action === "templates") {
     const reference = string(request.reference, "reference", true);
     print(workflowSettings(config, repo, reference));
@@ -92,19 +94,23 @@ async function main(): Promise<void> {
     runId = record.run_id;
   } else if (action === "resume") {
     if (id) runId = id;
-    const record = await resumeFeature(config, repo, ui, id, model, request.retry === true);
+    const record = await resumeFeature(config, repo, ui, id, model, request.retry === true, string(request.reason, "reason", true));
     runId = record.run_id;
+  } else if (action === "attach" || action === "detach") {
+    if (!id) throw new Error("A full run UUID is required.");
+    runId = id;
+    await attachDriver(config, workflowRecord(config, repo, id), string(request.reason, "reason")!, action === "attach");
   } else if (action === "publish") {
     if (!id) throw new Error("A full run UUID is required.");
     runId = id;
     await publishRun(config, repo, id, {
       branch: string(request.branch, "branch", true), title: string(request.title, "title", true),
-      body: string(request.body, "body", true), draft: request.draft !== false, accept: request.accept === true,
+      body: string(request.body, "body", true), draft: request.draft !== false, accept: request.accept === true, reason: string(request.reason, "reason", true),
     });
   } else if (action === "approve-publish" || action === "approve_publish") {
     if (!id) throw new Error("A full run UUID is required.");
     runId = id;
-    await approvePublish(config, repo, id, request.accept === true);
+    await approvePublish(config, repo, id, request.accept === true, string(request.reason, "reason", true));
   } else if (action === "await") {
     if (!id) throw new Error("A full run UUID is required.");
     runId = id;
@@ -131,7 +137,7 @@ async function main(): Promise<void> {
     await continueWorkflow(config, workflowRecord(config, repo, id), ui,
       { batch: request.batch, decision: string(request.decision, "decision", true), reason: string(request.reason, "reason", true) });
   }
-  print(workflowStatus(config, repo, runId));
+  print(await workflowStatus(config, repo, runId));
 }
 
 try { await main(); }

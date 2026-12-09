@@ -420,10 +420,6 @@ impl SessionManager {
         Ok(())
     }
 
-    pub fn issue_driver(&self, supervisor: &SessionContext, actor_name: &str, key: IdempotencyKey) -> CoreResult<IssuedCredential> {
-        self.issue(supervisor, actor_name, Role::Driver, key)
-    }
-
     fn issue(
         &self,
         supervisor: &SessionContext,
@@ -998,6 +994,14 @@ impl CredentialIssuer for SessionManager {
         })
     }
 
+    fn issue_driver(
+        &self,
+        supervisor: &SessionContext,
+        actor_name: &str,
+        key: IdempotencyKey,
+    ) -> CoreResult<IssuedCredential> {
+        self.issue(supervisor, actor_name, Role::Driver, key)
+    }
     fn issue_agent(
         &self,
         supervisor: &SessionContext,

@@ -482,6 +482,30 @@ impl Application {
 }
 
 impl Coordination for Application {
+    fn attach_driver(
+        &self,
+        ctx: &SessionContext,
+        request: DriverTransition,
+        key: IdempotencyKey,
+    ) -> CoreResult<Mutation<Run>> {
+        self.tasks.driver_attachment(ctx, request, key, true)
+    }
+    fn detach_driver(
+        &self,
+        ctx: &SessionContext,
+        request: DriverTransition,
+        key: IdempotencyKey,
+    ) -> CoreResult<Mutation<Run>> {
+        self.tasks.driver_attachment(ctx, request, key, false)
+    }
+    fn driver_decision(
+        &self,
+        ctx: &SessionContext,
+        request: DriverDecision,
+        key: IdempotencyKey,
+    ) -> CoreResult<Mutation<Run>> {
+        self.tasks.driver_decision(ctx, request, key)
+    }
     fn list_projects(&self, _ctx: &SessionContext, page: PageRequest) -> CoreResult<Page<Project>> {
         self.db
             .list_entities(EntityKind::Project, &EntityScope::default(), page)
@@ -569,10 +593,11 @@ impl Coordination for Application {
 
     fn list_runs(
         &self,
-        _ctx: &SessionContext,
+        ctx: &SessionContext,
         project: ProjectId,
         page: PageRequest,
     ) -> CoreResult<Page<Run>> {
+        super::capabilities::require(ctx, "runs.list")?;
         self.db
             .list_entities(
                 EntityKind::Run,

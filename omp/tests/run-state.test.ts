@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { readApprovals, runState, writeApproval } from "../tesselate.ts";
+import { readApprovals, resumeRecord, runState, writeApproval } from "../tesselate.ts";
 
 const root = mkdtempSync(join(tmpdir(), "tesselate-run-state-"));
 const repo = join(root, "repo");
@@ -24,6 +24,12 @@ try {
     base_branch: "main", branch: "work", integration_dir: join(root, "integration"), spec: {},
     workers: {}, phase: "coding", round: 0, ...extra,
   }) as never;
+
+  const stopped = base({ phase: "integrating", validation_log: "failed-validation.log", error: "validation failed" });
+  const ui = { input: async () => undefined, select: async () => undefined, confirm: async () => false, notify: () => {} };
+  await assert.rejects(resumeRecord(config, stopped, ui), /explicitly attach a driver.*retry=true.*reason/);
+  await assert.rejects(resumeRecord(config, stopped, ui, undefined, true, "retry after correcting environment"), /No driver credential configured/);
+  assert.equal((stopped as { error: string }).error, "validation failed", "refusal preserves failed run state");
 
   assert.equal(runState(base()), "needs-driver", "idle run needs the driver");
   assert.equal(runState(base({ error: "freehand reviewer exited 1" })), "needs-retry", "transport failure is retryable");
