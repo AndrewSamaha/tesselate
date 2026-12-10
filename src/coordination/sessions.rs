@@ -552,6 +552,14 @@ impl SessionManager {
         Ok(guard)
     }
 
+    /// Whether a session's credential is still usable, for callers that must prove
+    /// staleness before overriding it (ADR-0013 supervisor recovery detach).
+    pub fn session_is_live(&self, session_id: SessionId) -> CoreResult<bool> {
+        let (_, record, _) = self.find_session(session_id)?;
+        Ok(record.status == CredentialStatus::Active
+            && record.expires_at.is_some_and(|expires| expires > Utc::now()))
+    }
+
     fn find_session(&self, session_id: SessionId) -> CoreResult<(String, CredentialRecord, i64)> {
         self.all::<CredentialRecord>(EntityKind::Credential, EntityScope::default())?
             .into_iter()

@@ -802,7 +802,12 @@ fn params_schema(tool: &str) -> Value {
             )
         }
         "tesselate.v1.runs.driver.attach" | "tesselate.v1.runs.driver.detach" => object_schema(json!({"run_id":id_schema(),"reason":string_schema()}), &["run_id", "reason"]),
-        "tesselate.v1.runs.driver.decision" => object_schema(json!({"run_id":id_schema(),"reason":string_schema(),"decision":{"type":"string","enum":["retry","publish_approval"]}}), &["run_id", "reason", "decision"]),
+        "tesselate.v1.runs.driver.decision" => object_schema(
+            json!({"run_id":id_schema(),"reason":string_schema(),
+                "decision":{"type":"string","enum":["retry","publish_approval","driver_choice"]},
+                "selection":{"type":["string","null"]}}),
+            &["run_id", "reason", "decision"],
+        ),
         "tesselate.v1.runs.select_candidate" => object_schema(
             json!({"run_id":id_schema(),"task_id":task_id,"commit_id":string_schema(),"reason":string_schema()}),
             &["run_id", "task_id", "commit_id", "reason"],

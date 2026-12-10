@@ -116,15 +116,33 @@ pub trait AssignmentLeaseStatus: Send + Sync {
     fn expired_lease_fence(&self, task_id: TaskId, owner: ActorId) -> CoreResult<LeaseFence>;
 }
 
+/// Whether an attached driver's session is still usable. A supervisor may only
+/// override an attachment it can show is stale (ADR-0013).
+pub trait DriverSessionStatus: Send + Sync {
+    fn session_is_live(&self, session_id: SessionId) -> CoreResult<bool>;
+}
+
+/// Test and legacy default: no session liveness is known, so no supervisor
+/// override is permitted. Production wires the real session store.
+pub(crate) struct NoDriverSessions;
+impl DriverSessionStatus for NoDriverSessions {
+    fn session_is_live(&self, _session_id: SessionId) -> CoreResult<bool> {
+        Ok(true)
+    }
+}
+
 pub struct TaskEngine {
     db: Database,
     policy: Arc<dyn ProjectWorkflowPolicy>,
     reviews: Arc<dyn ReviewCompletionGate>,
     human: Arc<dyn HumanTransitionGate>,
     leases: Arc<dyn AssignmentLeaseStatus>,
+    sessions: Arc<dyn DriverSessionStatus>,
 }
 
 impl TaskEngine {
+    /// Construct without a driver-session source; supervisor recovery detach then
+    /// refuses, because liveness cannot be established.
     pub fn new(
         db: Database,
         policy: Arc<dyn ProjectWorkflowPolicy>,
@@ -132,12 +150,24 @@ impl TaskEngine {
         human: Arc<dyn HumanTransitionGate>,
         leases: Arc<dyn AssignmentLeaseStatus>,
     ) -> Self {
+        Self::with_driver_sessions(db, policy, reviews, human, leases, Arc::new(NoDriverSessions))
+    }
+
+    pub fn with_driver_sessions(
+        db: Database,
+        policy: Arc<dyn ProjectWorkflowPolicy>,
+        reviews: Arc<dyn ReviewCompletionGate>,
+        human: Arc<dyn HumanTransitionGate>,
+        leases: Arc<dyn AssignmentLeaseStatus>,
+        sessions: Arc<dyn DriverSessionStatus>,
+    ) -> Self {
         Self {
             db,
             policy,
             reviews,
             human,
             leases,
+            sessions,
         }
     }
 
@@ -213,6 +243,13 @@ impl TaskEngine {
             };
             if attachment.detached_at.is_some() {
                 return Err(CoreError::Recoverable("no active driver attachment to detach".into()));
+            }
+            // Recovery exists for a revoked or expired driver, not for taking over
+            // from a live one; otherwise the attachment would mean nothing.
+            if self.sessions.session_is_live(attachment.session_id)? {
+                return Err(CoreError::Recoverable(
+                    "the attached driver session is still live; a supervisor may only detach a stale attachment".into(),
+                ));
             }
             attachment.detached_at = Some(Utc::now());
         } else {

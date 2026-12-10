@@ -148,12 +148,19 @@ impl Application {
             git.clone(),
             human.clone(),
         ));
-        let tasks = Arc::new(TaskEngine::new(
+        struct DriverSessions(Arc<SessionManager>);
+        impl crate::coordination::tasks::DriverSessionStatus for DriverSessions {
+            fn session_is_live(&self, session_id: crate::core::SessionId) -> crate::core::CoreResult<bool> {
+                self.0.session_is_live(session_id)
+            }
+        }
+        let tasks = Arc::new(TaskEngine::with_driver_sessions(
             db.clone(),
             policies.clone(),
             reviews.clone(),
             human.clone(),
             sessions.clone(),
+            Arc::new(DriverSessions(sessions.clone())),
         ));
         Ok(Self {
             db,

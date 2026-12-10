@@ -38,12 +38,18 @@ try {
   const legacy = base({ phase: "integrating", validation_log: "failed-validation.log", error: "validation failed" });
   await assert.rejects(resumeRecord(config, legacy, ui, undefined, true, "retry after correcting environment"),
     (error: Error) => !/No driver credential configured/.test(error.message));
-  // A driver-configured deployment must decide as an attached driver; a missing
-  // driver credential is then a hard error rather than a silent bypass.
-  const driverless = { ...config, driver_credential_file: join(root, "driver-token") };
+  // A driver-configured deployment must decide as an attached driver. Point the
+  // driver credential at a file that does not exist, so the failure can only come
+  // from driver authorization: an unconfigured or bypassed path would instead fail
+  // later with an unrelated provisioning or CLI error.
+  const driverless = { ...config, driver_credential_file: join(root, "missing-driver-token") };
   const gated = base({ phase: "integrating", validation_log: "failed-validation.log", error: "validation failed" });
-  await assert.rejects(resumeRecord(driverless, gated, ui, undefined, true, "retry after correcting environment"),
-    /No driver credential configured|node exited/);
+  await assert.rejects(resumeRecord(driverless, gated, ui, undefined, true, "retry after correcting environment"));
+  // The refusal must come from driver authorization, before provisioning: had the
+  // driver decision been skipped, provisioning would have run and replaced the
+  // recorded failure with its own error. The original failure must survive intact.
+  assert.equal((gated as { error: string }).error, "validation failed",
+    "driver authorization must run before provisioning, preserving the failure state");
 
   assert.equal(runState(base()), "needs-driver", "idle run needs the driver");
   assert.equal(runState(base({ error: "freehand reviewer exited 1" })), "needs-retry", "transport failure is retryable");

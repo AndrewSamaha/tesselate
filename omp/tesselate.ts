@@ -2045,9 +2045,17 @@ export async function resumeRecord(config: Config, record: RunRecord, ui: UIOps,
     else if (!reason?.trim()) throw new Error("Supply a reason for retrying failed validation.");
   }
   // Clear the previous failure only once the run is ready to proceed; provisioning
-  // can fail on its own and must leave that new reason in place rather than a blank.
+  // can fail on its own, so record that new reason rather than leaving the old one
+  // or a blank behind.
   try { unlinkSync(completionPath(config, record.run_id)); } catch { /* No stale completion report. */ }
-  await provisionRun(config, record, ui);
+  try {
+    await provisionRun(config, record, ui);
+  } catch (error) {
+    if (error instanceof AwaitingInput) { record.error = undefined; save(record, config); throw error; }
+    record.error = cleanError(error);
+    save(record, config);
+    throw error;
+  }
   record.error = undefined;
   save(record, config);
   if (record.phase === "integrating" && record.validation_log && !record.validation_passed) {

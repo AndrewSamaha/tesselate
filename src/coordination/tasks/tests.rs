@@ -1338,11 +1338,25 @@ fn driver_attachment_history_fences_stale_sessions_and_survives_reopen() {
 /// that is neither attached nor the current session may not.
 #[test]
 fn only_the_attached_session_or_a_supervisor_can_detach_a_driver() {
+    struct Stale(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl DriverSessionStatus for Stale {
+        fn session_is_live(&self, _session_id: SessionId) -> crate::core::CoreResult<bool> {
+            Ok(!self.0.load(std::sync::atomic::Ordering::SeqCst))
+        }
+    }
     let temp = TempDb::new();
     let db = Database::open(&temp.0).unwrap();
     let supervisor = context(Role::Supervisor);
     let project = seed_project(&db, &supervisor);
-    let engine = engine(db.clone());
+    let stale = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let engine = TaskEngine::with_driver_sessions(
+        db.clone(),
+        std::sync::Arc::new(Policy),
+        std::sync::Arc::new(Reviews),
+        std::sync::Arc::new(Human::default()),
+        std::sync::Arc::new(Leases),
+        std::sync::Arc::new(Stale(stale.clone())),
+    );
     let run = engine
         .create_run(&supervisor, CreateRun { project_id: project, goal: "recover".into() },
             IdempotencyKey("run".into()))
@@ -1362,7 +1376,14 @@ fn only_the_attached_session_or_a_supervisor_can_detach_a_driver() {
     engine.driver_attachment(&driver, transition.clone(), IdempotencyKey("self".into()), false).unwrap();
     engine.driver_attachment(&driver, transition.clone(), IdempotencyKey("reattach".into()), true).unwrap();
 
-    // The original session is now stale; a supervisor recovers the run.
+    // While the attached session is live, a supervisor must not take the run over.
+    assert!(matches!(
+        engine.driver_attachment(&supervisor, DriverTransition { run_id: run.id, reason: "taking over".into() },
+            IdempotencyKey("live".into()), false),
+        Err(CoreError::Recoverable(message)) if message.contains("still live")
+    ));
+    // The original session's credential is revoked; a supervisor recovers the run.
+    stale.store(true, std::sync::atomic::Ordering::SeqCst);
     let replacement = context(Role::Driver);
     engine.driver_attachment(&supervisor, DriverTransition { run_id: run.id, reason: "credential was revoked".into() },
         IdempotencyKey("recover".into()), false).unwrap();
