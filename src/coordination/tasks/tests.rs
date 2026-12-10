@@ -1343,6 +1343,10 @@ fn only_the_attached_session_or_a_supervisor_can_detach_a_driver() {
         fn session_is_live(&self, _session_id: SessionId) -> crate::core::CoreResult<bool> {
             Ok(!self.0.load(std::sync::atomic::Ordering::SeqCst))
         }
+        fn session_absence_fence(&self, _session_id: SessionId) -> crate::core::CoreResult<SessionFence> {
+            // This fixture has no credential row, so the observation fences absence.
+            Ok(SessionFence { key: None, revision: 0 })
+        }
     }
     let temp = TempDb::new();
     let db = Database::open(&temp.0).unwrap();

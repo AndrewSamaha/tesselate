@@ -153,6 +153,10 @@ impl Application {
             fn session_is_live(&self, session_id: crate::core::SessionId) -> crate::core::CoreResult<bool> {
                 self.0.session_is_live(session_id)
             }
+            fn session_absence_fence(&self, session_id: crate::core::SessionId)
+                -> crate::core::CoreResult<crate::coordination::tasks::SessionFence> {
+                self.0.session_liveness_fence(session_id)
+            }
         }
         let tasks = Arc::new(TaskEngine::with_driver_sessions(
             db.clone(),

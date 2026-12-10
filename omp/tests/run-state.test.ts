@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readApprovals, resumeRecord, runState, writeApproval } from "../tesselate.ts";
@@ -42,14 +42,20 @@ try {
   // driver credential at a file that does not exist, so the failure can only come
   // from driver authorization: an unconfigured or bypassed path would instead fail
   // later with an unrelated provisioning or CLI error.
+  // Give this checkout a provisioning policy whose source is missing, so
+  // provisioning *always* fails here. That makes the test discriminating in both
+  // directions: skipping authorization, or moving it after provisioning, would
+  // replace the recorded failure with the provisioning error instead of keeping it.
+  const policyDir = join(config.state_dir, "projects", createHash("sha256").update(repo).digest("hex"));
+  mkdirSync(policyDir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(policyDir, "omp-provisioning.json"), JSON.stringify({
+    version: 1, repository: repo, integration: { copy: ["does-not-exist.env"] },
+  }), { mode: 0o600 });
   const driverless = { ...config, driver_credential_file: join(root, "missing-driver-token") };
   const gated = base({ phase: "integrating", validation_log: "failed-validation.log", error: "validation failed" });
   await assert.rejects(resumeRecord(driverless, gated, ui, undefined, true, "retry after correcting environment"));
-  // The refusal must come from driver authorization, before provisioning: had the
-  // driver decision been skipped, provisioning would have run and replaced the
-  // recorded failure with its own error. The original failure must survive intact.
   assert.equal((gated as { error: string }).error, "validation failed",
-    "driver authorization must run before provisioning, preserving the failure state");
+    "driver authorization runs before provisioning, so the original failure survives");
 
   assert.equal(runState(base()), "needs-driver", "idle run needs the driver");
   assert.equal(runState(base({ error: "freehand reviewer exited 1" })), "needs-retry", "transport failure is retryable");

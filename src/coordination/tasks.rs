@@ -116,10 +116,23 @@ pub trait AssignmentLeaseStatus: Send + Sync {
     fn expired_lease_fence(&self, task_id: TaskId, owner: ActorId) -> CoreResult<LeaseFence>;
 }
 
-/// Whether an attached driver's session is still usable. A supervisor may only
-/// override an attachment it can show is stale (ADR-0013).
+/// Whether an attached driver's session is still usable, and a fence that must
+/// remain unchanged for the override to commit. A supervisor may only override an
+/// attachment it can show is stale (ADR-0013).
 pub trait DriverSessionStatus: Send + Sync {
     fn session_is_live(&self, session_id: SessionId) -> CoreResult<bool>;
+    /// `Some(revision)` fences a live observation on that credential revision;
+    /// `None` requires that no credential record exists, so a credential created
+    /// concurrently cannot be overridden as if still absent.
+    fn session_absence_fence(&self, session_id: SessionId) -> CoreResult<SessionFence>;
+}
+
+/// The credential row a liveness observation was made against, so a recovery
+/// override can fence it. `key` is `None` when no credential record exists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionFence {
+    pub key: Option<String>,
+    pub revision: i64,
 }
 
 /// Test and legacy default: no session liveness is known, so no supervisor
@@ -128,6 +141,9 @@ pub(crate) struct NoDriverSessions;
 impl DriverSessionStatus for NoDriverSessions {
     fn session_is_live(&self, _session_id: SessionId) -> CoreResult<bool> {
         Ok(true)
+    }
+    fn session_absence_fence(&self, _session_id: SessionId) -> CoreResult<SessionFence> {
+        Ok(SessionFence { key: None, revision: 0 })
     }
 }
 
@@ -216,6 +232,7 @@ impl TaskEngine {
             return Ok(prior);
         }
         let (mut run, revision) = self.load_run(request.run_id)?;
+        let mut recovery_fence: Option<SessionFence> = None;
         if attach {
             if run.driver.as_ref().is_some_and(|d| d.detached_at.is_none()) {
                 return Err(CoreError::Recoverable(
@@ -251,6 +268,7 @@ impl TaskEngine {
                     "the attached driver session is still live; a supervisor may only detach a stale attachment".into(),
                 ));
             }
+            recovery_fence = Some(self.sessions.session_absence_fence(attachment.session_id)?);
             attachment.detached_at = Some(Utc::now());
         } else {
             run.driver.as_mut().unwrap().detached_at = Some(Utc::now());
@@ -268,7 +286,18 @@ impl TaskEngine {
             json!({"role":ctx.role(),"reason":request.reason,"driver":run.driver}),
         );
         let change = self.bump_run(&mut run, revision)?;
-        self.commit_run(ctx, op, &key, &request, &run, vec![change], vec![], event)
+        // Fence the exact liveness observation: a credential renewed between the
+        // staleness check and this commit conflicts instead of silently winning.
+        // An absent credential has no row to fence and cannot be revived, so it
+        // needs no guard.
+        let preconditions = recovery_fence
+            .and_then(|fence| fence.key.map(|key| vec![StatePrecondition {
+                kind: EntityKind::Credential,
+                id: key,
+                expected_revision: fence.revision,
+            }]))
+            .unwrap_or_default();
+        self.commit_run(ctx, op, &key, &request, &run, vec![change], preconditions, event)
     }
 
     pub fn driver_decision(
