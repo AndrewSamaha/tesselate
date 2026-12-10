@@ -198,8 +198,24 @@ impl TaskEngine {
                 attached_at: Utc::now(),
                 detached_at: None,
             });
+        } else if ensure_attached_driver(ctx, &run).is_err() {
+            // A supervisor may detach a stale attachment whose driver credential was
+            // revoked or whose session is gone; otherwise the run is unrecoverable
+            // through the supported API. The reason is mandatory above and the
+            // revision guard below keeps this from racing an active driver.
+            if ctx.role() != Role::Supervisor {
+                return Err(CoreError::Recoverable(
+                    "only the attached driver session or a supervisor may detach a driver".into(),
+                ));
+            }
+            let Some(attachment) = run.driver.as_mut() else {
+                return Err(CoreError::Recoverable("no driver is attached to detach".into()));
+            };
+            if attachment.detached_at.is_some() {
+                return Err(CoreError::Recoverable("no active driver attachment to detach".into()));
+            }
+            attachment.detached_at = Some(Utc::now());
         } else {
-            ensure_attached_driver(ctx, &run)?;
             run.driver.as_mut().unwrap().detached_at = Some(Utc::now());
         }
         let event = event_for(
@@ -244,8 +260,9 @@ impl TaskEngine {
             match request.decision {
                 DriverDecisionKind::Retry => "run.driver_retry",
                 DriverDecisionKind::PublishApproval => "run.publish_approved",
+                DriverDecisionKind::DriverChoice => "run.driver_choice",
             },
-            json!({"role":ctx.role(),"reason":request.reason,"decision":request.decision}),
+            json!({"role":ctx.role(),"reason":request.reason,"decision":request.decision,"selection":request.selection}),
         );
         // A revision guard prevents a concurrent detach from racing this decision.
         let change = self.bump_run(&mut run, revision)?;
@@ -1310,6 +1327,11 @@ impl TaskEngine {
             ));
         }
         let (mut run, run_revision) = self.load_run(request.run_id)?;
+        // Selecting a comparison winner is a driver decision: a credential that was
+        // never attached to this run, or has detached, must not commit the result.
+        if ctx.role() == Role::Driver {
+            ensure_attached_driver(ctx, &run)?;
+        }
         let comparison = run.comparison.as_ref().ok_or_else(|| {
             CoreError::Invalid("only comparison runs can select a candidate".into())
         })?;

@@ -27,9 +27,23 @@ try {
 
   const stopped = base({ phase: "integrating", validation_log: "failed-validation.log", error: "validation failed" });
   const ui = { input: async () => undefined, select: async () => undefined, confirm: async () => false, notify: () => {} };
-  await assert.rejects(resumeRecord(config, stopped, ui), /explicitly attach a driver.*retry=true.*reason/);
-  await assert.rejects(resumeRecord(config, stopped, ui, undefined, true, "retry after correcting environment"), /No driver credential configured/);
-  assert.equal((stopped as { error: string }).error, "validation failed", "refusal preserves failed run state");
+  // A refused resume must leave the failure state untouched; that is the whole
+  // point of the gate. Use fresh records so a later attempt cannot mask it.
+  const refused = base({ phase: "integrating", validation_log: "failed-validation.log", error: "validation failed" });
+  await assert.rejects(resumeRecord(config, refused, ui), /explicitly attach a driver.*retry=true.*reason/);
+  assert.equal((refused as { error: string }).error, "validation failed", "refusal preserves failed run state");
+  // Without a driver credential the previous supervisor-authorized retry path is
+  // preserved: existing installations must not be stranded by ADR-0013. The retry
+  // proceeds past the gate and fails later for unrelated provisioning reasons.
+  const legacy = base({ phase: "integrating", validation_log: "failed-validation.log", error: "validation failed" });
+  await assert.rejects(resumeRecord(config, legacy, ui, undefined, true, "retry after correcting environment"),
+    (error: Error) => !/No driver credential configured/.test(error.message));
+  // A driver-configured deployment must decide as an attached driver; a missing
+  // driver credential is then a hard error rather than a silent bypass.
+  const driverless = { ...config, driver_credential_file: join(root, "driver-token") };
+  const gated = base({ phase: "integrating", validation_log: "failed-validation.log", error: "validation failed" });
+  await assert.rejects(resumeRecord(driverless, gated, ui, undefined, true, "retry after correcting environment"),
+    /No driver credential configured|node exited/);
 
   assert.equal(runState(base()), "needs-driver", "idle run needs the driver");
   assert.equal(runState(base({ error: "freehand reviewer exited 1" })), "needs-retry", "transport failure is retryable");

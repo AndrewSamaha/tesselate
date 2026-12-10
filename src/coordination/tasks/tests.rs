@@ -1234,6 +1234,7 @@ fn driver_attachment_history_fences_stale_sessions_and_survives_reopen() {
         run_id: run.id,
         reason: "retry validation after fixing environment".into(),
         decision: DriverDecisionKind::Retry,
+        selection: None,
     };
     assert!(
         matches!(engine.driver_decision(&driver, decision.clone(), IdempotencyKey("retry".into())), Err(CoreError::Recoverable(message)) if message.contains("no driver attached"))
@@ -1331,4 +1332,106 @@ fn driver_attachment_history_fences_stale_sessions_and_survives_reopen() {
             && event.payload["reason"]
                 .as_str()
                 .is_some_and(|reason| !reason.is_empty())));
+}
+
+/// A supervisor may detach an attachment it cannot otherwise clear, but a driver
+/// that is neither attached nor the current session may not.
+#[test]
+fn only_the_attached_session_or_a_supervisor_can_detach_a_driver() {
+    let temp = TempDb::new();
+    let db = Database::open(&temp.0).unwrap();
+    let supervisor = context(Role::Supervisor);
+    let project = seed_project(&db, &supervisor);
+    let engine = engine(db.clone());
+    let run = engine
+        .create_run(&supervisor, CreateRun { project_id: project, goal: "recover".into() },
+            IdempotencyKey("run".into()))
+        .unwrap()
+        .value;
+    let driver = context(Role::Driver);
+    let transition = DriverTransition { run_id: run.id, reason: "take the wheel".into() };
+    engine.driver_attachment(&driver, transition.clone(), IdempotencyKey("attach".into()), true).unwrap();
+
+    // A different driver session cannot steal or clear the attachment.
+    let stranger = context(Role::Driver);
+    assert!(matches!(
+        engine.driver_attachment(&stranger, transition.clone(), IdempotencyKey("steal".into()), false),
+        Err(CoreError::Recoverable(message)) if message.contains("only the attached driver session or a supervisor")
+    ));
+    // The attached session can detach itself.
+    engine.driver_attachment(&driver, transition.clone(), IdempotencyKey("self".into()), false).unwrap();
+    engine.driver_attachment(&driver, transition.clone(), IdempotencyKey("reattach".into()), true).unwrap();
+
+    // The original session is now stale; a supervisor recovers the run.
+    let replacement = context(Role::Driver);
+    engine.driver_attachment(&supervisor, DriverTransition { run_id: run.id, reason: "credential was revoked".into() },
+        IdempotencyKey("recover".into()), false).unwrap();
+    engine.driver_attachment(&replacement, transition, IdempotencyKey("new".into()), true).unwrap();
+    let decision = DriverDecision {
+        run_id: run.id,
+        reason: "retry after recovery".into(),
+        decision: DriverDecisionKind::Retry,
+        selection: None,
+    };
+    engine.driver_decision(&replacement, decision, IdempotencyKey("retry".into())).unwrap();
+}
+
+/// A driver choice is recorded against the attached session, with its selection,
+/// so an unattached session cannot author a decision invisibly.
+#[test]
+fn driver_choice_requires_attachment_and_records_the_selection() {
+    let temp = TempDb::new();
+    let db = Database::open(&temp.0).unwrap();
+    let supervisor = context(Role::Supervisor);
+    let project = seed_project(&db, &supervisor);
+    let engine = engine(db.clone());
+    let run = engine
+        .create_run(&supervisor, CreateRun { project_id: project, goal: "choose".into() },
+            IdempotencyKey("run".into()))
+        .unwrap()
+        .value;
+    let choice = DriverDecision {
+        run_id: run.id,
+        reason: "supervisor review".into(),
+        decision: DriverDecisionKind::DriverChoice,
+        selection: Some("plan-a".into()),
+    };
+    let unattached = context(Role::Driver);
+    assert!(matches!(
+        engine.driver_decision(&unattached, choice.clone(), IdempotencyKey("unattached".into())),
+        Err(CoreError::Recoverable(message)) if message.contains("no driver attached")
+    ));
+    engine.driver_attachment(&unattached,
+        DriverTransition { run_id: run.id, reason: "drive this run".into() },
+        IdempotencyKey("attach".into()), true).unwrap();
+    engine.driver_decision(&unattached, choice, IdempotencyKey("attached".into())).unwrap();
+}
+
+/// Selecting a comparison winner commits an immutable result, so a driver must be
+/// attached to that run first.
+#[test]
+fn select_candidate_requires_an_attached_driver() {
+    let temp = TempDb::new();
+    let db = Database::open(&temp.0).unwrap();
+    let supervisor = context(Role::Supervisor);
+    let project = seed_project(&db, &supervisor);
+    let engine = engine(db.clone());
+    let run = engine
+        .create_run(&supervisor, CreateRun { project_id: project, goal: "compare".into() },
+            IdempotencyKey("run".into()))
+        .unwrap()
+        .value;
+    let selection = SelectCandidate {
+        run_id: run.id,
+        task_id: crate::core::TaskId::new(),
+        commit_id: "abc123".into(),
+        reason: "faster".into(),
+    };
+    let unattached = context(Role::Driver);
+    // The attachment guard runs before candidate eligibility, so the refusal names
+    // the driver rather than the missing comparison.
+    assert!(matches!(
+        engine.select_candidate(&unattached, selection.clone(), IdempotencyKey("select".into())),
+        Err(CoreError::Recoverable(message)) if message.contains("no driver attached")
+    ));
 }

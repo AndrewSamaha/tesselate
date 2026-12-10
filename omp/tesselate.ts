@@ -234,9 +234,11 @@ export async function attachDriver(config: Config, record: RunRecord, reason: st
   record.driver = run.driver; save(record, config);
   return record;
 }
-async function driverDecision(config: Config, record: RunRecord, decision: "retry" | "publish_approval", reason?: string): Promise<void> {
+async function driverDecision(config: Config, record: RunRecord,
+  decision: "retry" | "publish_approval" | "driver_choice", reason?: string, selection?: string): Promise<void> {
   if (!reason?.trim()) throw new Error("Supply a reason for the driver decision.");
-  await call(config, driverCredential(config), "runs.driver.decision", { run_id: record.run_id, decision, reason }, randomUUID());
+  await call(config, driverCredential(config), "runs.driver.decision",
+    { run_id: record.run_id, decision, reason, ...(selection ? { selection } : {}) }, randomUUID());
 }
 
 type NotificationChannel = "tool_result" | "agent_message";
@@ -2036,12 +2038,18 @@ export async function resumeRecord(config: Config, record: RunRecord, ui: UIOps,
     .some(state => Boolean(state.validation_log && !state.validation_passed));
   if (failedValidation || (config.driver_credential_file && record.error)) {
     if (!retry) throw new Error("Prior validation failed or was interrupted; explicitly attach a driver and resume with retry=true and a reason.");
-    await driverDecision(config, record, "retry", reason);
+    // A deployment that has not issued a driver credential keeps the previous
+    // supervisor-authorized retry path; requiring a driver there would strand
+    // existing installations. Driver-configured runs must decide as a driver.
+    if (config.driver_credential_file) await driverDecision(config, record, "retry", reason);
+    else if (!reason?.trim()) throw new Error("Supply a reason for retrying failed validation.");
   }
-  record.error = undefined;
-  save(record, config);
+  // Clear the previous failure only once the run is ready to proceed; provisioning
+  // can fail on its own and must leave that new reason in place rather than a blank.
   try { unlinkSync(completionPath(config, record.run_id)); } catch { /* No stale completion report. */ }
   await provisionRun(config, record, ui);
+  record.error = undefined;
+  save(record, config);
   if (record.phase === "integrating" && record.validation_log && !record.validation_passed) {
     if (!retry) {
       throw new Error(`Prior integration validation may have failed or was interrupted; inspect ${record.validation_log}. Resume with retry=true to run the same approved command again on ${record.integration_dir}.`);
@@ -2364,6 +2372,10 @@ export async function continueWorkflow(config: Config, record: RunRecord, ui: UI
       !reason?.trim() || reason.length > 2000 || state.decision) {
       throw new Error("Supply an eligible choice and a reason for the pending driver decision.");
     }
+    // Authorize the driver before persisting the choice: an ordinary stop clears
+    // record.error, so resumeRecord's failure-only gate would not run and the
+    // caller's supervisor credential would carry an unattached decision through.
+    await driverDecision(config, record, "driver_choice", reason.trim(), decision);
     state.decision = { selection: decision, reason: reason.trim() };
   }
   save(record, config);

@@ -763,7 +763,11 @@ pub struct DriverDecision {
     pub run_id: RunId,
     pub reason: String,
     pub decision: DriverDecisionKind,
+    /// The driver's chosen alternative for a graph decision, recorded for audit so
+    /// an unattached or stale session cannot author a choice invisibly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<String>,
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum DriverDecisionKind { Retry, PublishApproval }
+pub enum DriverDecisionKind { Retry, PublishApproval, DriverChoice }
