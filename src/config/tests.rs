@@ -246,3 +246,18 @@ fn rejects_dangling_artifact_symlinks() {
         assert!(parse_project_config(&config, &temp.0).is_err());
     }
 }
+
+#[test]
+fn notification_routes_parse_without_enabling_delivery() {
+    let temp = TempDir::new();
+    git_repo(&temp.0.join("repo"));
+    let source = valid_config("[[repositories]]\nid = \"repo\"\npath = \"repo\"") + "\n[notify]\non_validation_failure = [\"driver\"]\non_stop = [\"driver\", \"supervisor\"]\non_completion = [\"human\"]\n";
+    let config = parse_project_config(&source, &temp.0).unwrap();
+    assert_eq!(
+        config.notify.unwrap().on_completion,
+        vec![crate::core::NotificationRecipient::Human]
+    );
+    assert!(parse_project_config(&source.replace("[\"human\"]", "[\"coder\"]"), &temp.0).is_err());
+    assert!(serde_json::from_str::<crate::core::GateOwner>("\"driver\"").is_ok());
+    assert!(serde_json::from_str::<crate::core::GateOwner>("\"supervisor\"").is_err());
+}

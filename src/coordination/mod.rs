@@ -1,6 +1,7 @@
 //! Transport-independent coordination operations.
 
 pub mod application;
+pub mod capabilities;
 pub mod human;
 pub mod reviews;
 pub mod sessions;
@@ -9,6 +10,30 @@ pub mod tasks;
 use crate::core::*;
 
 pub trait Coordination: Send + Sync {
+    fn attach_driver(
+        &self,
+        _ctx: &SessionContext,
+        _request: DriverTransition,
+        _key: IdempotencyKey,
+    ) -> CoreResult<Mutation<Run>> {
+        Err(CoreError::Forbidden)
+    }
+    fn detach_driver(
+        &self,
+        _ctx: &SessionContext,
+        _request: DriverTransition,
+        _key: IdempotencyKey,
+    ) -> CoreResult<Mutation<Run>> {
+        Err(CoreError::Forbidden)
+    }
+    fn driver_decision(
+        &self,
+        _ctx: &SessionContext,
+        _request: DriverDecision,
+        _key: IdempotencyKey,
+    ) -> CoreResult<Mutation<Run>> {
+        Err(CoreError::Forbidden)
+    }
     fn list_projects(&self, ctx: &SessionContext, page: PageRequest) -> CoreResult<Page<Project>>;
     fn list_repositories(
         &self,

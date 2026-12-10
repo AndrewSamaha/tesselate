@@ -193,6 +193,7 @@ impl ReviewCoordinator {
         if let Some(prior) = self.prior(ctx, OP, &key, &request)? {
             return Ok(prior);
         }
+        super::capabilities::require(ctx, "reviews.submit")?;
         require_role(ctx, Role::Reviewer)?;
         if request.summary.trim().is_empty() || request.passed == !request.findings.is_empty() {
             return Err(CoreError::Invalid(
@@ -333,7 +334,7 @@ impl ReviewCoordinator {
         if let Some(prior) = self.prior(ctx, OP, &key, &request)? {
             return Ok(prior);
         }
-        require_role(ctx, Role::Supervisor)?;
+        super::capabilities::require(ctx, "reviews.disposition")?;
         if request.dispositions.is_empty() {
             return Err(CoreError::Invalid(
                 "at least one finding disposition is required".into(),
@@ -853,11 +854,12 @@ fn same_refs(left: &[CommitRef], right: &[CommitRef]) -> bool {
         && left.iter().collect::<HashSet<_>>() == right.iter().collect::<HashSet<_>>()
 }
 fn require_role(ctx: &SessionContext, role: Role) -> CoreResult<()> {
-    if ctx.role() == role {
-        Ok(())
-    } else {
-        Err(CoreError::Forbidden)
-    }
+    super::capabilities::require(ctx, match role {
+        Role::Supervisor => "supervisor",
+        Role::Coder => "coder",
+        Role::Reviewer => "reviewer",
+        Role::Driver | Role::Cli => return Err(CoreError::Forbidden),
+    })
 }
 fn require_read_role(ctx: &SessionContext) -> CoreResult<()> {
     if matches!(

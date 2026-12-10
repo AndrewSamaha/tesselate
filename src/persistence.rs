@@ -791,6 +791,7 @@ fn parse_event_id(value: &str) -> Result<EventId, PersistenceError> {
 fn role_name(role: Role) -> &'static str {
     match role {
         Role::Supervisor => "supervisor",
+        Role::Driver => "driver",
         Role::Coder => "coder",
         Role::Reviewer => "reviewer",
         Role::Cli => "cli",

@@ -306,6 +306,16 @@ the driver can then append another batch or set the output. The run snapshots
 the graph and selected revision, so `/feature resume` never reloads a template.
 Custom role labels do not grant credentials or bypass approvals.
 
+Advisory workers return a `summary` of at most 4,000 characters and may include
+an `artifact` string with their full Markdown findings (up to 256 KiB in UTF-8).
+Tesselate writes the Markdown to a private, run-local file outside Git
+worktrees. Declared downstream dependencies receive the summary and an artifact
+path, not the full body, so workers can search or read the file as needed. A
+`choose` result retains the selected artifact; code reviewers receive the
+subject's prerequisite evidence too. Inspect the paths in the run's `results`
+with `tesselate feature status`. These local handoff files are not part of the
+portable coordinator artifact export.
+
 The driver uses `tesselate_feature_workflow` to `list`, `inspect`, `save`,
 `revise`, or `continue`. `continue` takes the run ID and either an append-only
 format-1 graph batch or the pending driver's `decision` and `reason`. `save`
@@ -366,6 +376,82 @@ services in task worktrees. Bitwars' configured ignored files are copied into
 the integration checkout only after approval; absent optional files are skipped.
 No automatic push, PR creation, or merge into local `main`.
 
+## Freehand integration
+
+Freehand is a driver and worker harness for **custom workflow graphs**. Start a
+new Freehand session in a Git repository and ask it to design a Tesselate team
+for the feature you agree on. It defines each role, brief, dependency, and
+decision owner, then drives the graph. Presets are optional starting points.
+
+Build Tesselate, then install into `~/.freehand/skills` (or `FREEHAND_HOME`):
+
+```sh
+cargo build --bin tesselate
+./target/debug/tesselate install freehand
+```
+
+Requires Freehand 0.1.2 or compatible and Node.js 22.18+ on `PATH`. The driver
+command and Freehand workers use the same Tesselate state as OMP by default
+(`~/Development/.tesselate`), but each run resumes in the harness it started
+with. Workers are separate `freehand -p --json` sessions in isolated Git
+checkouts using your Freehand model settings unless overridden in the graph.
+Advisors and reviewers are told to use the shell only to inspect evidence;
+this is role guidance, not an OS sandbox. No OMP process or MCP daemon is needed.
+
+In a new Freehand conversation, say **“Use Tesselate to design a team for this
+spec”** or use `/tesselate-workflow`. It will show you the exact base, graph,
+and validation command before launching workers. Graphs can pause for new
+assignments, driver-owned decisions, or human choices. Reviewed output is
+integrated and validated on its own branch; nothing is pushed or merged into
+`main`. See the [Freehand skill](freehand/SKILL.md) for the graph and checkpoint
+contracts.
+
+The shell interface is available separately. From the repository, use
+`tesselate feature templates` or `tesselate feature status`; pass `--request -`
+with JSON on stdin to target a run or make a graph change. For example:
+
+```sh
+tesselate feature status --request - <<'JSON'
+{"repo":"/absolute/path/to/repository"}
+JSON
+```
+
+For `start`, `resume`, and `continue`, an `awaiting_input` response contains
+prompt IDs and the questions to show the person. Supply their answers in
+`answers` as a map of prompt ID to exact response. Replay `start` if no run
+exists yet; if a checkpoint returns a `run_id`, use `resume` for the answer.
+`continue` is for an append-only graph batch or a driver-owned decision. It
+saves either before executing the next stage, so after an interruption use
+`resume` instead of reappending it. Run `tesselate uninstall freehand` to remove
+unmodified installation files while keeping your state and runs.
+
+To exercise the integration without contacting a model provider:
+
+```sh
+cargo build --bin tesselate
+python3 freehand/smoke.py
+```
+
+## Publishing, awaiting, and steering
+
+`feature publish --request` pushes the validated head to a human-readable branch
+without checking it out; `approve-publish` records the capability for that exact
+branch and SHA. `feature await` blocks until a run reaches `needs-driver`,
+`needs-approval`, `needs-retry`, `finished`, `stopped`, or `failed`.
+`feature reconcile` reports or clears a stale record left by a dead driver, and
+`feature steer` writes a control message for a live worker. `feature prune`
+removes a finished run's worktrees while keeping logs, artifacts, and the branch.
+
+Review nodes accept `role_preset` (`api-seam-reviewer`,
+`behavior-parity-reviewer`, `integration-reviewer`, `final-spec-auditor`), which
+adds a scoped brief and a soft budget. Budgets never terminate a review; they
+prompt a verdict with explicit unverified items.
+
+Provisioning approvals are remembered per project as a hash of the copy list and
+file contents. Start requests are their own approval; the only remaining
+interactive gates are a deliberate human `choose` node and an explicit waiver of
+non-conventional commits.
+
 ## Live status
 
 Watch active OMP-coordinated runs, grouped by `run_id`, with one line per agent:
@@ -378,8 +464,12 @@ Completed, stopped, and paused runs are hidden while any run is active. When no
 run is active, the most recent run is shown with a “No active runs” notice. Use
 `tesselate status --all` or `tesselate status --watch --all` to include every run.
 
-Each line shows the role, its assignment, and current status. Active agents show
-an animated cursor. The OMP bridge writes supervisor and worker heartbeats every
+Each line shows the role, its assignment, elapsed time, and current status.
+Active agents show an animated cursor and a duration that keeps counting; a
+finished agent shows its final duration. Finished durations come from the
+worker's log's last write, since the final heartbeat rewrites every updated_at;
+the supervisor line shows the whole-run duration from the earliest worker start
+to the latest finish. Active agents show The OMP bridge writes supervisor and worker heartbeats every
 two seconds; a heartbeat older than 15 seconds is stale. Runs created before
 heartbeat support fall back to worker PID and OMP session activity. `tesselate
 status` without `--watch` prints one snapshot. This view is read-only and does

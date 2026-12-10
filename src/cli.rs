@@ -56,6 +56,7 @@ impl Cli {
             Command::Install { .. }
                 | Command::Uninstall { .. }
                 | Command::Status { .. }
+                | Command::Feature { .. }
                 | Command::Project {
                     action: ProjectAction::Ensure { .. } | ProjectAction::Provision { .. }
                 }
@@ -70,11 +71,19 @@ impl Cli {
 pub enum Command {
     Install {
         #[command(subcommand)]
-        action: OmpAction,
+        action: HarnessAction,
     },
     Uninstall {
         #[command(subcommand)]
-        action: OmpAction,
+        action: HarnessAction,
+    },
+    /// Drive custom workflow graphs with Freehand workers.
+    Feature {
+        #[arg(value_enum)]
+        action: GraphAction,
+        /// Read a JSON request from this file (use - for stdin).
+        #[arg(long)]
+        request: Option<PathBuf>,
     },
     Credential {
         #[command(subcommand)]
@@ -124,8 +133,30 @@ pub enum Command {
 }
 
 #[derive(Debug, Subcommand)]
-pub enum OmpAction {
+pub enum HarnessAction {
     Omp,
+    Freehand,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum GraphAction {
+    Attach,
+    Detach,
+    Start,
+    Resume,
+    Continue,
+    Status,
+    Templates,
+    Publish,
+    ApprovePublish,
+    Await,
+    Reconcile,
+    Steer,
+    Prune,
+}
+
+pub fn run_feature(state: &Path, credential: Option<&Path>, action: GraphAction, request: Option<&Path>) -> Result<std::process::ExitStatus, CliError> {
+    omp_install::freehand::run(state, credential, action, request)
 }
 
 #[derive(Debug, Subcommand)]
@@ -135,7 +166,7 @@ pub enum CredentialAction {
         #[arg(long, default_value = "local-supervisor")]
         actor_name: String,
     },
-    /// Issue a coder, reviewer, or CLI credential from a supervisor credential.
+    /// Issue a driver, coder, reviewer, or CLI credential from a supervisor credential.
     Issue {
         #[arg(long)]
         actor_name: String,
@@ -154,6 +185,7 @@ pub enum CredentialAction {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum CredentialRole {
+    Driver,
     Coder,
     Reviewer,
     Cli,
@@ -161,9 +193,16 @@ pub enum CredentialRole {
 
 #[derive(Debug, Subcommand)]
 pub enum ProjectAction {
+    #[command(hide = true)]
+    Settings {
+        #[arg(long)]
+        repo: PathBuf,
+    },
     Ensure {
         #[arg(long)]
         repo: PathBuf,
+        #[arg(long, hide = true)]
+        workspace_root: Option<PathBuf>,
     },
     /// Configure ignored local files copied only to OMP integration worktrees.
     Provision {
@@ -316,16 +355,18 @@ pub fn execute(
     command: Command,
 ) -> Result<Value, CliError> {
     match command {
-        Command::Status { .. } => Err(CoreError::Internal(
-            "status is handled before the coordinator CLI dispatcher".into(),
+        Command::Status { .. } | Command::Feature { .. } => Err(CoreError::Internal(
+            "bridge commands are handled before the coordinator CLI dispatcher".into(),
         )
         .into()),
         Command::Install {
-            action: OmpAction::Omp,
+            action: HarnessAction::Omp,
         } => omp_install::install(app, state_dir, credential_file),
         Command::Uninstall {
-            action: OmpAction::Omp,
+            action: HarnessAction::Omp,
         } => omp_install::uninstall(state_dir),
+        Command::Install { action: HarnessAction::Freehand } => omp_install::freehand::install(app, state_dir, credential_file),
+        Command::Uninstall { action: HarnessAction::Freehand } => omp_install::freehand::uninstall(state_dir),
         Command::Credential { action } => match action {
             CredentialAction::Bootstrap { actor_name } => {
                 let bootstrap_secret = app.prepare_bootstrap()?;
@@ -344,6 +385,7 @@ pub fn execute(
                 let ctx = supervisor_context(app, credential_file)?;
                 let key = IdempotencyKey(idempotency_key);
                 let issued = match role {
+                    CredentialRole::Driver => app.issue_driver(&ctx, &actor_name, key)?,
                     CredentialRole::Coder => {
                         app.issue_agent(&ctx, &actor_name, AgentRole::Coder, key)?
                     }
@@ -365,6 +407,16 @@ pub fn execute(
             }
         },
         Command::Project { action } => match action {
+            ProjectAction::Settings { repo } => {
+                let path = repo.join(".tesselate.toml");
+                if !fs::symlink_metadata(&path)?.file_type().is_file() {
+                    return Err(CoreError::Invalid("expected a regular .tesselate.toml file".into()).into());
+                }
+                let settings = fs::read_to_string(path)?.parse::<toml::Table>()
+                    .map_err(|error| CoreError::Invalid(error.to_string()))?;
+                to_value(settings)
+            }
+
             ProjectAction::Register {
                 config,
                 idempotency_key,
@@ -379,8 +431,11 @@ pub fn execute(
                     IdempotencyKey(idempotency_key),
                 )?)
             }
-            ProjectAction::Ensure { repo } => {
-                ensure_project(app, state_dir, credential_file, &repo)
+            ProjectAction::Ensure { repo, workspace_root } => {
+                match workspace_root {
+                    Some(root) => omp_install::ensure_project_with_workspace(app, state_dir, credential_file, &repo, &fs::canonicalize(root)?),
+                    None => ensure_project(app, state_dir, credential_file, &repo),
+                }
             }
             ProjectAction::Provision { repo, copy, replace } => {
                 omp_install::provision_project(app, state_dir, credential_file, &repo, &copy, replace)
@@ -702,6 +757,9 @@ fn dispatch(
             CreateComparisonRun,
             |a: &Application, c, r, k| a.create_comparison_run(c, r, k)
         ),
+        "tesselate.v1.runs.driver.attach" => mutation!(DriverTransition, |a: &Application, c, r, k| a.attach_driver(c, r, k)),
+        "tesselate.v1.runs.driver.detach" => mutation!(DriverTransition, |a: &Application, c, r, k| a.detach_driver(c, r, k)),
+        "tesselate.v1.runs.driver.decision" => mutation!(DriverDecision, |a: &Application, c, r, k| a.driver_decision(c, r, k)),
         "tesselate.v1.runs.select_candidate" => mutation!(
             SelectCandidate,
             |a: &Application, c, r, k| a.select_candidate(c, r, k)
@@ -1269,6 +1327,78 @@ completion_approval = {completion_gate}
                     actor_name: "coder".into(),
                     role: CredentialRole::Coder,
                     idempotency_key: "issue-coder".into(),
+                },
+            },
+        )
+        .unwrap();
+        assert!(replay["credential"].is_null());
+        assert!(replay["replayed"].as_bool().unwrap());
+    }
+
+    #[test]
+    fn driver_credentials_use_existing_private_file_contract() {
+        let fixture = Fixture::new();
+        let app = fixture.app();
+        let state = fixture.0.join("state");
+        let bootstrap = execute(
+            &app,
+            &state,
+            None,
+            Command::Credential {
+                action: CredentialAction::Bootstrap {
+                    actor_name: "supervisor".into(),
+                },
+            },
+        )
+        .unwrap();
+        let supervisor_path = PathBuf::from(bootstrap["credential_file"].as_str().unwrap());
+        assert_eq!(
+            fs::read_to_string(&supervisor_path).unwrap(),
+            bootstrap["credential"].as_str().unwrap()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&supervisor_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        let issued = execute(
+            &app,
+            &state,
+            Some(&supervisor_path),
+            Command::Credential {
+                action: CredentialAction::Issue {
+                    actor_name: "driver".into(),
+                    role: CredentialRole::Driver,
+                    idempotency_key: "issue-driver".into(),
+                },
+            },
+        )
+        .unwrap();
+        assert!(issued["credential"].as_str().is_some());
+        let coder_path = PathBuf::from(issued["credential_file"].as_str().unwrap());
+        assert_eq!(
+            fs::read_to_string(&coder_path).unwrap(),
+            issued["credential"].as_str().unwrap()
+        );
+        assert_eq!(app.authenticate(issued["credential"].as_str().unwrap()).unwrap().role(), Role::Driver);
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&coder_path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(fs::metadata(state.join("credentials")).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        let replay = execute(
+            &app,
+            &state,
+            Some(&supervisor_path),
+            Command::Credential {
+                action: CredentialAction::Issue {
+                    actor_name: "driver".into(),
+                    role: CredentialRole::Driver,
+                    idempotency_key: "issue-driver".into(),
                 },
             },
         )

@@ -116,15 +116,49 @@ pub trait AssignmentLeaseStatus: Send + Sync {
     fn expired_lease_fence(&self, task_id: TaskId, owner: ActorId) -> CoreResult<LeaseFence>;
 }
 
+/// Whether an attached driver's session is still usable, and a fence that must
+/// remain unchanged for the override to commit. A supervisor may only override an
+/// attachment it can show is stale (ADR-0013).
+pub trait DriverSessionStatus: Send + Sync {
+    fn session_is_live(&self, session_id: SessionId) -> CoreResult<bool>;
+    /// `Some(revision)` fences a live observation on that credential revision;
+    /// `None` requires that no credential record exists, so a credential created
+    /// concurrently cannot be overridden as if still absent.
+    fn session_absence_fence(&self, session_id: SessionId) -> CoreResult<SessionFence>;
+}
+
+/// The credential row a liveness observation was made against, so a recovery
+/// override can fence it. `key` is `None` when no credential record exists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionFence {
+    pub key: Option<String>,
+    pub revision: i64,
+}
+
+/// Test and legacy default: no session liveness is known, so no supervisor
+/// override is permitted. Production wires the real session store.
+pub(crate) struct NoDriverSessions;
+impl DriverSessionStatus for NoDriverSessions {
+    fn session_is_live(&self, _session_id: SessionId) -> CoreResult<bool> {
+        Ok(true)
+    }
+    fn session_absence_fence(&self, _session_id: SessionId) -> CoreResult<SessionFence> {
+        Ok(SessionFence { key: None, revision: 0 })
+    }
+}
+
 pub struct TaskEngine {
     db: Database,
     policy: Arc<dyn ProjectWorkflowPolicy>,
     reviews: Arc<dyn ReviewCompletionGate>,
     human: Arc<dyn HumanTransitionGate>,
     leases: Arc<dyn AssignmentLeaseStatus>,
+    sessions: Arc<dyn DriverSessionStatus>,
 }
 
 impl TaskEngine {
+    /// Construct without a driver-session source; supervisor recovery detach then
+    /// refuses, because liveness cannot be established.
     pub fn new(
         db: Database,
         policy: Arc<dyn ProjectWorkflowPolicy>,
@@ -132,12 +166,24 @@ impl TaskEngine {
         human: Arc<dyn HumanTransitionGate>,
         leases: Arc<dyn AssignmentLeaseStatus>,
     ) -> Self {
+        Self::with_driver_sessions(db, policy, reviews, human, leases, Arc::new(NoDriverSessions))
+    }
+
+    pub fn with_driver_sessions(
+        db: Database,
+        policy: Arc<dyn ProjectWorkflowPolicy>,
+        reviews: Arc<dyn ReviewCompletionGate>,
+        human: Arc<dyn HumanTransitionGate>,
+        leases: Arc<dyn AssignmentLeaseStatus>,
+        sessions: Arc<dyn DriverSessionStatus>,
+    ) -> Self {
         Self {
             db,
             policy,
             reviews,
             human,
             leases,
+            sessions,
         }
     }
 
@@ -164,6 +210,130 @@ impl TaskEngine {
         )
     }
 
+    pub fn driver_attachment(
+        &self,
+        ctx: &SessionContext,
+        request: DriverTransition,
+        key: IdempotencyKey,
+        attach: bool,
+    ) -> CoreResult<Mutation<Run>> {
+        let op = if attach {
+            "runs.driver.attach"
+        } else {
+            "runs.driver.detach"
+        };
+        super::capabilities::require(ctx, op)?;
+        if request.reason.trim().is_empty() {
+            return Err(CoreError::Invalid(
+                "driver attachment reason is required".into(),
+            ));
+        }
+        if let Some(prior) = self.prior_run(ctx, op, &key, &request)? {
+            return Ok(prior);
+        }
+        let (mut run, revision) = self.load_run(request.run_id)?;
+        let mut recovery_fence: Option<SessionFence> = None;
+        if attach {
+            if run.driver.as_ref().is_some_and(|d| d.detached_at.is_none()) {
+                return Err(CoreError::Recoverable(
+                    "detach the current driver before attaching a new session".into(),
+                ));
+            }
+            run.driver = Some(DriverAttachment {
+                actor_id: ctx.actor_id(),
+                session_id: ctx.session_id(),
+                attached_at: Utc::now(),
+                detached_at: None,
+            });
+        } else if ensure_attached_driver(ctx, &run).is_err() {
+            // A supervisor may detach a stale attachment whose driver credential was
+            // revoked or whose session is gone; otherwise the run is unrecoverable
+            // through the supported API. The reason is mandatory above and the
+            // revision guard below keeps this from racing an active driver.
+            if ctx.role() != Role::Supervisor {
+                return Err(CoreError::Recoverable(
+                    "only the attached driver session or a supervisor may detach a driver".into(),
+                ));
+            }
+            let Some(attachment) = run.driver.as_mut() else {
+                return Err(CoreError::Recoverable("no driver is attached to detach".into()));
+            };
+            if attachment.detached_at.is_some() {
+                return Err(CoreError::Recoverable("no active driver attachment to detach".into()));
+            }
+            // Recovery exists for a revoked or expired driver, not for taking over
+            // from a live one; otherwise the attachment would mean nothing.
+            if self.sessions.session_is_live(attachment.session_id)? {
+                return Err(CoreError::Recoverable(
+                    "the attached driver session is still live; a supervisor may only detach a stale attachment".into(),
+                ));
+            }
+            recovery_fence = Some(self.sessions.session_absence_fence(attachment.session_id)?);
+            attachment.detached_at = Some(Utc::now());
+        } else {
+            run.driver.as_mut().unwrap().detached_at = Some(Utc::now());
+        }
+        let event = event_for(
+            ctx,
+            Some(run.project_id),
+            Some(run.id),
+            None,
+            if attach {
+                "run.driver_attached"
+            } else {
+                "run.driver_detached"
+            },
+            json!({"role":ctx.role(),"reason":request.reason,"driver":run.driver}),
+        );
+        let change = self.bump_run(&mut run, revision)?;
+        // Fence the exact liveness observation: a credential renewed between the
+        // staleness check and this commit conflicts instead of silently winning.
+        // An absent credential has no row to fence and cannot be revived, so it
+        // needs no guard.
+        let preconditions = recovery_fence
+            .and_then(|fence| fence.key.map(|key| vec![StatePrecondition {
+                kind: EntityKind::Credential,
+                id: key,
+                expected_revision: fence.revision,
+            }]))
+            .unwrap_or_default();
+        self.commit_run(ctx, op, &key, &request, &run, vec![change], preconditions, event)
+    }
+
+    pub fn driver_decision(
+        &self,
+        ctx: &SessionContext,
+        request: DriverDecision,
+        key: IdempotencyKey,
+    ) -> CoreResult<Mutation<Run>> {
+        const OP: &str = "runs.driver.decision";
+        super::capabilities::require(ctx, OP)?;
+        if request.reason.trim().is_empty() {
+            return Err(CoreError::Invalid(
+                "driver decision reason is required".into(),
+            ));
+        }
+        if let Some(prior) = self.prior_run(ctx, OP, &key, &request)? {
+            return Ok(prior);
+        }
+        let (mut run, revision) = self.load_run(request.run_id)?;
+        ensure_attached_driver(ctx, &run)?;
+        let event = event_for(
+            ctx,
+            Some(run.project_id),
+            Some(run.id),
+            None,
+            match request.decision {
+                DriverDecisionKind::Retry => "run.driver_retry",
+                DriverDecisionKind::PublishApproval => "run.publish_approved",
+                DriverDecisionKind::DriverChoice => "run.driver_choice",
+            },
+            json!({"role":ctx.role(),"reason":request.reason,"decision":request.decision,"selection":request.selection}),
+        );
+        // A revision guard prevents a concurrent detach from racing this decision.
+        let change = self.bump_run(&mut run, revision)?;
+        self.commit_run(ctx, OP, &key, &request, &run, vec![change], vec![], event)
+    }
     pub fn create_run(
         &self,
         ctx: &SessionContext,
@@ -243,6 +413,7 @@ impl TaskEngine {
             outstanding_integration_steps: Vec::new(),
             outcome: None,
             comparison,
+            driver: None,
         };
         self.ensure_transition(
             ctx,
@@ -607,6 +778,7 @@ impl TaskEngine {
         if let Some(prior) = self.prior_task(ctx, OP, &key, &request)? {
             return Ok(prior);
         }
+        super::capabilities::require(ctx, OP)?;
         require_role(ctx, Role::Coder)?;
         let (mut run, run_revision) = self.load_task_run(request.task_id)?;
         self.ensure_run_active(ctx, &mut run, run_revision)?;
@@ -1020,6 +1192,7 @@ impl TaskEngine {
         if let Some(prior) = self.prior_task(ctx, OP, &key, &request)? {
             return Ok(prior);
         }
+        super::capabilities::require(ctx, OP)?;
         require_role(ctx, Role::Coder)?;
         if request.commits.is_empty() {
             return Err(CoreError::Invalid(
@@ -1125,7 +1298,7 @@ impl TaskEngine {
         if let Some(prior) = self.prior_task(ctx, OP, &key, &request)? {
             return Ok(prior);
         }
-        require_role(ctx, Role::Supervisor)?;
+        super::capabilities::require(ctx, OP)?;
         let (mut run, run_revision) = self.load_task_run(request.task_id)?;
         self.ensure_run_active(ctx, &mut run, run_revision)?;
         let (mut record, task_revision) = self.load_task(request.task_id)?;
@@ -1213,13 +1386,18 @@ impl TaskEngine {
         if let Some(prior) = self.prior_run(ctx, OP, &key, &request)? {
             return Ok(prior);
         }
-        require_role(ctx, Role::Supervisor)?;
+        super::capabilities::require(ctx, OP)?;
         if request.commit_id.trim().is_empty() || request.reason.trim().is_empty() {
             return Err(CoreError::Invalid(
                 "a comparison selection requires a commit ID and approval reason".into(),
             ));
         }
         let (mut run, run_revision) = self.load_run(request.run_id)?;
+        // Selecting a comparison winner is a driver decision: a credential that was
+        // never attached to this run, or has detached, must not commit the result.
+        if ctx.role() == Role::Driver {
+            ensure_attached_driver(ctx, &run)?;
+        }
         let comparison = run.comparison.as_ref().ok_or_else(|| {
             CoreError::Invalid("only comparison runs can select a candidate".into())
         })?;
@@ -1267,7 +1445,7 @@ impl TaskEngine {
             Some(run.id),
             Some(selected.id),
             "run.candidate_selected",
-            json!({"task_id":selected.id,"commit_id":request.commit_id,"reason":request.reason}),
+            json!({"role":ctx.role(),"task_id":selected.id,"commit_id":request.commit_id,"reason":request.reason}),
         );
         run.comparison.as_mut().unwrap().winner = Some(ComparisonWinner {
             task_id: selected.id,
@@ -1296,7 +1474,7 @@ impl TaskEngine {
         {
             return Ok(prior);
         }
-        require_role(ctx, Role::Supervisor)?;
+        super::capabilities::require(ctx, OP)?;
         if request.reason.trim().is_empty() {
             return Err(CoreError::Invalid("repair reason is required".into()));
         }
@@ -1419,7 +1597,7 @@ impl TaskEngine {
         if let Some(prior) = self.prior_run(ctx, OP, &key, &request)? {
             return Ok(prior);
         }
-        require_role(ctx, Role::Supervisor)?;
+        super::capabilities::require(ctx, OP)?;
         let (mut run, run_revision) = self.load_run(request.run_id)?;
         self.ensure_run_active(ctx, &mut run, run_revision)?;
         let selected = if let Some(comparison) = &run.comparison {
@@ -1484,9 +1662,45 @@ impl TaskEngine {
             return Err(CoreError::Invalid("run is not active".into()));
         }
         if duration_expired(run) {
-            self.stop_for_limit(ctx, run, revision, "run duration limit reached")?;
+            // Expiry is a recorded state, not a permanent stop. The supervisor may
+            // deliberately extend the limit and resume instead of starting over.
+            let mut expired = run.clone();
+            expired.outcome = Some(RunOutcome {
+                reason: "run duration limit reached".into(),
+                remaining_task_ids: self
+                    .all_tasks(run.id)?
+                    .into_iter()
+                    .filter(|record| record.task.status != TaskStatus::Completed)
+                    .map(|record| record.task.id)
+                    .collect(),
+            });
+            let event = event_for(
+                ctx,
+                Some(run.project_id),
+                Some(run.id),
+                None,
+                "run.limit_expired",
+                json!({"reason":"run duration limit reached","remaining_task_ids":expired.outcome.as_ref().unwrap().remaining_task_ids}),
+            );
+            let mut updated = run.clone();
+            // Mark the run stopped so it is not offered as available work; the
+            // recorded outcome explains how a supervisor may resume it.
+            updated.status = RunStatus::Stopped;
+            updated.outcome = expired.outcome;
+            let changes = vec![self.bump_run(&mut updated, revision)?];
+            self.commit_run(
+                ctx,
+                "runs.limit_expired",
+                &IdempotencyKey(format!("expired:{}", run.id.0)),
+                &json!({"run_id":run.id}),
+                &updated,
+                changes,
+                Vec::new(),
+                event,
+            )?;
+            *run = updated;
             return Err(CoreError::Recoverable(
-                "run duration limit reached; run stopped".into(),
+                "run duration limit reached; resume after extending it".into(),
             ));
         }
         Ok(())
@@ -1873,11 +2087,12 @@ impl TaskEngine {
 }
 
 fn require_role(ctx: &SessionContext, role: Role) -> CoreResult<()> {
-    if ctx.role() == role {
-        Ok(())
-    } else {
-        Err(CoreError::Forbidden)
-    }
+    super::capabilities::require(ctx, match role {
+        Role::Supervisor => "supervisor",
+        Role::Coder => "coder",
+        Role::Reviewer => "reviewer",
+        Role::Driver | Role::Cli => return Err(CoreError::Forbidden),
+    })
 }
 
 fn validate_limits(limits: &WorkflowLimits) -> CoreResult<()> {
@@ -2022,3 +2237,10 @@ fn storage_error(error: PersistenceError) -> CoreError {
 
 #[cfg(test)]
 mod tests;
+
+fn ensure_attached_driver(ctx: &SessionContext, run: &Run) -> CoreResult<()> {
+    match &run.driver {
+        Some(driver) if driver.detached_at.is_none() && driver.actor_id == ctx.actor_id() && driver.session_id == ctx.session_id() => Ok(()),
+        _ => Err(CoreError::Recoverable("no driver attached for this session; explicitly attach a driver before resuming after validation failure or making a driver decision".into())),
+    }
+}

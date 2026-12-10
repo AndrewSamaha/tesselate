@@ -28,6 +28,7 @@ pub struct IdempotencyKey(pub String);
 #[serde(rename_all = "snake_case")]
 pub enum Role {
     Supervisor,
+    Driver,
     Coder,
     Reviewer,
     Cli,
@@ -133,7 +134,37 @@ pub struct Run {
     pub outcome: Option<RunOutcome>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comparison: Option<RunComparison>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<DriverAttachment>,
 }
+/// Latest attachment; immutable attach/detach events preserve previous attachments.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DriverAttachment {
+    pub actor_id: ActorId,
+    pub session_id: SessionId,
+    pub attached_at: DateTime<Utc>,
+    pub detached_at: Option<DateTime<Utc>>,
+}
+
+/// D5 follow-up: parsed and persisted routing policy; delivery is not wired.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct NotificationRoutes {
+    #[serde(default)]
+    pub on_validation_failure: Vec<NotificationRecipient>,
+    #[serde(default)]
+    pub on_stop: Vec<NotificationRecipient>,
+    #[serde(default)]
+    pub on_completion: Vec<NotificationRecipient>,
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationRecipient { Driver, Supervisor, Human }
+/// D7 follow-up: ownership parses today in omp/workflow.ts; enforcement follows separately.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GateOwner { Worker, Driver, Human }
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ComparisonWorkflow {
@@ -185,6 +216,8 @@ pub struct ValidatedProjectConfig {
     pub review_policy: ReviewPolicy,
     /// `None` means no human gates are configured; `Some(false)` is explicit policy.
     pub human_gates: Option<HumanGatePolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify: Option<NotificationRoutes>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -633,6 +666,12 @@ pub trait CredentialIssuer: Send + Sync {
         actor_name: &str,
         key: IdempotencyKey,
     ) -> CoreResult<IssuedCredential>;
+    fn issue_driver(
+        &self,
+        supervisor: &SessionContext,
+        actor_name: &str,
+        key: IdempotencyKey,
+    ) -> CoreResult<IssuedCredential>;
     fn issue_agent(
         &self,
         supervisor: &SessionContext,
@@ -711,3 +750,24 @@ mod authentication_contract_tests {
             .is_err());
     }
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DriverTransition {
+    pub run_id: RunId,
+    pub reason: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DriverDecision {
+    pub run_id: RunId,
+    pub reason: String,
+    pub decision: DriverDecisionKind,
+    /// The driver's chosen alternative for a graph decision, recorded for audit so
+    /// an unattached or stale session cannot author a choice invisibly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<String>,
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DriverDecisionKind { Retry, PublishApproval, DriverChoice }

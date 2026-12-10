@@ -552,6 +552,35 @@ impl SessionManager {
         Ok(guard)
     }
 
+    /// Whether a session's credential is still usable, for callers that must prove
+    /// staleness before overriding it (ADR-0013 supervisor recovery detach).
+    ///
+    /// A session with no credential record is definitively stale: recovery exists
+    /// precisely for an attachment whose credential is gone. Storage failures still
+    /// propagate, so an unreadable database never reads as permission to override.
+    pub fn session_is_live(&self, session_id: SessionId) -> CoreResult<bool> {
+        match self.find_session(session_id) {
+            Ok((_, record, _)) => Ok(record.status == CredentialStatus::Active
+                && record.expires_at.is_some_and(|expires| expires > Utc::now())),
+            Err(CoreError::NotFound) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The credential row behind a session's liveness, so a caller can fence a
+    /// decision on the exact observation it made. Absent sessions report no key.
+    pub fn session_liveness_fence(
+        &self,
+        session_id: SessionId,
+    ) -> CoreResult<crate::coordination::tasks::SessionFence> {
+        use crate::coordination::tasks::SessionFence;
+        match self.find_session(session_id) {
+            Ok((key, _, revision)) => Ok(SessionFence { key: Some(key), revision }),
+            Err(CoreError::NotFound) => Ok(SessionFence { key: None, revision: 0 }),
+            Err(error) => Err(error),
+        }
+    }
+
     fn find_session(&self, session_id: SessionId) -> CoreResult<(String, CredentialRecord, i64)> {
         self.all::<CredentialRecord>(EntityKind::Credential, EntityScope::default())?
             .into_iter()
@@ -735,9 +764,7 @@ impl SessionManager {
         key: IdempotencyKey,
     ) -> CoreResult<Mutation<Message>> {
         let context_guard = self.context_guard(ctx)?;
-        if !matches!(ctx.role(), Role::Supervisor | Role::Coder | Role::Reviewer) {
-            return Err(CoreError::Forbidden);
-        }
+        super::capabilities::require(ctx, "messages.send")?;
         if request.body.trim().is_empty() {
             return Err(CoreError::Invalid("message body is required".into()));
         }
@@ -841,9 +868,7 @@ impl SessionManager {
         request: ReadMessages,
     ) -> CoreResult<Page<Message>> {
         self.context_guard(ctx)?;
-        if !matches!(ctx.role(), Role::Supervisor | Role::Coder | Role::Reviewer) {
-            return Err(CoreError::Forbidden);
-        }
+        super::capabilities::require(ctx, "messages.read")?;
         self.db
             .load::<Project>(EntityKind::Project, &request.project_id.0.to_string())
             .map_err(storage_error)?
@@ -998,6 +1023,14 @@ impl CredentialIssuer for SessionManager {
         })
     }
 
+    fn issue_driver(
+        &self,
+        supervisor: &SessionContext,
+        actor_name: &str,
+        key: IdempotencyKey,
+    ) -> CoreResult<IssuedCredential> {
+        self.issue(supervisor, actor_name, Role::Driver, key)
+    }
     fn issue_agent(
         &self,
         supervisor: &SessionContext,

@@ -148,12 +148,23 @@ impl Application {
             git.clone(),
             human.clone(),
         ));
-        let tasks = Arc::new(TaskEngine::new(
+        struct DriverSessions(Arc<SessionManager>);
+        impl crate::coordination::tasks::DriverSessionStatus for DriverSessions {
+            fn session_is_live(&self, session_id: crate::core::SessionId) -> crate::core::CoreResult<bool> {
+                self.0.session_is_live(session_id)
+            }
+            fn session_absence_fence(&self, session_id: crate::core::SessionId)
+                -> crate::core::CoreResult<crate::coordination::tasks::SessionFence> {
+                self.0.session_liveness_fence(session_id)
+            }
+        }
+        let tasks = Arc::new(TaskEngine::with_driver_sessions(
             db.clone(),
             policies.clone(),
             reviews.clone(),
             human.clone(),
             sessions.clone(),
+            Arc::new(DriverSessions(sessions.clone())),
         ));
         Ok(Self {
             db,
@@ -213,6 +224,10 @@ impl Application {
         key: IdempotencyKey,
     ) -> CoreResult<IssuedCredential> {
         self.sessions.issue_agent(supervisor, actor_name, role, key)
+    }
+
+    pub fn issue_driver(&self, supervisor: &SessionContext, actor_name: &str, key: IdempotencyKey) -> CoreResult<IssuedCredential> {
+        self.sessions.issue_driver(supervisor, actor_name, key)
     }
 
     pub fn issue_cli(
@@ -478,6 +493,30 @@ impl Application {
 }
 
 impl Coordination for Application {
+    fn attach_driver(
+        &self,
+        ctx: &SessionContext,
+        request: DriverTransition,
+        key: IdempotencyKey,
+    ) -> CoreResult<Mutation<Run>> {
+        self.tasks.driver_attachment(ctx, request, key, true)
+    }
+    fn detach_driver(
+        &self,
+        ctx: &SessionContext,
+        request: DriverTransition,
+        key: IdempotencyKey,
+    ) -> CoreResult<Mutation<Run>> {
+        self.tasks.driver_attachment(ctx, request, key, false)
+    }
+    fn driver_decision(
+        &self,
+        ctx: &SessionContext,
+        request: DriverDecision,
+        key: IdempotencyKey,
+    ) -> CoreResult<Mutation<Run>> {
+        self.tasks.driver_decision(ctx, request, key)
+    }
     fn list_projects(&self, _ctx: &SessionContext, page: PageRequest) -> CoreResult<Page<Project>> {
         self.db
             .list_entities(EntityKind::Project, &EntityScope::default(), page)
@@ -565,10 +604,11 @@ impl Coordination for Application {
 
     fn list_runs(
         &self,
-        _ctx: &SessionContext,
+        ctx: &SessionContext,
         project: ProjectId,
         page: PageRequest,
     ) -> CoreResult<Page<Run>> {
+        super::capabilities::require(ctx, "runs.list")?;
         self.db
             .list_entities(
                 EntityKind::Run,

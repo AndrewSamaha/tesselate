@@ -1,4 +1,7 @@
 //! User-scoped OMP installation and default per-repository registration.
+#[path = "freehand_install.rs"]
+pub(super) mod freehand;
+
 use super::{credential_response, supervisor_context, CliError};
 use crate::{
     config::parse_project_config,
@@ -19,9 +22,11 @@ use uuid::Uuid;
 
 const EXTENSION: &str = include_str!("../omp/tesselate.ts");
 const WORKFLOW_MODULE: &str = include_str!("../omp/workflow.ts");
+const ROLES_MODULE: &str = include_str!("../omp/roles.ts");
 const SKILL: &str = include_str!("../omp/skills/tesselate-feature/SKILL.md");
 const MANIFEST: &str = "omp-install.json";
 const LEGACY_ASSET_COUNT: usize = 3;
+const WORKFLOW_ASSET_COUNT: usize = 4;
 
 #[derive(Serialize, Deserialize)]
 struct BridgeConfig {
@@ -29,6 +34,8 @@ struct BridgeConfig {
     state_dir: PathBuf,
     workspace_root: PathBuf,
     supervisor_credential_file: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    driver_credential_file: Option<PathBuf>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -92,12 +99,13 @@ fn agent_dir() -> Result<PathBuf, CliError> {
     }
 }
 
-fn targets(agent: &Path) -> [PathBuf; 4] {
+fn targets(agent: &Path) -> [PathBuf; 5] {
     [
         agent.join("extensions/tesselate.ts"),
         agent.join("skills/tesselate-feature/SKILL.md"),
         agent.join("extensions/tesselate.config.json"),
         agent.join("extensions/workflow.ts"),
+        agent.join("extensions/roles.ts"),
     ]
 }
 
@@ -163,7 +171,7 @@ fn create_directory(path: &Path) -> Result<(), CliError> {
 
 fn manifest_matches(manifest: &Manifest, agent: &Path, paths: &[PathBuf]) -> bool {
     manifest.agent_dir == agent
-        && [LEGACY_ASSET_COUNT, paths.len()].contains(&manifest.files.len())
+        && [LEGACY_ASSET_COUNT, WORKFLOW_ASSET_COUNT, paths.len()].contains(&manifest.files.len())
         && manifest.files.iter().zip(paths).all(|(owned, path)| owned.path == *path)
 }
 
@@ -277,6 +285,21 @@ fn select_credential(app: &Application, state: &Path, explicit: Option<&Path>, p
     Ok(file)
 }
 
+fn select_driver_credential(app: &Application, state: &Path, supervisor: &Path, prior_config: &Path) -> Result<PathBuf, CliError> {
+    if let Some(config) = existing_file(prior_config)? {
+        let config: BridgeConfig = serde_json::from_slice(&config)?;
+        if let Some(path) = config.driver_credential_file {
+            let path = credential_path(&path)?;
+            if app.authenticate(fs::read_to_string(&path)?.trim()).is_ok_and(|ctx| ctx.role() == Role::Driver) {
+                return Ok(path);
+            }
+        }
+    }
+    let ctx = local_supervisor_context(app, supervisor)?;
+    let response = credential_response(state, app.issue_driver(&ctx, "local-driver", IdempotencyKey(format!("driver-install:{}", Uuid::new_v4())))?)?;
+    Ok(serde_json::from_value(response["credential_file"].clone())?)
+}
+
 pub(super) fn install(app: &Application, state: &Path, credential: Option<&Path>) -> Result<Value, CliError> {
     let agent = agent_dir()?;
     let workspace = fs::canonicalize(workspace_root()?)?;
@@ -295,9 +318,10 @@ fn install_with_agent(app: &Application, state: &Path, credential: Option<&Path>
         state_dir: state.to_owned(),
         workspace_root: workspace,
         supervisor_credential_file: selected.clone(),
+        driver_credential_file: Some(select_driver_credential(app, state, &selected, &paths[2])?),
     };
     let config = serde_json::to_vec_pretty(&config)?;
-    let contents = [EXTENSION.as_bytes(), SKILL.as_bytes(), config.as_slice(), WORKFLOW_MODULE.as_bytes()];
+    let contents = [EXTENSION.as_bytes(), SKILL.as_bytes(), config.as_slice(), WORKFLOW_MODULE.as_bytes(), ROLES_MODULE.as_bytes()];
     let manifest = Manifest {
         agent_dir: agent.to_owned(), credential_file: selected,
         files: paths.iter().zip(&contents).enumerate().map(|(index, (path, bytes))| {
@@ -370,7 +394,7 @@ pub(super) fn ensure_project(app: &Application, state: &Path, credential: Option
     ensure_project_with_workspace(app, state, credential, repo, &workspace)
 }
 
-fn ensure_project_with_workspace(app: &Application, state: &Path, credential: Option<&Path>, repo: &Path, workspace: &Path) -> Result<Value, CliError> {
+pub(super) fn ensure_project_with_workspace(app: &Application, state: &Path, credential: Option<&Path>, repo: &Path, workspace: &Path) -> Result<Value, CliError> {
     if !repo.is_absolute() { return Err(CoreError::Invalid("--repo must be an absolute path".into()).into()); }
     let directory = fs::canonicalize(repo)?;
     if !directory.is_dir() { return Err(CoreError::Invalid("--repo must be a directory".into()).into()); }
@@ -565,6 +589,8 @@ mod tests {
         assert_eq!(manifest.files.len(), paths.len());
         assert_eq!(paths[3], agent.join("extensions/workflow.ts"));
         assert_eq!(fs::read(&paths[3]).unwrap().as_slice(), WORKFLOW_MODULE.as_bytes());
+        assert_eq!(fs::read(&paths[4]).unwrap().as_slice(), ROLES_MODULE.as_bytes());
+        assert_eq!(paths[4], agent.join("extensions/roles.ts"));
         fs::write(&paths[0], "user extension edit").unwrap();
         assert!(install_with_agent(&app, &state, Some(&credential), &agent, &workspace, &binary).is_err());
         assert_eq!(fs::read_to_string(&paths[0]).unwrap(), "user extension edit");
@@ -583,15 +609,20 @@ mod tests {
         legacy.files.truncate(LEGACY_ASSET_COUNT);
         atomic_private_file(&state.join(MANIFEST), &serde_json::to_vec(&legacy).unwrap()).unwrap();
         let module = agent.join("extensions/workflow.ts");
+        let roles = agent.join("extensions/roles.ts");
         fs::write(&module, "unowned").unwrap();
         assert!(install_with_agent(&app, &state, Some(&credential), &agent, &workspace, &binary).is_err());
         assert_eq!(fs::read_to_string(&module).unwrap(), "unowned");
         fs::remove_file(&module).unwrap();
+        // Files added after the legacy manifest are unowned until removed too.
+        fs::remove_file(&roles).unwrap();
 
         install_with_agent(&app, &state, Some(&credential), &agent, &workspace, &binary).unwrap();
         assert_eq!(fs::read(&module).unwrap().as_slice(), WORKFLOW_MODULE.as_bytes());
+        assert_eq!(fs::read(&roles).unwrap().as_slice(), ROLES_MODULE.as_bytes());
         uninstall_with_agent(&state, &agent).unwrap();
         assert!(!module.exists());
+        assert!(!roles.exists());
     }
 
     #[test]

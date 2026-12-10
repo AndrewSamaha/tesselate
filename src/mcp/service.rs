@@ -4,7 +4,7 @@ use crate::{
     core::{
         AssignTask, CaptureWorkspaceCommits, ClaimTask, CleanupWorkspace, CompleteRun, CoreError,
         CoreResult, CreateComparisonRun, CreateRun, CreateTask, CreateTaskWithDependencies,
-        DispositionFindings, EventScope, FinalTaskDisposition, HumanRequest, IdempotencyKey,
+        DriverTransition, DriverDecision, DispositionFindings, EventScope, FinalTaskDisposition, HumanRequest, IdempotencyKey,
         InspectWorkspace, ListHumanRequests, ListReviewRounds, ListReviews, PageRequest,
         ReadMessages, ReleaseTask, RepairTask, ResolveHumanRequest, ReviewRequest, SelectCandidate,
         SendMessage, SessionAuthenticator, SessionContext, SubmitReview, SubmitTask, TaskId,
@@ -403,6 +403,9 @@ fn invoke(
             CreateComparisonRun,
             |s: &dyn Coordination, c, r, k| s.create_comparison_run(c, r, k)
         ),
+        "tesselate.v1.runs.driver.attach" => mutation!(DriverTransition, |s: &dyn Coordination, c, r, k| s.attach_driver(c, r, k)),
+        "tesselate.v1.runs.driver.detach" => mutation!(DriverTransition, |s: &dyn Coordination, c, r, k| s.detach_driver(c, r, k)),
+        "tesselate.v1.runs.driver.decision" => mutation!(DriverDecision, |s: &dyn Coordination, c, r, k| s.driver_decision(c, r, k)),
         "tesselate.v1.runs.select_candidate" => mutation!(
             SelectCandidate,
             |s: &dyn Coordination, c, r, k| s.select_candidate(c, r, k)
@@ -798,6 +801,13 @@ fn params_schema(tool: &str) -> Value {
                 &["project_id", "goal", "workflow"],
             )
         }
+        "tesselate.v1.runs.driver.attach" | "tesselate.v1.runs.driver.detach" => object_schema(json!({"run_id":id_schema(),"reason":string_schema()}), &["run_id", "reason"]),
+        "tesselate.v1.runs.driver.decision" => object_schema(
+            json!({"run_id":id_schema(),"reason":string_schema(),
+                "decision":{"type":"string","enum":["retry","publish_approval","driver_choice"]},
+                "selection":{"type":["string","null"]}}),
+            &["run_id", "reason", "decision"],
+        ),
         "tesselate.v1.runs.select_candidate" => object_schema(
             json!({"run_id":id_schema(),"task_id":task_id,"commit_id":string_schema(),"reason":string_schema()}),
             &["run_id", "task_id", "commit_id", "reason"],

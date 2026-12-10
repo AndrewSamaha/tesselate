@@ -178,6 +178,7 @@ impl Fixture {
             outstanding_integration_steps: Vec::new(),
             outcome: None,
             comparison: None,
+        driver: None,
         };
         insert(
             &db,
