@@ -607,7 +607,17 @@ fn evidence_version(
             })
             .map(|c| (&c.id, &c.answer))
             .collect::<Vec<_>>(),
-        &state.resolutions,
+        state
+            .resolutions
+            .iter()
+            .filter(|r| {
+                task.is_none()
+                    || state
+                        .actions
+                        .iter()
+                        .any(|a| a.id == r.action_id && a.task_id == task)
+            })
+            .collect::<Vec<_>>(),
         &state.delivered_candidate,
         state
             .previews
@@ -823,6 +833,11 @@ pub fn execute(
     // rounds, not tasks. A new round is separately fenced by the run revision.
     let scoped_task = match &request.command {
         Command::Open { task_id, .. } => Some(*task_id),
+        Command::ResolveFindings { resolution } => state
+            .actions
+            .iter()
+            .find(|a| a.id == resolution.action_id)
+            .map(|a| a.task_id),
         Command::Propose { proposal } => state
             .checkpoints
             .iter()
