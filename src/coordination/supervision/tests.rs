@@ -621,7 +621,8 @@ fn phase_transition_requires_the_exact_human_approved_preview_and_preserves_limi
         f.db.load(EntityKind::Run, &f.run.0.to_string())
             .unwrap()
             .unwrap();
-    assert_eq!(before, after, "authorization cannot reset budgets or clock");
+    assert_eq!(before.0, after.0, "authorization cannot reset budgets or clock");
+    assert!(after.1>before.1,"authority change fences legacy in-flight mutations");
 }
 impl Fixture {
     fn preview(&self, specification: Specification, adoption: bool) -> Preview {
@@ -930,10 +931,10 @@ fn an_unapplied_adoption_preview_does_not_activate_legacy_gates() {
     )
     .unwrap();
     let task = f.task();
-    assert!(dispatch_guard(&f.db, f.run).unwrap().is_none());
+    assert!(dispatch_guard(&f.db, f.run).unwrap().is_some());
     assert!(submission_guard(&f.db, f.run, task, f.ctx.actor_id(), None)
         .unwrap()
-        .is_none());
-    assert!(completion_guard(&f.db, f.run, &[]).unwrap().is_none());
+        .is_some());
+    assert!(completion_guard(&f.db, f.run, &[]).unwrap().is_some());
     assert!(f.state().revisions.is_empty());
 }

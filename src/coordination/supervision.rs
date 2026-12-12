@@ -1626,6 +1626,25 @@ pub fn execute(
             state.evidence.push(evidence.clone());
         }
     }
+    if matches!(
+        request.command,
+        Command::Initialize { .. } | Command::Amend { .. } | Command::ApplyPreview { .. }
+    ) {
+        // Serialize authority changes with legacy operations that began before opt-in.
+        extra_changes.push(
+            StateChange::update(
+                EntityKind::Run,
+                run.id.0.to_string(),
+                EntityScope {
+                    project_id: Some(run.project_id.0.to_string()),
+                    ..Default::default()
+                },
+                run_revision,
+                &run,
+            )
+            .map_err(storage)?,
+        );
+    }
     if let Command::ApplyPreview { preview_id, .. } = &request.command {
         if let Some(p) = state.previews.iter_mut().find(|p| p.id == *preview_id) {
             p.applied_event = Some(mutation_event);
@@ -1719,7 +1738,11 @@ pub fn dispatch_guard(db: &Database, run: RunId) -> CoreResult<Option<StatePreco
         return Ok(None);
     };
     if state.revisions.is_empty() {
-        return Ok(None);
+        return Ok(Some(StatePrecondition {
+            kind: EntityKind::Supervision,
+            id: run.0.to_string(),
+            expected_revision: revision,
+        }));
     }
 
     if state
@@ -1748,7 +1771,11 @@ pub fn submission_guard(
         return Ok(None);
     };
     if state.revisions.is_empty() {
-        return Ok(None);
+        return Ok(Some(StatePrecondition {
+            kind: EntityKind::Supervision,
+            id: run.0.to_string(),
+            expected_revision: revision,
+        }));
     }
 
     let delivery = state
@@ -1793,7 +1820,11 @@ pub fn completion_guard(
         return Ok(None);
     };
     if state.revisions.is_empty() {
-        return Ok(None);
+        return Ok(Some(StatePrecondition {
+            kind: EntityKind::Supervision,
+            id: run.0.to_string(),
+            expected_revision: revision,
+        }));
     }
 
     let current = state.current().revision;
