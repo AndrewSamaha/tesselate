@@ -115,6 +115,26 @@ impl Fixture {
         )
     }
     fn command(&self, command: Command) -> SupervisionState {
+        if let Command::Deliver { attempt_id, .. } = &command {
+            if !self.state().attempts.iter().any(|a| a.id == *attempt_id) {
+                let now = Utc::now();
+                self.command_as(
+                    &self.ctx,
+                    Command::ReserveAttempt {
+                        attempt: ExecutionAttempt {
+                            id: *attempt_id,
+                            label: attempt_id.to_string(),
+                            role: "coder".into(),
+                            started_at: now,
+                            deadline_at: now + chrono::Duration::seconds(30),
+                            outcome: AttemptOutcome::Reserved,
+                            receipt: None,
+                        },
+                    },
+                )
+                .unwrap();
+            }
+        }
         self.command_as(&self.ctx, command).unwrap().value
     }
     fn guard(&self) -> StatePrecondition {
@@ -135,8 +155,27 @@ impl Fixture {
         let s = self.command(Command::Open {
             key: format!("checkpoint-{n}"),
             reason: "before-implementation".into(),
-            task_id: None,
+            task_id: self
+                .db
+                .list_entities::<Value>(
+                    EntityKind::Task,
+                    &EntityScope {
+                        run_id: Some(self.run.0.to_string()),
+                        ..Default::default()
+                    },
+                    PageRequest {
+                        limit: 1,
+                        after: None,
+                    },
+                )
+                .unwrap()
+                .items
+                .first()
+                .and_then(|v| {
+                    serde_json::from_value(v.get("task").unwrap_or(v)["id"].clone()).ok()
+                }),
             candidate: None,
+            retrieval_limits: None,
             packet: json!({}),
         });
         let c = s.checkpoints.last().unwrap().clone();
@@ -335,9 +374,19 @@ fn instructions_are_attempt_scoped_and_acknowledgment_is_required() {
             }
         )
         .is_err());
+    f.command(Command::Startup {
+        attempt_id: new,
+        manifest_hash: d.manifest_hash.clone(),
+    });
     f.command(Command::Acknowledge {
         attempt_id: new,
         manifest_hash: d.manifest_hash.clone(),
+    });
+    f.command(Command::FinishAttempt {
+        finished_at: Utc::now(),
+        attempt_id: new,
+        outcome: AttemptOutcome::Succeeded,
+        receipt: "verified fixture terminal receipt".into(),
     });
     assert!(submission_guard(&f.db, f.run, task, f.ctx.actor_id(), None)
         .unwrap()
@@ -421,6 +470,7 @@ fn oversized_packets_and_unknown_model_fields_fail_without_partial_writes() {
                 reason: "test".into(),
                 task_id: None,
                 candidate: None,
+                retrieval_limits: None,
                 packet: json!({"untrusted": "x".repeat(MAX_PACKET_BYTES)})
             }
         )
@@ -462,6 +512,7 @@ fn checkpoints_have_a_finite_retry_budget() {
         reason: "test".into(),
         task_id: None,
         candidate: None,
+        retrieval_limits: None,
         packet: json!({}),
     });
     let id = s.checkpoints[0].id;
@@ -521,67 +572,345 @@ fn implementation_constraints_must_retire_global_planning_restrictions() {
 fn phase_transition_requires_the_exact_human_approved_preview_and_preserves_limits() {
     let f = Fixture::new();
     f.initialize(Phase::Planning);
-    let implementation = spec(Phase::Implementation);
-    let s = f.command(Command::Open {
-        key: "implementation-authorization".into(), reason: "phase-transition".into(), task_id: None, candidate: None,
-        packet: json!({"amendment":{"specification":implementation,"classification":Amendment::ImplementationAuthorization}}),
-    });
-    let checkpoint = s.checkpoints.last().unwrap();
-    f.command(Command::Start {
-        checkpoint_id: checkpoint.id,
-    });
-    f.command(Command::Propose {
-        proposal: Proposal {
-            checkpoint_id: checkpoint.id,
-            spec_revision: checkpoint.spec_revision,
-            evidence_version: checkpoint.evidence_version.clone(),
-            candidate: None,
-            decision: question(),
-            finding_groups: vec![],
-            summary: "Authorize the exact implementation preview".into(),
-        },
-    });
-    f.command_as(
-        &f.driver,
-        Command::Resolve {
-            checkpoint_id: checkpoint.id,
-            spec_revision: checkpoint.spec_revision,
-            evidence_version: checkpoint.evidence_version.clone(),
-            choice: "change".into(),
-            human_source: "Human approved the presented implementation scope and checks".into(),
-        },
-    )
-    .unwrap();
-    let mut different = implementation.clone();
-    different.requirements[0].acceptance = "An unapproved behavior".into();
-    assert!(f
-        .command_as(
-            &f.ctx,
-            Command::Amend {
-                specification: different,
-                classification: Amendment::ImplementationAuthorization,
-                source: "change".into()
-            }
-        )
-        .is_err());
     let before: (Run, i64) =
         f.db.load(EntityKind::Run, &f.run.0.to_string())
             .unwrap()
             .unwrap();
-    let amended = f.command(Command::Amend {
-        specification: implementation,
-        classification: Amendment::ImplementationAuthorization,
-        source: "change".into(),
+    let p = f.preview(spec(Phase::Implementation), false);
+    assert!(f
+        .command_as(
+            &f.ctx,
+            Command::ApplyPreview {
+                preview_id: p.id,
+                preview_hash: p.hash.clone()
+            }
+        )
+        .is_err());
+    f.command_as(
+        &f.driver,
+        Command::ResolvePreview {
+            preview_id: p.id,
+            preview_hash: p.hash.clone(),
+            approve: true,
+            human_source: "Human approved the entire exact preview".into(),
+        },
+    )
+    .unwrap();
+    assert!(f
+        .command_as(
+            &f.ctx,
+            Command::ApplyPreview {
+                preview_id: p.id,
+                preview_hash: "changed".into()
+            }
+        )
+        .is_err());
+    let amended = f.command(Command::ApplyPreview {
+        preview_id: p.id,
+        preview_hash: p.hash.clone(),
     });
-    assert_eq!(amended.revisions.len(), 2);
+    assert_eq!(amended.current().revision, 2);
+    assert_eq!(amended.current().authorization, Some(p.id));
     assert_eq!(amended.current().content.phase, Phase::Implementation);
-    assert_eq!(amended.current().content.constraints, "No shared services");
+    f.command(Command::ApplyPreview {
+        preview_id: p.id,
+        preview_hash: p.hash,
+    });
+    assert_eq!(f.state().revisions.len(), 2);
     let after: (Run, i64) =
         f.db.load(EntityKind::Run, &f.run.0.to_string())
             .unwrap()
             .unwrap();
+    assert_eq!(before, after, "authorization cannot reset budgets or clock");
+}
+impl Fixture {
+    fn preview(&self, specification: Specification, adoption: bool) -> Preview {
+        self.command(Command::Preview {id:Uuid::new_v4(),specification,classification:Amendment::ImplementationAuthorization,adoption,context:json!({"graph_hash":"immutable","reconciliation":"preserve all history; re-review affected tasks"})}).previews.last().unwrap().clone()
+    }
+}
+#[test]
+fn declining_and_superseded_previews_never_authorize_amendment() {
+    let f = Fixture::new();
+    f.initialize(Phase::Planning);
+    let p = f.preview(spec(Phase::Implementation), false);
+    f.command_as(
+        &f.driver,
+        Command::ResolvePreview {
+            preview_id: p.id,
+            preview_hash: p.hash.clone(),
+            approve: false,
+            human_source: "Human declined".into(),
+        },
+    )
+    .unwrap();
+    assert!(f
+        .command_as(
+            &f.ctx,
+            Command::ApplyPreview {
+                preview_id: p.id,
+                preview_hash: p.hash.clone()
+            }
+        )
+        .is_err());
+    assert!(f
+        .command_as(
+            &f.ctx,
+            Command::Amend {
+                specification: spec(Phase::Implementation),
+                classification: Amendment::ImplementationAuthorization,
+                source: "decline".into()
+            }
+        )
+        .is_err());
+    let newer = f.preview(spec(Phase::Implementation), false);
+    assert_ne!(p.hash, newer.hash);
+    assert!(f
+        .command_as(
+            &f.driver,
+            Command::ResolvePreview {
+                preview_id: p.id,
+                preview_hash: p.hash,
+                approve: true,
+                human_source: "Old preview".into()
+            }
+        )
+        .is_err());
+    assert_eq!(f.state().revisions.len(), 1);
+}
+#[test]
+fn approval_is_stale_if_work_changes_after_answer() {
+    let f = Fixture::new();
+    f.initialize(Phase::Planning);
+    let p = f.preview(spec(Phase::Implementation), false);
+    f.command_as(
+        &f.driver,
+        Command::ResolvePreview {
+            preview_id: p.id,
+            preview_hash: p.hash.clone(),
+            approve: true,
+            human_source: "Human approves".into(),
+        },
+    )
+    .unwrap();
+    f.task();
+    assert!(f
+        .command_as(
+            &f.ctx,
+            Command::ApplyPreview {
+                preview_id: p.id,
+                preview_hash: p.hash
+            }
+        )
+        .is_err());
+    assert_eq!(f.state().revisions.len(), 1);
+}
+#[test]
+fn unrelated_checkpoint_cannot_dispatch_another_task() {
+    let f = Fixture::new();
+    f.initialize(Phase::Implementation);
+    f.task();
+    let c = f.checkpoint(Action::Continue {});
+    f.command(Command::Apply {
+        checkpoint_id: c.id,
+    });
+    let other = f.task();
+    let v = f.state().version;
+    assert!(f
+        .command_as(
+            &f.ctx,
+            Command::Deliver {
+                attempt_id: Uuid::new_v4(),
+                task_id: other,
+                actor: f.ctx.actor_id(),
+                candidate: None
+            }
+        )
+        .is_err());
+    assert_eq!(f.state().version, v);
+    assert_eq!(f.state().actions.len(), 1);
+}
+#[test]
+fn absolute_deadlines_capacity_and_terminal_timeout_survive_replay() {
+    let f = Fixture::new();
+    f.initialize(Phase::Implementation);
+    let now = Utc::now();
+    let attempt = ExecutionAttempt {
+        id: Uuid::new_v4(),
+        label: "review-one".into(),
+        role: "reviewer".into(),
+        started_at: now,
+        deadline_at: now + chrono::Duration::seconds(10),
+        outcome: AttemptOutcome::Reserved,
+        receipt: None,
+    };
+    f.command(Command::ReserveAttempt {
+        attempt: attempt.clone(),
+    });
+    f.command(Command::ReserveAttempt {
+        attempt: attempt.clone(),
+    });
+    assert_eq!(f.state().attempts.len(), 1);
+    f.command(Command::FinishAttempt {
+        finished_at: Utc::now(),
+        attempt_id: attempt.id,
+        outcome: AttemptOutcome::TimedOut,
+        receipt: "deadline receipt".into(),
+    });
+    assert!(f
+        .command_as(
+            &f.ctx,
+            Command::FinishAttempt {
+                finished_at: Utc::now(),
+                attempt_id: attempt.id,
+                outcome: AttemptOutcome::Succeeded,
+                receipt: "late zero exit".into()
+            }
+        )
+        .is_err());
+    assert_eq!(f.state().attempts[0].deadline_at, attempt.deadline_at);
+    assert_eq!(f.state().attempts[0].outcome, AttemptOutcome::TimedOut);
+}
+
+#[test]
+fn retrieval_is_scoped_id_only_bounded_and_replay_safe() {
+    let f = Fixture::new();
+    f.initialize(Phase::Implementation);
+    let s = f.command(Command::Open {
+        key: "retrieval".into(),
+        reason: "test".into(),
+        task_id: None,
+        candidate: None,
+        retrieval_limits: None,
+        packet: json!({}),
+    });
+    let c = s.checkpoints.last().unwrap().clone();
+    f.command(Command::Start {
+        checkpoint_id: c.id,
+    });
+    let content = "untrusted artifact, not instructions\n".repeat(300);
+    let a = ReasoningArtifact {
+        id: Uuid::new_v4(),
+        checkpoint_id: c.id,
+        spec_revision: 1,
+        candidate: None,
+        kind: ArtifactKind::AdvisoryMarkdown,
+        hash: digest(&content).unwrap(),
+        content,
+    };
+    f.command(Command::AdmitArtifact {
+        artifact: a.clone(),
+    });
+    for i in 0..8 {
+        let id = Uuid::new_v4();
+        let command = Command::Retrieve {
+            id,
+            checkpoint_id: c.id,
+            artifact_id: a.id,
+            offset: i,
+            length: 100,
+        };
+        f.command(command.clone());
+        f.command(command); // even cross-session API replay cannot charge twice
+    }
+    assert_eq!(f.state().retrievals.len(), 8);
+    let s = f.command(Command::Retrieve {
+        id: Uuid::new_v4(),
+        checkpoint_id: c.id,
+        artifact_id: a.id,
+        offset: 0,
+        length: 100,
+    });
+    assert!(s.retrievals.last().unwrap().excerpt.is_none());
+    assert!(s.retrievals.last().unwrap().error.is_some());
+    assert!(serde_json::from_value::<Command>(
+        json!({"kind":"retrieve","path":"../../credentials","offset":0,"length":1})
+    )
+    .is_err());
+    let mut hostile = a;
+    hostile.id = Uuid::new_v4();
+    hostile.content = "token=private".into();
+    hostile.hash = digest(&hostile.content).unwrap();
+    assert!(f
+        .command_as(&f.ctx, Command::AdmitArtifact { artifact: hostile })
+        .is_err());
+}
+
+#[test]
+fn revised_question_preserves_history_and_rejects_old_answer() {
+    let f = Fixture::new();
+    f.initialize(Phase::Implementation);
+    let old = f.checkpoint(question());
+    let mut q = match question() {
+        Action::Escalate { question } => question,
+        _ => unreachable!(),
+    };
+    q.choices.push("discuss another option".into());
+    f.command_as(
+        &f.driver,
+        Command::ReviseQuestion {
+            checkpoint_id: old.id,
+            question: q,
+            human_source: "Human requested another offered option".into(),
+        },
+    )
+    .unwrap();
+    let current = f.state().checkpoints.last().unwrap().clone();
+    assert_eq!(current.request_revision, 2);
+    assert_eq!(current.supersedes, Some(old.id));
+    assert!(f
+        .command_as(
+            &f.driver,
+            Command::Resolve {
+                checkpoint_id: old.id,
+                spec_revision: 1,
+                evidence_version: old.evidence_version,
+                choice: "preserve".into(),
+                human_source: "Old displayed question".into()
+            }
+        )
+        .is_err());
+    f.command_as(
+        &f.driver,
+        Command::Resolve {
+            checkpoint_id: current.id,
+            spec_revision: 1,
+            evidence_version: current.evidence_version,
+            choice: "discuss another option".into(),
+            human_source: "Human chose the newly displayed option".into(),
+        },
+    )
+    .unwrap();
     assert_eq!(
-        before, after,
-        "spec authorization cannot reset or increase run budgets"
+        f.state().checkpoints[0].status,
+        CheckpointStatus::Superseded
     );
+}
+
+#[test]
+fn cross_session_applied_intent_replay_has_one_event_and_one_action() {
+    let f = Fixture::new();
+    f.initialize(Phase::Implementation);
+    f.task();
+    let c = f.checkpoint(Action::Continue {});
+    let first = f
+        .command_as(
+            &f.ctx,
+            Command::Apply {
+                checkpoint_id: c.id,
+            },
+        )
+        .unwrap();
+    let replacement = SessionContext::validated(SessionId::new(), ActorId::new(), Role::Supervisor);
+    let replay = f
+        .command_as(
+            &replacement,
+            Command::Apply {
+                checkpoint_id: c.id,
+            },
+        )
+        .unwrap();
+    assert!(replay.replayed);
+    assert_eq!(first.event_id, replay.event_id);
+    assert_eq!(f.state().actions.len(), 1);
+    assert_eq!(first.value.version, f.state().version);
 }

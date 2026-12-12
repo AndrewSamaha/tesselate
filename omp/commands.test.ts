@@ -34,3 +34,19 @@ assert.match(source, /lane\.coder_summary = coderReport/);
 assert.match(source, /Coder-reported checks from this round \(claims to verify, not evidence\)/);
 
 console.log("commands policy ok");
+
+// The full validation wrapper preserves order and the first real failure.
+const { runValidation, validationSteps } = await import("./validate.ts");
+const seen: string[] = [];
+assert.equal(await runValidation(async (command) => {seen.push(command.join(" "));return seen.length===3?17:0;}),17);
+assert.deepEqual(seen,validationSteps.slice(0,3).map(command=>command.join(" ")));
+await assert.rejects(runValidation(async()=>{throw new Error("spawn failure");}),/spawn failure/);
+assert.equal(await runValidation(async()=>0),0);
+
+const { runValidationStep } = await import("./validate.ts");
+assert.equal(await runValidationStep([process.execPath,"-e","process.exit(23)"],0,process.cwd()),23);
+assert.equal(await runValidationStep(["tesselate-fixture-no-such-executable"],0,process.cwd()),127);
+assert.notEqual(await runValidationStep([process.execPath,"-e","process.kill(process.pid,'SIGTERM')"],0,process.cwd()),0);
+const oldTmp=process.env.TMPDIR;
+assert.equal(await runValidationStep([process.execPath,"-e","process.exit(process.env.TMPDIR==='/tmp'?0:4)"],1,process.cwd()),0);
+assert.equal(process.env.TMPDIR,oldTmp);

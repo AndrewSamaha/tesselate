@@ -10,8 +10,25 @@ if (!(globalThis as { Bun?: unknown }).Bun) {
   process.exit(2);
 }
 
+// Controller fixtures run only in their temporary coordinator/Git roots, not as live worker operations.
+delete process.env.TESSELATE_WORKER;
+
 const binary = join(dirname(fileURLToPath(import.meta.url)), "..", "target", "debug", "tesselate");
 const cases: Array<[string, () => Promise<void>]> = [
+  ["reasoning-crash-reserve", () => runReasoningSmoke(binary,2,false,false,false,"crash-reserve")],
+  ["reasoning-crash-final-ack", () => runReasoningSmoke(binary,2,false,false,false,"crash-final-ack")],
+  ["reasoning-crash-disposition", () => runReasoningSmoke(binary,2,false,false,false,"crash-disposition")],
+  ["reasoning-crash-validation", () => runReasoningSmoke(binary,2,false,false,false,"crash-validation")],
+  ["reasoning-crash-complete", () => runReasoningSmoke(binary,2,false,false,false,"crash-complete")],
+  ["reasoning-crash-ack", () => runReasoningSmoke(binary,2,false,false,false,"crash-ack")],
+  ["reasoning-crash-apply", () => runReasoningSmoke(binary,2,false,false,false,"crash-apply")],
+  ["reasoning-crash-review", () => runReasoningSmoke(binary,1,false,false,false,"crash-review")],
+  ["reasoning-soft", () => runReasoningSmoke(binary,2,false,false,false,"soft")],
+  ["reasoning-retrieval", () => runReasoningSmoke(binary,2,false,false,false,"retrieval")],
+  ["reasoning-timeout", () => runReasoningSmoke(binary,2,false,false,false,"timeout")],
+  ["reasoning-final-only", () => runReasoningSmoke(binary,2,false,false,false,"final-only")],
+  ["reasoning-phase", () => runReasoningSmoke(binary,2,false,false,false,"phase")],
+  ["reasoning-adopt", () => runReasoningSmoke(binary,2,false,false,false,"adopt")],
   ["reasoning-human", () => runReasoningSmoke(binary, 2, false, false, true)],
   ["reasoning-detached", () => runReasoningSmoke(binary, 2, false, true)],
   ["reasoning", () => runReasoningSmoke(binary)],

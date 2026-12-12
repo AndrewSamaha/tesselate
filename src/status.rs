@@ -46,6 +46,10 @@ struct RunRecord {
     error: Option<String>,
     #[serde(default)]
     comparison: Option<ComparisonRecord>,
+    #[serde(default)]
+    supervisor_waiting: Option<serde_json::Value>,
+    #[serde(default)]
+    graph: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -245,24 +249,22 @@ fn snapshot(state_dir: &Path, all: bool, limit: Option<u32>) -> Vec<RunView> {
         return Vec::new();
     };
     let statuses = coordinator_statuses(state_dir);
+    let mut projections=controller_records(state_dir);
     let mut runs = Vec::new();
     for entry in entries.flatten() {
         let dir = entry.path();
         let record_path = dir.join("record.json");
-        if !record_path.is_file() {
-            continue;
-        }
-        let Ok(bytes) = fs::read(&record_path) else {
-            continue;
-        };
-        let Ok(record) = serde_json::from_slice::<RunRecord>(&bytes) else {
-            continue;
-        };
+        let file_record=fs::read(&record_path).ok().and_then(|b|serde_json::from_slice::<RunRecord>(&b).ok());
+        let Some(record)=dir.file_name().and_then(|n|n.to_str()).and_then(|id|projections.remove(id)).or(file_record) else {continue;};
         if record.run_id.is_empty() {
             continue;
         }
         let active = is_active(&record, statuses.get(&record.run_id));
         runs.push((build_run(&dir, record), active));
+    }
+    for (id,record) in projections {
+        let active=is_active(&record,statuses.get(&id));
+        runs.push((build_run(&state_dir.join("omp-runs").join(id),record),active));
     }
     runs.sort_by_key(|(run, _)| std::cmp::Reverse(run.updated));
     if let Some(limit) = limit {
@@ -307,6 +309,13 @@ fn is_active(record: &RunRecord, status: Option<&RunStatus>) -> bool {
         .is_some_and(|comparison| comparison.waiting.is_some())
 }
 
+fn controller_records(state_dir:&Path)->BTreeMap<String,RunRecord> {
+    let Ok(connection)=Connection::open_with_flags(state_dir.join("coordinator.sqlite3"),OpenFlags::SQLITE_OPEN_READ_ONLY) else {return BTreeMap::new();};
+    let Ok(mut statement)=connection.prepare("SELECT payload_json FROM controller_records LIMIT 500") else {return BTreeMap::new();};
+    let Ok(rows)=statement.query_map([],|row|row.get::<_,String>(0)) else {return BTreeMap::new();};
+    rows.flatten().filter_map(|s|serde_json::from_str::<serde_json::Value>(&s).ok()).filter_map(|v|serde_json::from_value::<RunRecord>(v["record"].clone()).ok()).map(|r|(r.run_id.clone(),r)).collect()
+}
+
 fn coordinator_statuses(state_dir: &Path) -> BTreeMap<String, RunStatus> {
     let path = state_dir.join("coordinator.sqlite3");
     let Ok(connection) = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
@@ -324,7 +333,17 @@ fn coordinator_statuses(state_dir: &Path) -> BTreeMap<String, RunStatus> {
         .collect()
 }
 
-fn build_run(dir: &Path, record: RunRecord) -> RunView {
+fn build_run(dir: &Path, mut record: RunRecord) -> RunView {
+    if let Some(state_dir) = dir.parent().and_then(Path::parent) {
+        if let Ok(connection) = Connection::open_with_flags(state_dir.join("coordinator.sqlite3"), OpenFlags::SQLITE_OPEN_READ_ONLY) {
+            if let Ok(payload) = connection.query_row("SELECT payload_json FROM supervision WHERE id=?1", [&record.run_id], |row| row.get::<_,String>(0)) {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&payload) {
+                    record.supervisor_waiting = value["checkpoints"].as_array().and_then(|cs| cs.iter().find(|c| c["status"] == "needs-human")).cloned()
+                        .or_else(|| value["previews"].as_array().and_then(|ps|ps.last()).filter(|p|p["answer"].is_null() && p["applied_revision"].is_null()).cloned());
+                }
+            }
+        }
+    }
     let heartbeat_dir = dir.join("heartbeat");
     let supervisor_heartbeat = read_heartbeat(&heartbeat_dir.join("supervisor.json"));
     let supervisor_fresh = supervisor_heartbeat
@@ -363,7 +382,9 @@ fn build_run(dir: &Path, record: RunRecord) -> RunView {
                 let winner = state.winner.as_ref()?;
                 state.lanes.iter().find(|lane| lane.task_id == winner.task_id)
             });
-            let waiting = comparison.and_then(|state| state.waiting.as_deref());
+            let expected = record.supervisor_waiting.as_ref().map(|_| "awaiting human decision")
+                .or_else(|| record.graph.as_ref().and_then(|g| g.get("waiting")).filter(|v| !v.is_null()).map(|_| "awaiting graph decision or next batch"));
+            let waiting = expected.or_else(|| comparison.and_then(|state| state.waiting.as_deref()));
             let paused = waiting.is_some_and(|status| status != "awaiting winner approval");
             (
                 AgentView {
@@ -1093,5 +1114,16 @@ mod tests {
         let rendered = render(&[], 3, 80);
         assert!(rendered.contains("No OMP runs"));
         assert!(rendered.contains("0 runs"));
+    }
+}
+
+#[cfg(test)]
+mod reasoning_gate_tests {
+    use super::*;
+    #[test]
+    fn expected_human_gate_does_not_become_a_crash_after_heartbeat_expiry() {
+        let record:RunRecord=serde_json::from_value(serde_json::json!({"run_id":"fixture","phase":"coding","supervisor_waiting":{"checkpoint_id":"pending-question"},"spec":{"goal":"approved goal"}})).unwrap();
+        let view=build_run(Path::new("/nonexistent/tesselate-reasoning-status-fixture"),record);
+        assert!(!view.supervisor_stale);assert_eq!(view.supervisor.status,"awaiting human decision");
     }
 }

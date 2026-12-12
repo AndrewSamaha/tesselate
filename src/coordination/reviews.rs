@@ -195,7 +195,10 @@ impl ReviewCoordinator {
         }
         super::capabilities::require(ctx, "reviews.submit")?;
         require_role(ctx, Role::Reviewer)?;
-        if request.summary.trim().is_empty() || request.passed == !request.findings.is_empty() {
+        if request.summary.trim().is_empty() || request.unverified.len() > 100
+            || request.unverified.iter().any(|s| s.trim().is_empty() || s.len() > 2000)
+            || (request.unverified.is_empty() && request.passed == !request.findings.is_empty())
+            || (!request.unverified.is_empty() && request.passed) {
             return Err(CoreError::Invalid(
                 "review must be an explicit pass without findings or findings without a pass"
                     .into(),
@@ -260,6 +263,7 @@ impl ReviewCoordinator {
             json!({"round_id":round.id,"passed":request.passed,"finding_count":request.findings.len()}),
         );
         let review = Review {
+            unverified: request.unverified.clone(),
             id: ReviewId::new(),
             round_id: round.id,
             task_id: round.task_id,
@@ -740,6 +744,9 @@ impl ReviewCompletionGate for ReviewCoordinator {
             })?;
         let reviews = self.reviews_for_round(current.id)?;
         let authors = self.authors.authors(&task.submitted_commits)?;
+        if reviews.iter().any(|r| !r.unverified.is_empty()) {
+            return Err(CoreError::Recoverable("incomplete review is not a pass; preserve unverified evidence".into()));
+        }
         let reviewers = reviews
             .iter()
             .map(|review| review.reviewer)

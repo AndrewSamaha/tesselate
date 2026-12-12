@@ -93,6 +93,8 @@ enum OmpWorkerRole {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum OmpAttemptOutcome {
+    TimedOut,
+    Unknown,
     Succeeded,
     InvalidOutput,
     ExitFailure,
@@ -496,10 +498,12 @@ impl Coordination for Application {
     fn supervision_snapshot(&self, ctx: &SessionContext, request: super::supervision::SnapshotRequest) -> CoreResult<Option<super::supervision::SupervisionState>> {
         self.sessions.context_guard(ctx)?;
         if !matches!(ctx.role(), Role::Supervisor | Role::Driver | Role::Cli) { return Err(CoreError::Forbidden); }
-        Ok(super::supervision::snapshot(&self.db, request.run_id)?.map(|(state, _)| state))
+        Ok(super::supervision::snapshot(&self.db, request.run_id)?.map(|(mut state, _)| {if ctx.role()!=Role::Supervisor {state.controller_record=None;}state}))
     }
     fn supervision_command(&self, ctx: &SessionContext, request: super::supervision::CommandRequest, key: IdempotencyKey) -> CoreResult<Mutation<super::supervision::SupervisionState>> {
-        super::supervision::execute(&self.db, ctx, self.sessions.context_guard(ctx)?, request, key)
+        let mut result=super::supervision::execute(&self.db, ctx, self.sessions.context_guard(ctx)?, request, key)?;
+        if ctx.role()!=Role::Supervisor {result.value.controller_record=None;}
+        Ok(result)
     }
 
     fn attach_driver(

@@ -301,10 +301,12 @@ pub(in crate::cli) fn run(
         let receipt_path = directory.join(format!("{launch_id}.json"));
         let mut receipt = json!({"launch_id":launch_id,"status":"launching","run_id":request_value["run_id"],"log":log_path,"receipt":receipt_path});
         private_file(&receipt_path, &serde_json::to_vec_pretty(&receipt)?)?;
+        detached.env("TESSELATE_LAUNCH_RECEIPT", &receipt_path).env("TESSELATE_LAUNCH_ID", launch_id.to_string());
         let child = detached.stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log).spawn()?;
         receipt["pid"] = json!(child.id());
         receipt["status"] = json!("launched");
-        fs::write(&receipt_path, serde_json::to_vec_pretty(&receipt)?)?;
+        // The child owns terminal/link observations; the parent writes only a separate spawn receipt.
+        private_file(&directory.join(format!("{launch_id}.spawn.json")), &serde_json::to_vec_pretty(&receipt)?)?;
         println!("{}", serde_json::to_string_pretty(&receipt)?);
         return Ok(ExitStatus::from_raw(0));
     }

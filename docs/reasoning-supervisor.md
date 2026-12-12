@@ -1,12 +1,47 @@
 # Opt-in reasoning supervision
 
-The initial implementation of the [reasoning supervisor specification](reasoning-supervisor-spec.md)
-is available for new, explicit workflow graphs. It is not a migration of legacy
-runs, and it does not change existing driver-owned graph choices.
+The approved target is [reasoning-supervisor-spec.md](reasoning-supervisor-spec.md).
+Supervision remains explicitly opt-in. Legacy runs keep their choice owners,
+limits, commits, review history, and existing execution path unless explicitly
+adopted. Provider token/cost/billing/usage metering is **out of scope**, not a
+pending deliverable. Existing provider-limit errors and credential protections
+are unchanged.
 
-## Start and Observe
+## Capability Reality
 
-Add the following to a normal Freehand `feature start` request:
+Do not enable supervision expecting a prompt to add capabilities to a harness.
+The installed stock Freehand help documents JSON execution and resume, but not a
+confined reasoning interface, startup receipts, or live injection. Stock OMP's
+read/grep/glob selection likewise does not confine retrieval to authorized IDs.
+Those adapters cannot currently complete a supervised rollout:
+
+| Capability | Implemented Controller Behavior | Stock Subprocess Availability |
+| --- | --- | --- |
+| Confined reasoning | Declarative proposals and bounded ID-based artifact lookup across process boundaries | `reasoning-capability-blocked`; a prompt is not tool confinement |
+| Startup acknowledgment | Exact attempt/manifest adapter event, observed before tool/result events; final acknowledgment separately required | `startup-ack-blocked`; no final-only fallback |
+| Live controls | Attempt/revision-scoped queue and receipt validation; result remains blocked without receipt | `delivery-blocked`; no invented message-reading tool |
+| Soft verdict request | Runner sends typed RETURN_VERDICT through a supported adapter channel; records acknowledgment or delivery block | No supported channel; hard deadlines and prompt tool-call guidance still apply |
+| Tool-call telemetry | Existing observed event counts and review guidance | Availability depends on event format; absence is not proof of zero work |
+
+A repository-owned adapter protocol is exercised by deterministic fake harnesses,
+not asserted to exist in installed runtimes. A supported adapter advertises the
+specific protocol in offline help, and must actually implement it:
+`TESSELATE_ADAPTER_PROTOCOL=1` for a startup event,
+`TESSELATE_REASONING_PROTOCOL=1` for confined declarative reasoning, and
+`TESSELATE_LIVE_CONTROL_PROTOCOL=1` for typed controls over its supported input
+channel. Advertising alone is not a receipt. Startup events bind the exact
+`TESSELATE_STARTUP_ATTEMPT` and `TESSELATE_STARTUP_MANIFEST`; the runner validates
+both. Controls require matching acknowledgment events. No controller credential
+is given to a model. This is not an unsupported launcher fallback or permission
+to modify another repository/installed harness.
+
+Implementing these interfaces in a stock external harness is an external
+capability blocker. Until it has a real supported adapter, keep the affected
+mode blocked. Legacy, non-opted-in execution is not silently migrated.
+
+## Start And Observe
+
+For a capable adapter, add this fragment to the approved graph start request:
 
 ```json
 {
@@ -15,138 +50,181 @@ Add the following to a normal Freehand `feature start` request:
     "phase": "implementation",
     "max_checkpoint_seconds": 120,
     "max_review_seconds": 1200,
-    "max_worker_seconds": 7200
+    "max_worker_seconds": 7200,
+    "review_soft_seconds": 600
   }
 }
 ```
 
-This fragment supplements the goal, acceptance criteria, constraints, base branch,
-validation command, and graph; it is not a complete start request. Deadlines must
-be finite integers from 1 through 7200 seconds. Omitted deadlines use the values
-shown. A checkpoint allows two assessment attempts; a failed worker label allows
-two process attempts. Existing task, review-round, duration, and concurrency
-limits remain authoritative and cannot be raised by a model.
+This supplements goal, acceptance criteria, constraints, explicit base, graph,
+and validation command. Wall deadlines are finite (1..7200 seconds). Checkpoint
+assessment retries and failed worker labels are bounded to two attempts. Run
+start time, task attempts, review rounds, and concurrency remain pinned. A
+resume, amendment, or adoption never replenishes them. Continuation of existing
+work must resume/adopt its existing run; `predecessor_run_id` cannot create a
+fresh continuation budget. With unfinished unrelated work in the repository,
+a new supervised intake requires a real human's `independent_work: true`
+declaration. An identical goal/acceptance cannot use that flag to obtain a fresh
+budget.
 
-For opted-in Freehand runs, `start`, `continue`, and `resume` with a run ID detach
-automatically. They return a launch ID, PID, private receipt path, and private log
-path. A receipt confirms launch, not acceptance or completion. A start receipt
-may not yet have a run ID; consult its log or repository `feature status` for it.
-The inherited OS lock prevents two controllers from driving the installation at
-once. Legacy invocations still need the documented background-launch workflow.
-An interrupted setup resumed without a run ID also needs that background workflow.
+Opted-in Freehand `start`, `continue`, and `resume` detach. The private receipt
+links to its run and eventual waiting/error/terminal observation; a separate
+spawn receipt preserves the parent's observation without overwriting the child.
+Launch is not acceptance or completion. Status is a bounded snapshot, not a
+foreground await/watch loop. The inherited OS lock excludes duplicate driving
+controllers. Questions, previews, actions, checks and milestone identities survive
+liaison disconnection in SQLite. Private controller projections also live in
+SQLite; missing or stale `record.json` views are reconstructed on load. Driver
+and CLI snapshots do not expose those private worker credential references. Expected human gates remain waiting states
+when heartbeats expire.
 
-Use `feature status` with the full run UUID for bounded snapshots. Supervisor
-checkpoints, pending questions, specification revision, and blocked delivery
-attempts come from SQLite. Normal human checkpoints are not controller crashes.
-Existing harness confirmations retain their answer-map protocol.
+## Exact Amendments And Explicit Adoption
 
-## Relay a Human Decision
+Attach the actual liaison Driver with `feature attach`. `feature amend` accepts
+`mode: "preview"`, a complete `specification`, a classification, and optionally
+an append-only `batch`. Specification fields are `goal`, `phase`, `requirements`
+(stable `id` and `acceptance`), `constraints`, `verification`, `scope`, and exact
+`references`. A planning-to-implementation transition uses classification
+`implementation_authorization`; retire only explicitly approved global planning
+restrictions. Advisory/reviewer read-only rules remain.
 
-A reasoning escalation is persisted with a stable checkpoint ID, specification
-revision, evidence version, question, choices, recommendation, rationale, and
-blocked scope. Show the complete packet to the person. Never treat the
-recommendation as their answer.
-
-Attach the liaison's Driver session using `feature attach`, then pass the exact
-response to `feature resolve`:
+The returned full immutable preview contains its ID/hash, proposed current
+specification, exact graph/base/results, reconciliation consequences, retained
+coordinator evidence, original start time and pinned limits. Show the complete
+preview, not just its recommendation, to the person. Relay their actual outcome:
 
 ```json
 {
   "run_id": "<full-run-UUID>",
-  "checkpoint_id": "<checkpoint-UUID>",
-  "spec_revision": 1,
-  "evidence_version": "<version-from-status>",
-  "choice": "<exact-offered-choice>",
-  "human_source": "The person explicitly selected this choice in our conversation."
+  "preview_id": "<preview-UUID>",
+  "preview_hash": "<exact-presented-hash>",
+  "approve": true,
+  "human_source": "The person explicitly authorized this complete preview."
 }
 ```
 
-A stale revision, changed evidence, unoffered choice, detached Driver, or
-Supervisor trying to supply the human answer is rejected. `resolve` records the
-answer without driving the run. Invoke `resume` afterward; a fresh reasoning
-checkpoint consumes the answer as evidence, not as a fabricated review verdict.
+Submit that through `feature resolve`, then call `feature amend` with
+`mode: "apply"`, `preview_id` and `preview_hash`. A decline cannot authorize
+application. Changed graph/results/evidence or a superseded preview requires
+renewed approval. Application rechecks freshness inside transaction fences;
+replay of an already applied current intent does not create another action or
+event. Old untyped question answers cannot authorize an amendment.
 
-## What the Controller Enforces
+`feature adopt` uses the same preview/resolve/apply flow on the **same** legacy
+run. Supported adoption requires an unfinished explicit graph, quiescent and
+reconciled workers/Git state, an active unexpired run and remaining attempt and
+review budgets. Unknown launches, active coder assignments, exhausted budgets,
+and unsupported run forms block rather than infer history. No limits or clocks
+are reset; choice owners and original commits/results remain in preview/history.
+Current affected tasks are conservatively reopened for a new budgeted attempt,
+fresh independent reviews and validation; dependent result projections are
+invalidated. No historical receipt is fabricated. Editorial changes currently
+use this conservative recheck too, rather than automatic evidence reuse.
 
-- Immutable, hashed specification revisions, including planning/implementation
-  phase and stable requirement IDs. Common global planning-only restrictions
-  cannot remain in an implementation specification.
-- SQLite checkpoint states, scoped evidence fingerprints and event cutoffs,
-  strict allowlisted decisions, optimistic transaction fences, and idempotent
-  application. Relevant task/review changes invalidate pending proposals;
-  routine session heartbeats do not.
-- At most 16 KiB of specification, 32 KiB of packet, 16 KiB of proposal, and
-  4,000 characters of decision summary. Oversized evidence blocks; requirements
-  and findings are not silently truncated. Supervision history is capped at
-  4 MiB, and evidence collections are bounded.
-- Duplicate finding groups retain every original finding/reviewer identity.
-  Corrections receive current unresolved findings rather than the entire
-  historical finding stream. `correction_required` is not a claim of a fix;
-  changed commits and the existing independent-review gate establish resolution.
-- One execution pool covers coders, reviewers, advisory workers, and reasoning.
-  Waiting orchestration does not hold a slot. Reviewers use distinct identities
-  and checkouts pinned to the same candidate. One review failing does not erase
-  another review's evidence.
-- Assignment prompts contain immutable instruction manifests, scoped to actor,
-  attempt, task, specification, and reviewer candidate SHA. The worker must echo
-  its manifest acknowledgment in its final result before that result is accepted.
-  Acknowledgment proves receipt, not correct implementation.
-- Task-scoped queued guidance is included in new prompts. Old attempt-scoped
-  stop controls do not affect replacement attempts. Current subprocess adapters
-  do not provide live injection: steering reports `delivery-blocked` and blocks
-  the affected attempt's result rather than claiming a nonexistent tool works.
-- Completion additionally requires current-specification delivery evidence,
-  applied readiness, and controller validation of the exact reviewed integration
-  SHA. A `ready` proposal cannot bypass independent review or approve publication.
+Policy/verification changes and budget-changing repair are not authorized by an
+ordinary product preview. The existing approved verification command is retained.
+The supervised repair path refuses resets/increases; separate policy authority
+is required, not a model recommendation or a new run ID.
 
-The public coordinator operations are `tesselate.v1.supervision.snapshot` and
-`tesselate.v1.supervision.command`, available through CLI and MCP. Snapshot reads
-allow Supervisor, Driver, and CLI sessions. Mutations belong to the controller;
-only the attached Driver can resolve a human escalation. Models receive no
-controller credential and cannot submit arbitrary executable actions.
+## Human Questions
 
-## Rollout Boundaries
+Reasoning escalations persist the full question, concrete choices,
+recommendation, rationale, blocked scope, checkpoint/request revision,
+specification revision and scoped evidence version. Show all of it. Only the
+attached Driver can relay an answer using `feature resolve` with
+`checkpoint_id`, `spec_revision`, `evidence_version`, exact `choice` and faithful
+`human_source`. A recommendation, silence or a model's answer is not consent.
 
-This is an initial opt-in implementation, not completion of every rollout item
-in the target specification:
+If the person wants another option, `feature question` takes `run_id`, the pending
+`checkpoint_id`, a full revised `question` object (same fields as an escalation),
+and `human_source`. It creates an immutable successor request and preserves the
+old one as superseded. An old response cannot answer the new question. Resolve
+records the answer without driving; resume the same run for fresh reasoning.
+Liaison permissions do not include task/review/evidence mutations or completion.
 
-- There is no live tool injection or artifact-retrieval adapter. Reasoning uses
-  only its bounded packet; insufficient evidence must escalate or stop. Ordinary
-  worker harnesses retain their existing tool/security restrictions.
-- Soft review budgets remain prompt guidance and post-run telemetry. Hard wall
-  deadlines stop incomplete processes; incomplete reviews never become passes.
-  Budget-triggered live verdict requests are not implemented. Provider token,
-  cost, billing, and usage metering are explicitly out of scope, not pending work;
-  wall deadlines, tool-call guidance, retrieval bounds, and retry limits remain.
-- A worker acknowledges at final response, not through a separate startup
-  callback. The prompt manifest is recorded before launch; acceptance still
-  requires the actual acknowledgment.
-- Semantic specification amendments require an exact recorded human preview
-  through the typed coordinator API. There is no high-level amendment editor or
-  legacy adoption command. If reviewed code predates an amendment, the bridge
-  stops for explicit evidence/task reconciliation and preserves all work.
-- Worker/validation failures trigger bounded assessments, but cannot authorize
-  automatic budget resets or destructive repair. Existing explicit repair and
-  validation-retry approval paths still apply.
-- External liaison notifications and aggregate performance dashboards are not
-  added; pending questions, worker timelines, validation logs, and launch receipts
-  survive for reconnection and inspection.
+## Controller Guarantees
 
-## Verification
+- Hashed immutable current specifications, explicit authorization provenance,
+  planning-phase claim/assignment guards and strict proposal schemas.
+- Scoped evidence includes task/review rounds/dispositions, relevant instructions,
+  deliveries, checks, resolutions and human outcomes. Heartbeats/session renewal
+  do not invalidate decisions. Finding IDs must belong to the exact run/task/
+  candidate round, not merely appear somewhere in prose.
+- Atomic decision application records stable task/candidate action intents.
+  An unrelated task's Continue cannot dispatch work. Unresolved questions and
+  stops block affected dispatch; current-spec completion and independent reviews
+  remain separate from a model's Ready recommendation.
+- Immutable manifests include current specification and queued instructions;
+  live controls do not rewrite them. Old attempt controls do not control a retry.
+  A startup receipt, final receipt and implementation evidence are distinct facts.
+- One execution pool plus SQLite attempt reservations bounds coding, review,
+  advisory and reasoning. Parent orchestration holds no slot while reviews run.
+  Independent reviewers use distinct exact-SHA checkouts and identities. A
+  durable incomplete review preserves unverified items and contributes no pass.
+- A separate runner owns its child process group and absolute deadline, including
+  after controller death. Its private terminal receipt pins attempt and log hash.
+  Graceful zero-exit output after timeout remains timed out. Recovery does not
+  signal an unverifiable PID or infer a successful exit from a final log.
+- Duplicate groups retain original finding/reviewer attribution. Correction
+  briefs are reconstructed from durable current actions, not all historical
+  findings. Resolution requires a later candidate and fresh independent passes.
+  Behavioral fixes additionally require controller-recorded fail-before/pass-after
+  probes using the approved verification command. If that command cannot reproduce
+  the defect, resolution blocks for a real authorized verification alternative;
+  there is no automatic alternative/waiver editor.
+- Reasoning artifacts are immutable typed blobs admitted from controller-received
+  advisory Markdown, not model-selected filesystem paths. Lookup enforces an
+  8 KiB excerpt, eight reads, 64 KiB aggregate and a 30-second checkpoint clock,
+  persisted across restarts. Denials are charged; exhaustion is incomplete.
+  Run/checkpoint/spec/candidate and manifest hashes authorize lookup. No path,
+  symlink, special-file, private environment or session-transcript retrieval API
+  exists. Oversized packets/specifications block without silently omitting facts.
+- Integration records an explicit delivered candidate. Readiness/completion still
+  require that exact SHA, current-spec delivery, independent review and passing
+  controller validation. Validation has a process-group wall deadline and explicit
+  interrupted/failure retry. Worker check claims are not controller validation.
 
-No model provider or shared service is required:
+## Recovery Limits And Deferred Scope
+
+`feature reconcile` can inspect/revalidate exact terminal receipts without
+launching replacements or clearing semantic/validation gates. Uncertain spawn,
+missing receipt, dirty/conflicting Git state or unverifiable process identity
+remains blocked; preserve branches, worktrees, logs and uncommitted work. Supervised bridge records are rebuilt from their private SQLite projection; old
+legacy forms without such evidence still require explicit reconstruction. Actual
+worktrees, immutable artifact logs and runner receipts remain referenced evidence,
+not fabricated database facts.
+
+Retrieval budgets may be lowered per run with `supervision.retrieval_limits`
+(`max_count`, `max_bytes`, `max_seconds`), within ceilings of 8, 65536 and 30.
+They are pinned in each checkpoint and cannot refill on resume. No general
+policy-authorized verification-alternative editor, automatic
+editorial equivalence reuse, or generic unknown-process repair is provided. These
+are remaining repository rollout gaps, not installed-harness capability claims.
+External notification transports/dashboards are not added; durable status and
+milestone replay remain available without them. Provider metering is excluded,
+not deferred. Do not describe this delivery as full target support while these
+limits or the external adapter blockers remain.
+
+## Service-Free Verification
+
+Run the exact controller gate on the delivered integration SHA:
 
 ```sh
-cargo build
-TMPDIR=/tmp cargo test
-bun omp/run-tests.ts
-node omp/commands.test.ts
-node omp/tests/run-state.test.ts
-node omp/tests/provisioning.test.ts
+bun omp/validate.ts
 ```
 
-On macOS, the short `TMPDIR` avoids the Unix-socket path-length limit in the
-coordinator integration fixtures. The smoke runner includes real-coordinator,
-real-Git/fake-model tests for parallel and serial review, duplicate findings,
-correction rounds, missing acknowledgment, version-bound human decisions, and
-detached Freehand completion with duplicate-launch exclusion.
+It sequentially runs `cargo build`; `cargo test` with child `TMPDIR=/tmp`;
+`bun omp/run-tests.ts`; `node omp/commands.test.ts`;
+`node omp/tests/run-state.test.ts`; `node omp/tests/provisioning.test.ts`.
+A nonzero child exit stops the sequence and is propagated; signal/spawn failure
+is failure. No provider call or shared application service is required.
+
+Fixtures use real coordinator/Git state and fake harnesses. They cover phase
+approval, decline/staleness, explicit adoption, serial/parallel exact-SHA review,
+duplicate/current-only correction with actual fail-before/pass-after evidence,
+missing/final-only receipt, bounded lookup, soft incomplete verdicts, hard timeout
+replay, Driver authority, and detached duplicate-launch exclusion. Fresh-controller
+crash tests cover reservation, decision application, terminal receipt before
+acknowledgment, acknowledgment, review submission, finding disposition, validation
+evidence and run completion, with a second recovery asserted inert. They are
+supporting evidence, not independent review or controller acceptance.

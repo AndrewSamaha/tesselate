@@ -275,6 +275,7 @@ impl Fixture {
             .submit_review(
                 &self.reviewer_contexts[reviewer_index],
                 SubmitReview {
+            unverified: vec![],
                     round_id: round,
                     passed: true,
                     summary: "passes".into(),
@@ -472,6 +473,7 @@ fn self_review_and_missing_explicit_result_are_rejected() {
     let no_result = authors.submit_review(
         &fixture.reviewer_contexts[1],
         SubmitReview {
+            unverified: vec![],
             round_id: round.id,
             passed: false,
             summary: "no verdict".into(),
@@ -483,6 +485,7 @@ fn self_review_and_missing_explicit_result_are_rejected() {
     let self_review = authors.submit_review(
         &fixture.reviewer_contexts[0],
         SubmitReview {
+            unverified: vec![],
             round_id: round.id,
             passed: true,
             summary: "self".into(),
@@ -534,6 +537,7 @@ fn completion_requires_minimum_reviewers_and_disposition_of_every_finding() {
         .submit_review(
             &fixture.reviewer_contexts[0],
             SubmitReview {
+            unverified: vec![],
                 round_id: round.id,
                 passed: false,
                 summary: "one finding".into(),
@@ -572,6 +576,7 @@ fn fixed_finding_requires_a_distinct_revision_round_and_pending_rounds_survive_r
         .submit_review(
             &fixture.reviewer_contexts[0],
             SubmitReview {
+            unverified: vec![],
                 round_id: round_one.id,
                 passed: false,
                 summary: "finding".into(),
@@ -711,6 +716,7 @@ fn successful_completion_is_replayable_and_late_reviews_are_rejected() {
         reviews.submit_review(
             &fixture.reviewer_contexts[1],
             SubmitReview {
+            unverified: vec![],
                 round_id: round.id,
                 passed: true,
                 summary: "late".into(),
@@ -733,6 +739,7 @@ impl ReviewCompletionGate for RacingReviews {
         self.inner.submit_review(
             &self.ctx,
             SubmitReview {
+            unverified: vec![],
                 round_id: self.round_id,
                 passed: true,
                 summary: "racing result".into(),

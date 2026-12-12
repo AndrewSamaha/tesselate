@@ -343,6 +343,8 @@ pub enum DispositionKind {
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Review {
+    #[serde(default)]
+    pub unverified: Vec<String>,
     pub id: ReviewId,
     pub round_id: ReviewRoundId,
     pub task_id: TaskId,
@@ -575,6 +577,8 @@ pub struct ReadMessages {
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SubmitReview {
+    #[serde(default)]
+    pub unverified: Vec<String>,
     pub round_id: ReviewRoundId,
     pub passed: bool,
     pub summary: String,

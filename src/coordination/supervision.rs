@@ -11,6 +11,11 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+mod authority;
+mod retrieval;
+pub use authority::*;
+pub use retrieval::*;
+
 pub const MAX_PACKET_BYTES: usize = 32 * 1024;
 const MAX_STATE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -47,6 +52,8 @@ pub struct SpecRevision {
     pub at: DateTime<Utc>,
     pub source: String,
     pub classification: Amendment,
+    #[serde(default)]
+    pub authorization: Option<Uuid>,
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -120,6 +127,7 @@ pub enum CheckpointStatus {
     Decided,
     Applied,
     Failed,
+    Superseded,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct HumanAnswer {
@@ -144,10 +152,22 @@ pub struct Checkpoint {
     pub answer: Option<HumanAnswer>,
     pub error: Option<String>,
     pub attempts: u32,
+    #[serde(default)]
+    pub started_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub request_revision: u32,
+    #[serde(default)]
+    pub supersedes: Option<Uuid>,
+    #[serde(default)]
+    pub retrieval_limits: RetrievalLimits,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct CheckEvidence {
+    #[serde(default)]
+    pub purpose: CheckPurpose,
+    #[serde(default)]
+    pub finding_ids: Vec<FindingId>,
     pub id: String,
     pub candidate: CommitRef,
     pub spec_revision: u32,
@@ -158,6 +178,20 @@ pub struct CheckEvidence {
     pub finished_at: DateTime<Utc>,
     pub exit_code: i32,
     pub log: String,
+}
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckPurpose {
+    #[default]
+    Validation,
+    RegressionBefore,
+    RegressionAfter,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FindingResolution {
+    pub action_id: String,
+    pub candidate: CommitRef,
+    pub evidence_ids: Vec<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -176,6 +210,8 @@ pub struct Instruction {
     pub kind: Control,
     pub body: String,
     pub hash: String,
+    #[serde(default)]
+    pub acknowledged: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Delivery {
@@ -189,6 +225,17 @@ pub struct Delivery {
     pub manifest_hash: String,
     pub acknowledged: bool,
     pub blocked: bool,
+    #[serde(default)]
+    pub action_id: String,
+    #[serde(default)]
+    pub startup_acknowledged: bool,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Milestone {
+    pub id: EventId,
+    pub sequence: u32,
+    pub kind: String,
+    pub at: DateTime<Utc>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SupervisionState {
@@ -199,6 +246,24 @@ pub struct SupervisionState {
     pub instructions: Vec<Instruction>,
     pub deliveries: Vec<Delivery>,
     pub evidence: Vec<CheckEvidence>,
+    #[serde(default)]
+    pub previews: Vec<Preview>,
+    #[serde(default)]
+    pub actions: Vec<ActionIntent>,
+    #[serde(default)]
+    pub attempts: Vec<ExecutionAttempt>,
+    #[serde(default)]
+    pub artifacts: Vec<ReasoningArtifact>,
+    #[serde(default)]
+    pub retrievals: Vec<Retrieval>,
+    #[serde(default)]
+    pub resolutions: Vec<FindingResolution>,
+    #[serde(default)]
+    pub milestones: Vec<Milestone>,
+    #[serde(default)]
+    pub delivered_candidate: Option<CommitRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_record: Option<Value>,
 }
 impl SupervisionState {
     pub fn current(&self) -> &SpecRevision {
@@ -220,6 +285,66 @@ pub struct CommandRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
+    RecordProjection {
+        record: Value,
+    },
+    DeliverIntegration {
+        candidate: CommitRef,
+    },
+    ReviseQuestion {
+        checkpoint_id: Uuid,
+        question: Question,
+        human_source: String,
+    },
+    ResolveFindings {
+        resolution: FindingResolution,
+    },
+    AdmitArtifact {
+        artifact: ReasoningArtifact,
+    },
+    Retrieve {
+        id: Uuid,
+        checkpoint_id: Uuid,
+        artifact_id: Uuid,
+        offset: u32,
+        length: u32,
+    },
+    Preview {
+        id: Uuid,
+        specification: Specification,
+        classification: Amendment,
+        adoption: bool,
+        context: Value,
+    },
+    ResolvePreview {
+        preview_id: Uuid,
+        preview_hash: String,
+        approve: bool,
+        human_source: String,
+    },
+    ApplyPreview {
+        preview_id: Uuid,
+        preview_hash: String,
+    },
+    ReserveAttempt {
+        attempt: ExecutionAttempt,
+    },
+    FinishAttempt {
+        attempt_id: Uuid,
+        outcome: AttemptOutcome,
+        receipt: String,
+        #[serde(default = "Utc::now")]
+        finished_at: DateTime<Utc>,
+    },
+    ControlReceipt {
+        instruction_id: Uuid,
+        attempt_id: Uuid,
+        manifest_hash: String,
+    },
+    Startup {
+        attempt_id: Uuid,
+        manifest_hash: String,
+    },
     Initialize {
         specification: Specification,
         source: String,
@@ -235,6 +360,8 @@ pub enum Command {
         task_id: Option<TaskId>,
         candidate: Option<CommitRef>,
         packet: Value,
+        #[serde(default)]
+        retrieval_limits: Option<RetrievalLimits>,
     },
     Start {
         checkpoint_id: Uuid,
@@ -356,12 +483,27 @@ fn revision(
         at: Utc::now(),
         source,
         classification,
+        authorization: None,
     })
 }
-pub fn snapshot(db: &Database, run_id: RunId) -> CoreResult<Option<(SupervisionState, i64)>> {
-    db.load(EntityKind::Supervision, &run_id.0.to_string())
-        .map_err(storage)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ControllerRecord {
+    record: Value,
+    event_id: EventId,
 }
+pub fn snapshot(db: &Database, run_id: RunId) -> CoreResult<Option<(SupervisionState, i64)>> {
+    let mut stored: Option<(SupervisionState, i64)> = db
+        .load(EntityKind::Supervision, &run_id.0.to_string())
+        .map_err(storage)?;
+    if let Some((state, _)) = &mut stored {
+        state.controller_record = db
+            .load::<ControllerRecord>(EntityKind::ControllerRecord, &run_id.0.to_string())
+            .map_err(storage)?
+            .map(|(r, _)| r.record);
+    }
+    Ok(stored)
+}
+
 fn require_task(db: &Database, run: RunId, task: TaskId) -> CoreResult<i64> {
     let (value, revision): (Value, i64) = db
         .load(EntityKind::Task, &task.0.to_string())
@@ -391,6 +533,7 @@ fn evidence_version(
     state: &SupervisionState,
     task: Option<TaskId>,
     candidate: &Option<CommitRef>,
+    ignore_checkpoint: Option<Uuid>,
 ) -> CoreResult<String> {
     let task_state: Option<(Value, i64)> = if let Some(id) = task {
         db.load(EntityKind::Task, &id.0.to_string())
@@ -416,15 +559,66 @@ fn evidence_version(
     if reviews.items.len() >= 500 {
         return Err(invalid("review evidence capacity exhausted"));
     }
+    let mut entities = vec![];
+    for kind in [EntityKind::ReviewRound, EntityKind::FindingDisposition] {
+        let page: Page<Value> = db
+            .list_entities(
+                kind,
+                &scope,
+                PageRequest {
+                    limit: 500,
+                    after: None,
+                },
+            )
+            .map_err(storage)?;
+        if page.items.len() >= 500 {
+            return Err(invalid("scoped evidence capacity exhausted"));
+        }
+        entities.push(page.items);
+    }
     digest(&(
-        state.current().hash.clone(),
+        &state.current().hash,
         task_state,
         reviews.items,
+        entities,
         candidate,
+        state
+            .instructions
+            .iter()
+            .filter(|i| task.is_none_or(|t| i.task_id == t))
+            .collect::<Vec<_>>(),
+        state
+            .deliveries
+            .iter()
+            .filter(|d| task.is_none_or(|t| d.task_id == t))
+            .collect::<Vec<_>>(),
+        state
+            .evidence
+            .iter()
+            .filter(|e| candidate.as_ref().is_none_or(|c| e.candidate == *c))
+            .collect::<Vec<_>>(),
+        state
+            .checkpoints
+            .iter()
+            .filter(|c| {
+                Some(c.id) != ignore_checkpoint
+                    && c.answer.is_some()
+                    && (c.task_id.is_none() || task.is_none_or(|t| c.task_id == Some(t)))
+            })
+            .map(|c| (&c.id, &c.answer))
+            .collect::<Vec<_>>(),
+        &state.resolutions,
+        &state.delivered_candidate,
+        state
+            .previews
+            .iter()
+            .filter(|p| p.answer.is_some())
+            .map(|p| (&p.id, &p.hash, &p.answer))
+            .collect::<Vec<_>>(),
     ))
 }
 fn check_fresh(db: &Database, state: &SupervisionState, c: &Checkpoint) -> CoreResult<()> {
-    if evidence_version(db, state, c.task_id, &c.candidate)? != c.evidence_version {
+    if evidence_version(db, state, c.task_id, &c.candidate, Some(c.id))? != c.evidence_version {
         return Err(invalid("stale checkpoint evidence; open a new checkpoint"));
     }
     Ok(())
@@ -438,8 +632,17 @@ pub fn execute(
     key: IdempotencyKey,
 ) -> CoreResult<Mutation<SupervisionState>> {
     const OP: &str = "supervision.command";
-    let resolving = matches!(request.command, Command::Resolve { .. });
-    if (!resolving && ctx.role() != Role::Supervisor) || (resolving && ctx.role() != Role::Driver) {
+    let resolving = matches!(
+        request.command,
+        Command::Resolve { .. } | Command::ResolvePreview { .. }
+    );
+    let presenting = matches!(
+        request.command,
+        Command::Preview { .. } | Command::ReviseQuestion { .. }
+    );
+    if (!resolving && !(presenting && ctx.role() == Role::Driver) && ctx.role() != Role::Supervisor)
+        || (resolving && ctx.role() != Role::Driver)
+    {
         return Err(CoreError::Forbidden);
     }
     let identity = (request.run_id, &request.command);
@@ -453,10 +656,90 @@ pub fn execute(
         .load(EntityKind::Run, &request.run_id.0.to_string())
         .map_err(storage)?
         .ok_or(CoreError::NotFound)?;
-    if run.status != RunStatus::Active {
+    if let Command::RecordProjection { record } = &request.command {
+        if record["run_id"] != json!(run.id)
+            || record["project_id"] != json!(run.project_id)
+            || record["version"] != 1
+            || serde_json::to_vec(record).map_err(serialization)?.len() > 1024 * 1024
+        {
+            return Err(invalid("invalid or oversized controller projection"));
+        }
+        let (mut state, _supervision_revision) = snapshot(db, run.id)?
+            .ok_or_else(|| invalid("projection requires explicit supervision state"))?;
+        let prior = db
+            .load::<ControllerRecord>(EntityKind::ControllerRecord, &run.id.0.to_string())
+            .map_err(storage)?;
+        if let Some((p, _)) = &prior {
+            if &p.record == record {
+                return Ok(Mutation {
+                    value: state,
+                    event_id: p.event_id,
+                    replayed: true,
+                });
+            }
+        }
+        let event = NewEvent::from_context(
+            ctx,
+            "workflow controller",
+            EventScope {
+                project_id: Some(run.project_id),
+                run_id: Some(run.id),
+                task_id: None,
+            },
+            "controller.projection_recorded",
+            json!({"hash":digest(record)?}),
+        );
+        let projection = ControllerRecord {
+            record: record.clone(),
+            event_id: event.event_id,
+        };
+        let scope = EntityScope {
+            project_id: Some(run.project_id.0.to_string()),
+            run_id: Some(run.id.0.to_string()),
+            ..Default::default()
+        };
+        let change = if let Some((_, rev)) = prior {
+            StateChange::update(
+                EntityKind::ControllerRecord,
+                run.id.0.to_string(),
+                scope,
+                rev,
+                &projection,
+            )
+        } else {
+            StateChange::insert(
+                EntityKind::ControllerRecord,
+                run.id.0.to_string(),
+                scope,
+                &projection,
+            )
+        }
+        .map_err(storage)?;
+        state.controller_record = Some(record.clone());
+        return db
+            .commit_mutation(MutationInput {
+                context: ctx,
+                operation: OP,
+                idempotency_key: &key,
+                request: &identity,
+                preconditions: vec![guard],
+                result: &state,
+                changes: vec![change],
+                event,
+            })
+            .map_err(storage);
+    }
+    if !matches!(request.command, Command::FinishAttempt { .. })
+        && (run.status != RunStatus::Active
+            || Utc::now()
+                >= run.started_at
+                    + chrono::Duration::hours(
+                        run.limits.max_duration_hours.min(i64::MAX as u64 / 3600) as i64,
+                    ))
+    {
         return Err(invalid("run is not active"));
     }
-    if resolving
+    if (resolving || (presenting && ctx.role() == Role::Driver))
         && !run.driver.as_ref().is_some_and(|d| {
             d.actor_id == ctx.actor_id()
                 && d.session_id == ctx.session_id()
@@ -475,11 +758,57 @@ pub fn execute(
         instructions: vec![],
         deliveries: vec![],
         evidence: vec![],
+        previews: vec![],
+        actions: vec![],
+        attempts: vec![],
+        artifacts: vec![],
+        retrievals: vec![],
+        resolutions: vec![],
+        milestones: vec![],
+        delivered_candidate: None,
+        controller_record: None,
     });
+    let replay_event = match &request.command {
+        Command::Apply { checkpoint_id } => state
+            .actions
+            .iter()
+            .find(|a| {
+                a.checkpoint_id == *checkpoint_id && a.spec_revision == state.current().revision
+            })
+            .and_then(|a| a.applied_event),
+        Command::ApplyPreview {
+            preview_id,
+            preview_hash,
+        } => state
+            .previews
+            .iter()
+            .find(|p| {
+                p.id == *preview_id && p.hash == *preview_hash && p.applied_revision.is_some()
+            })
+            .and_then(|p| p.applied_event),
+        _ => None,
+    };
+    if let Some(event_id) = replay_event {
+        return Ok(Mutation {
+            value: state,
+            event_id,
+            replayed: true,
+        });
+    }
+    let mutation_event = EventId::new();
+    state.controller_record = None;
     if state.version != request.expected_version {
         return Err(invalid("supervision state changed; reload before deciding"));
     }
-    if state.revisions.is_empty() && !matches!(request.command, Command::Initialize { .. }) {
+    if state.revisions.is_empty()
+        && !matches!(
+            request.command,
+            Command::Initialize { .. }
+                | Command::Preview { .. }
+                | Command::ResolvePreview { .. }
+                | Command::ApplyPreview { .. }
+        )
+    {
         return Err(invalid("explicit opt-in initialization required"));
     }
     let mut guards = vec![
@@ -536,7 +865,112 @@ pub fn execute(
             });
         }
     }
+    let mut extra_changes = vec![];
     match &request.command {
+        Command::RecordProjection { .. } => unreachable!(),
+        Command::DeliverIntegration { candidate } => {
+            validate_candidate(db, &run, None, candidate)?;
+            let tasks: Page<Value> = db
+                .list_entities(
+                    EntityKind::Task,
+                    &EntityScope {
+                        run_id: Some(run.id.0.to_string()),
+                        ..Default::default()
+                    },
+                    PageRequest {
+                        limit: 500,
+                        after: None,
+                    },
+                )
+                .map_err(storage)?;
+            if !tasks.items.iter().any(|v| {
+                let t = v.get("task").unwrap_or(v);
+                t["status"] == json!(TaskStatus::Completed)
+                    && t["submitted_commits"].as_array().and_then(|a| a.last())
+                        == Some(&json!(candidate))
+            }) {
+                return Err(invalid("delivered integration must be the exact completed independently reviewed task candidate"));
+            }
+            if let Some(old) = &state.delivered_candidate {
+                if old != candidate {
+                    return Err(invalid("delivered integration candidate is immutable until explicit specification reconciliation"));
+                }
+            }
+            state.delivered_candidate = Some(candidate.clone());
+        }
+        Command::ReviseQuestion {
+            checkpoint_id,
+            question,
+            human_source,
+        } => {
+            bounded(human_source, 2000, "question revision source")?;
+            bounded(&question.question, 4000, "human question")?;
+            bounded(&question.blocked, 2000, "blocked scope")?;
+            bounded(&question.rationale, 2000, "rationale")?;
+            if !(2..=8).contains(&question.choices.len())
+                || !question.choices.contains(&question.recommendation)
+                || question
+                    .choices
+                    .iter()
+                    .any(|s| s.trim().is_empty() || s.len() > 2000)
+                || question
+                    .choices
+                    .iter()
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+                    != question.choices.len()
+            {
+                return Err(invalid("invalid revised human choices"));
+            }
+            let c = state
+                .checkpoints
+                .iter()
+                .find(|c| c.id == *checkpoint_id)
+                .ok_or(CoreError::NotFound)?
+                .clone();
+            check_fresh(db, &state, &c)?;
+            if c.status != CheckpointStatus::NeedsHuman {
+                return Err(invalid("only a pending human question can be revised"));
+            }
+            let mut next = c.clone();
+            next.id = Uuid::new_v4();
+            next.key = format!("{}:request-revision:{}", c.key, c.request_revision + 1);
+            next.request_revision = c.request_revision + 1;
+            next.supersedes = Some(c.id);
+            let proposal = next
+                .proposal
+                .as_mut()
+                .ok_or_else(|| invalid("missing question proposal"))?;
+            proposal.checkpoint_id = next.id;
+            proposal.decision = Action::Escalate {
+                question: question.clone(),
+            };
+            next.packet["question_revision_source"] = json!(human_source);
+            checkpoint_mut(&mut state, *checkpoint_id)?.status = CheckpointStatus::Superseded;
+            state.checkpoints.push(next);
+        }
+        Command::ResolveFindings { resolution } => {
+            authority::resolve_findings(db, &run, &mut state, resolution)?;
+        }
+        Command::AdmitArtifact { .. } | Command::Retrieve { .. } => {
+            retrieval::apply(&mut state, &request.command)?
+        }
+        Command::Preview { .. }
+        | Command::ResolvePreview { .. }
+        | Command::ApplyPreview { .. }
+        | Command::ReserveAttempt { .. }
+        | Command::FinishAttempt { .. }
+        | Command::Startup { .. } => {
+            authority::apply(
+                db,
+                ctx,
+                &run,
+                &mut state,
+                &request.command,
+                &mut guards,
+                &mut extra_changes,
+            )?;
+        }
         Command::Initialize {
             specification,
             source,
@@ -590,19 +1024,8 @@ pub fn execute(
                     ));
                 }
             } else {
-                let approval = state.checkpoints.iter().rev().find(|c| c.spec_revision == prior.revision && c.answer.as_ref().is_some_and(|a| a.choice == *source) && c.packet.get("amendment") == Some(&json!({"specification": specification, "classification": classification})));
-                if approval.is_none() {
-                    return Err(invalid(
-                        "amendment requires the exact recorded human choice as source",
-                    ));
-                }
-                if !matches!(classification, Amendment::ImplementationAuthorization)
-                    && specification.phase != prior.content.phase
-                {
-                    return Err(invalid(
-                        "phase changes require implementation authorization",
-                    ));
-                }
+                // Legacy untyped question answers are evidence, never amendment authority.
+                return Err(invalid("semantic amendments require preview/resolve_preview/apply_preview with an explicit approving outcome"));
             }
             let n = prior.revision + 1;
             state.revisions.push(revision(
@@ -619,7 +1042,10 @@ pub fn execute(
             task_id,
             candidate,
             packet,
+            retrieval_limits,
         } => {
+            let retrieval_limits = retrieval_limits.clone().unwrap_or_default();
+            retrieval_limits.validate()?;
             bounded(key, 500, "checkpoint key")?;
             bounded(reason, 200, "checkpoint reason")?;
             if state.checkpoints.iter().any(|c| c.key == *key) {
@@ -633,7 +1059,7 @@ pub fn execute(
                 });
             }
             if let Some(commit) = candidate {
-                validate_commit(commit)?;
+                validate_candidate(db, &run, *task_id, commit)?;
             }
             if serde_json::to_vec(&(state.current(), packet))
                 .map_err(serialization)?
@@ -651,7 +1077,7 @@ pub fn execute(
                 spec_revision: state.current().revision,
                 task_id: *task_id,
                 candidate: candidate.clone(),
-                evidence_version: evidence_version(db, &state, *task_id, candidate)?,
+                evidence_version: evidence_version(db, &state, *task_id, candidate, None)?,
                 event_sequence_cutoff: db.latest_run_sequence(run.id).map_err(storage)?,
                 packet: packet.clone(),
                 status: CheckpointStatus::Pending,
@@ -659,6 +1085,10 @@ pub fn execute(
                 answer: None,
                 error: None,
                 attempts: 0,
+                started_at: None,
+                request_revision: 1,
+                supersedes: None,
+                retrieval_limits,
             });
         }
         Command::Start { checkpoint_id } => {
@@ -672,6 +1102,7 @@ pub fn execute(
                     "checkpoint retry budget exhausted or decision already recorded",
                 ));
             }
+            c.started_at.get_or_insert_with(Utc::now);
             c.attempts += 1;
             c.status = CheckpointStatus::Running;
             c.error = None;
@@ -717,18 +1148,45 @@ pub fn execute(
                         .load(EntityKind::ReviewFinding, &id.0.to_string())
                         .map_err(storage)?
                         .ok_or(CoreError::NotFound)?;
-                    if c.task_id.is_some_and(|task| f["task_id"] != json!(task)) {
+                    if f["run_id"] != json!(run.id)
+                        || c.task_id.is_none_or(|task| f["task_id"] != json!(task))
+                    {
                         return Err(invalid("finding belongs to a different task"));
                     }
+                    let (round, _): (ReviewRound, i64) = db
+                        .load(
+                            EntityKind::ReviewRound,
+                            f["round_id"]
+                                .as_str()
+                                .ok_or_else(|| invalid("finding lacks round"))?,
+                        )
+                        .map_err(storage)?
+                        .ok_or(CoreError::NotFound)?;
+                    if !c
+                        .candidate
+                        .as_ref()
+                        .is_some_and(|candidate| round.commit_refs.contains(candidate))
+                    {
+                        return Err(invalid("finding candidate differs from checkpoint"));
+                    }
                     if !findings.insert(*id)
-                        || !packet_contains(&c.packet, &id.0.to_string())
+                        || !c.packet["reviews"].as_array().is_some_and(|reviews| {
+                            reviews.iter().any(|r| {
+                                r["findings"]
+                                    .as_array()
+                                    .is_some_and(|fs| fs.iter().any(|v| v["id"] == json!(id)))
+                            })
+                        })
                         || f.get("finding").unwrap_or(&f)["id"] != json!(id)
                     {
                         return Err(invalid("finding outside checkpoint scope or grouped twice"));
                     }
                 }
                 for reference in &group.evidence_refs {
-                    if !packet_contains(&c.packet, reference) {
+                    if !c.packet["evidence_refs"]
+                        .as_array()
+                        .is_some_and(|refs| refs.iter().any(|r| r.as_str() == Some(reference)))
+                    {
                         return Err(invalid("unknown evidence reference"));
                     }
                 }
@@ -774,6 +1232,7 @@ pub fn execute(
                     e.spec_revision == c.spec_revision
                         && e.candidate == *candidate
                         && e.exit_code == 0
+                        && e.purpose == CheckPurpose::Validation
                         && !e.dirty
                 }) {
                     return Err(invalid("readiness proposal lacks controller validation"));
@@ -911,6 +1370,26 @@ pub fn execute(
                     expected_revision: require_task(db, run.id, task)?,
                 });
             }
+            let action = c
+                .proposal
+                .as_ref()
+                .ok_or_else(|| invalid("missing accepted proposal"))?;
+            let intent = ActionIntent {
+                id: digest(&(state.run_id, c.id, action))?,
+                applied_event: Some(mutation_event),
+                checkpoint_id: c.id,
+                task_id: c.task_id,
+                task_revision: c
+                    .task_id
+                    .map(|task| require_task(db, run.id, task))
+                    .transpose()?,
+                candidate: c.candidate.clone(),
+                spec_revision: c.spec_revision,
+                decision: action.clone(),
+            };
+            if !state.actions.iter().any(|a| a.id == intent.id) {
+                state.actions.push(intent);
+            }
             checkpoint_mut(&mut state, *checkpoint_id)?.status = CheckpointStatus::Applied;
         }
         Command::Queue {
@@ -929,6 +1408,7 @@ pub fn execute(
                 kind: control.clone(),
                 body: body.clone(),
                 hash: digest(&(control, body))?,
+                acknowledged: false,
             };
             for d in &mut state.deliveries {
                 if d.task_id == *task_id && attempt_id.is_none_or(|a| a == d.attempt_id) {
@@ -957,6 +1437,15 @@ pub fn execute(
                 validate_commit(commit)?;
             }
             require_task(db, run.id, *task_id)?;
+            if !state.attempts.iter().any(|a| {
+                a.id == *attempt_id
+                    && a.outcome == AttemptOutcome::Reserved
+                    && a.deadline_at > Utc::now()
+            }) {
+                return Err(invalid(
+                    "delivery requires a live reserved immutable attempt",
+                ));
+            }
             if state.current().content.phase != Phase::Implementation {
                 return Err(invalid(
                     "planning specification cannot dispatch implementation",
@@ -967,17 +1456,51 @@ pub fn execute(
                     "attempt already has an immutable delivery manifest",
                 ));
             }
-            if !state.checkpoints.iter().any(|c| {
-                c.spec_revision == state.current().revision
-                    && c.status == CheckpointStatus::Applied
-                    && c.proposal.as_ref().is_some_and(|p| {
-                        matches!(p.decision, Action::Continue {} | Action::Correct { .. })
-                    })
+            let intent = state
+                .actions
+                .iter()
+                .rev()
+                .find(|a| {
+                    a.task_id == Some(*task_id)
+                        && a.spec_revision == state.current().revision
+                        && (actor_record.role != Role::Reviewer || a.candidate == *candidate)
+                        && matches!(
+                            a.decision.decision,
+                            Action::Continue {} | Action::Correct { .. }
+                        )
+                })
+                .ok_or_else(|| {
+                    invalid("dispatch requires an exact task/candidate action intent")
+                })?;
+            if state.checkpoints.iter().any(|c| {
+                c.task_id == Some(*task_id)
+                    && c.spec_revision == state.current().revision
+                    && (!matches!(
+                        c.status,
+                        CheckpointStatus::Applied | CheckpointStatus::Superseded
+                    ) || c
+                        .proposal
+                        .as_ref()
+                        .is_some_and(|p| matches!(p.decision, Action::Stop {})))
             }) {
                 return Err(invalid(
-                    "implementation requires an applied supervisor dispatch checkpoint",
+                    "unresolved or stopped task checkpoint blocks dispatch",
                 ));
             }
+            let task_revision = require_task(db, run.id, *task_id)?;
+            let allowance = if actor_record.role == Role::Coder {
+                2
+            } else {
+                0
+            };
+            if !intent.task_revision.is_some_and(|revision| {
+                task_revision >= revision && task_revision <= revision + allowance
+            }) {
+                return Err(invalid(
+                    "historical action intent cannot dispatch a later task/review round",
+                ));
+            }
+            let action_id = intent.id.clone();
             let ids: Vec<Uuid> = state
                 .instructions
                 .iter()
@@ -1009,7 +1532,49 @@ pub fn execute(
                 manifest_hash: hash,
                 acknowledged: false,
                 blocked: false,
+                action_id,
+                startup_acknowledged: false,
             });
+        }
+        Command::ControlReceipt {
+            instruction_id,
+            attempt_id,
+            manifest_hash,
+        } => {
+            let d = state
+                .deliveries
+                .iter()
+                .find(|d| {
+                    d.attempt_id == *attempt_id
+                        && d.manifest_hash == *manifest_hash
+                        && d.spec_revision == state.current().revision
+                })
+                .ok_or_else(|| invalid("stale control receipt"))?
+                .clone();
+            let i = state
+                .instructions
+                .iter_mut()
+                .find(|i| {
+                    i.id == *instruction_id
+                        && i.attempt_id == Some(*attempt_id)
+                        && i.task_id == d.task_id
+                        && i.spec_revision == d.spec_revision
+                })
+                .ok_or_else(|| invalid("wrong control attempt/revision"))?;
+            i.acknowledged = true;
+            let pending = state.instructions.iter().any(|i| {
+                i.task_id == d.task_id
+                    && i.spec_revision == d.spec_revision
+                    && i.attempt_id.is_none_or(|a| a == *attempt_id)
+                    && !d.instruction_ids.contains(&i.id)
+                    && !i.acknowledged
+            });
+            state
+                .deliveries
+                .iter_mut()
+                .find(|d| d.attempt_id == *attempt_id)
+                .unwrap()
+                .blocked = pending;
         }
         Command::Acknowledge {
             attempt_id,
@@ -1046,7 +1611,35 @@ pub fn execute(
             state.evidence.push(evidence.clone());
         }
     }
+    if let Command::ApplyPreview { preview_id, .. } = &request.command {
+        if let Some(p) = state.previews.iter_mut().find(|p| p.id == *preview_id) {
+            p.applied_event = Some(mutation_event);
+        }
+    }
     state.version += 1;
+    let milestone = match &request.command {
+        Command::Apply { .. } => Some("checkpoint-applied"),
+        Command::ApplyPreview { .. } => Some("specification-reconciled"),
+        Command::Resolve { .. } | Command::ResolvePreview { .. } => Some("human-response-recorded"),
+        Command::ReviseQuestion { .. } => Some("human-request-revised"),
+        Command::Startup { .. } => Some("startup-acknowledged"),
+        Command::Queue { .. } => Some("instruction-queued"),
+        Command::Evidence { .. } => Some("check-recorded"),
+        Command::FinishAttempt { .. } => Some("attempt-finished"),
+        Command::Propose { proposal } if matches!(proposal.decision, Action::Escalate { .. }) => {
+            Some("needs-human")
+        }
+        _ => None,
+    };
+    if let Some(kind) = milestone {
+        state.milestones.push(Milestone {
+            id: mutation_event,
+            sequence: state.version,
+            kind: kind.into(),
+            at: Utc::now(),
+        });
+    }
+
     if serde_json::to_vec(&state).map_err(serialization)?.len() > MAX_STATE_BYTES {
         return Err(invalid(
             "supervision history capacity exhausted; preserve work and escalate",
@@ -1076,34 +1669,52 @@ pub fn execute(
         request: &identity,
         preconditions: guards,
         result: &state,
-        changes: vec![change],
-        event: NewEvent::from_context(
-            ctx,
-            "workflow controller",
-            EventScope {
-                project_id: Some(run.project_id),
-                run_id: Some(run.id),
-                task_id: None,
-            },
-            "supervision.changed",
-            json!({"version": state.version, "command": request.command}),
-        ),
+        changes: {
+            extra_changes.push(change);
+            extra_changes
+        },
+        event: {
+            let mut event = NewEvent::from_context(
+                ctx,
+                "workflow controller",
+                EventScope {
+                    project_id: Some(run.project_id),
+                    run_id: Some(run.id),
+                    task_id: None,
+                },
+                "supervision.changed",
+                json!({"version": state.version, "command": request.command}),
+            );
+            event.event_id = mutation_event;
+            event
+        },
     })
     .map_err(storage)
-}
-fn packet_contains(packet: &Value, needle: &str) -> bool {
-    match packet {
-        Value::String(s) => s == needle,
-        Value::Array(a) => a.iter().any(|v| packet_contains(v, needle)),
-        Value::Object(o) => o.values().any(|v| packet_contains(v, needle)),
-        _ => false,
-    }
 }
 fn validate_commit(commit: &CommitRef) -> CoreResult<()> {
     if commit.commit_id.len() != 40 || !commit.commit_id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(invalid("candidate must be a full Git SHA"));
     }
     Ok(())
+}
+
+/// Planning authorization is checked before a coder can claim or be assigned work.
+pub fn dispatch_guard(db: &Database, run: RunId) -> CoreResult<Option<StatePrecondition>> {
+    let Some((state, revision)) = snapshot(db, run)? else {
+        return Ok(None);
+    };
+    if state
+        .revisions
+        .last()
+        .is_some_and(|r| r.content.phase != Phase::Implementation)
+    {
+        return Err(invalid("planning cannot authorize a coder claim/assignment; approve the exact implementation preview first"));
+    }
+    Ok(Some(StatePrecondition {
+        kind: EntityKind::Supervision,
+        id: run.0.to_string(),
+        expected_revision: revision,
+    }))
 }
 
 /// A compare-only fence keeps amendments atomic with submission/completion.
@@ -1123,12 +1734,20 @@ pub fn submission_guard(
         .rev()
         .find(|d| d.task_id == task && d.actor == actor)
         .ok_or_else(|| invalid("assignment has no delivery manifest"))?;
+    if !state
+        .attempts
+        .iter()
+        .any(|a| a.id == delivery.attempt_id && a.outcome == AttemptOutcome::Succeeded)
+    {
+        return Err(invalid("assignment lacks a successful terminal attempt receipt; timeout/incomplete/unknown is not a pass"));
+    }
     if commits.is_some_and(|refs| {
         !delivery
             .candidate
             .as_ref()
             .is_some_and(|c| refs.contains(c))
-    }) || !delivery.acknowledged
+    }) || !delivery.startup_acknowledged
+        || !delivery.acknowledged
         || delivery.blocked
         || delivery.spec_revision != state.current().revision
     {
@@ -1178,9 +1797,14 @@ pub fn completion_guard(
         .candidate
         .as_ref()
         .ok_or_else(|| invalid("missing readiness candidate"))?;
-    if !commits.contains(candidate)
+    if state.delivered_candidate.as_ref() != Some(candidate)
+        || !commits.contains(candidate)
         || !state.evidence.iter().any(|e| {
-            e.spec_revision == current && e.candidate == *candidate && e.exit_code == 0 && !e.dirty
+            e.spec_revision == current
+                && e.candidate == *candidate
+                && e.exit_code == 0
+                && e.purpose == CheckPurpose::Validation
+                && !e.dirty
         })
     {
         return Err(invalid(
@@ -1213,7 +1837,11 @@ pub fn completion_guard(
             .deliveries
             .iter()
             .filter(|d| {
-                d.task_id == task.id && d.spec_revision == current && d.acknowledged && !d.blocked
+                d.task_id == task.id
+                    && d.spec_revision == current
+                    && d.startup_acknowledged
+                    && d.acknowledged
+                    && !d.blocked
             })
             .collect();
         let head = task
@@ -1229,11 +1857,23 @@ pub fn completion_guard(
             return Err(invalid("current specification lacks acknowledged coder/reviewer evidence for every delivered task"));
         }
     }
-    if state
-        .checkpoints
-        .iter()
-        .any(|c| c.spec_revision == current && !matches!(c.status, CheckpointStatus::Applied))
-    {
+    if state.actions.iter().any(|a| {
+        a.spec_revision == current
+            && !a.decision.finding_groups.is_empty()
+            && matches!(a.decision.decision, Action::Correct { .. })
+            && !state.resolutions.iter().any(|r| r.action_id == a.id)
+    }) {
+        return Err(invalid(
+            "correction requires evidence-backed resolution, not merely dispatch",
+        ));
+    }
+    if state.checkpoints.iter().any(|c| {
+        c.spec_revision == current
+            && !matches!(
+                c.status,
+                CheckpointStatus::Applied | CheckpointStatus::Superseded
+            )
+    }) {
         return Err(invalid(
             "unresolved supervisor checkpoints block completion",
         ));

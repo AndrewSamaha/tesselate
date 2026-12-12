@@ -16,7 +16,7 @@ use std::{
 use thiserror::Error;
 use uuid::Uuid;
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 const MAX_PAGE_SIZE: u32 = 500;
 
 #[derive(Debug, Error)]
@@ -67,6 +67,7 @@ pub enum EntityKind {
     GitOperation,
     Artifact,
     Supervision,
+    ControllerRecord,
 }
 
 impl EntityKind {
@@ -92,6 +93,7 @@ impl EntityKind {
             Self::GitOperation => "git_operations",
             Self::Artifact => "artifact_refs",
             Self::Supervision => "supervision",
+            Self::ControllerRecord => "controller_records",
         }
     }
 }
@@ -761,6 +763,13 @@ fn migrate(connection: &Connection) -> Result<(), PersistenceError> {
         INSERT INTO schema_migrations(version,applied_at) VALUES(3,CURRENT_TIMESTAMP);
         PRAGMA user_version=3;
         COMMIT;")?;
+    }
+    let current:i64=connection.pragma_query_value(None,"user_version",|row|row.get(0))?;
+    if current==3 {
+        connection.execute_batch("BEGIN IMMEDIATE;
+        CREATE TABLE controller_records(id TEXT PRIMARY KEY,project_id TEXT REFERENCES projects(id),run_id TEXT NOT NULL REFERENCES runs(id),task_id TEXT,owner_id TEXT,payload_json TEXT NOT NULL,revision INTEGER NOT NULL CHECK(revision>0));
+        INSERT INTO schema_migrations(version,applied_at) VALUES(4,CURRENT_TIMESTAMP);
+        PRAGMA user_version=4; COMMIT;")?;
     }
     Ok(())
 }
