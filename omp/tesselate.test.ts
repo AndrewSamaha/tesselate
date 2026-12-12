@@ -904,7 +904,7 @@ export async function runWorkflowSmoke(binary: string): Promise<void> {
   }
 }
 
-export async function runReasoningSmoke(binary: string, capacity = 2, missingAck = false, detached = false, escalate = false, transition?: "phase" | "adopt" | "timeout" | "final-only" | "retrieval" | "soft" | "crash-ack" | "crash-apply" | "crash-review" | "crash-reserve" | "crash-final-ack" | "crash-disposition" | "crash-validation" | "crash-complete" | "clarification"): Promise<void> {
+export async function runReasoningSmoke(binary: string, capacity = 2, missingAck = false, detached = false, escalate = false, transition?: "phase" | "adopt" | "timeout" | "final-only" | "retrieval" | "soft" | "crash-ack" | "crash-apply" | "crash-review" | "crash-reserve" | "crash-final-ack" | "crash-disposition" | "crash-validation" | "crash-complete" | "clarification" | "adopt-decline"): Promise<void> {
   binary = resolve(binary);
   const root = realpathSync(mkdtempSync(join(tmpdir(), "tesselate-reasoning-")));
   const repo = join(root, "sample"), state_dir = join(root, "state"), bin = join(root, "bin");
@@ -1000,7 +1000,7 @@ else{const id=readdirSync(join(config.state_dir,"omp-runs")).find(ext.isRunId);a
       }
       return;
     }
-    if (transition === "phase" || transition === "adopt") {
+    if (transition === "phase" || transition === "adopt" || transition==="adopt-decline") {
       const originalGraph = transition === "phase" ? {format:1,nodes:[graph.nodes[0]]} : {...graph,output:undefined};
       const initialSpec = transition === "phase" ? {...spec,constraints:"Read-only planning; do not edit or commit",supervision:{...spec.supervision,phase:"planning"}} : {...spec,supervision:undefined};
       let initial = await ext.startFeature(config,repo,initialSpec,ui,undefined,{graph:originalGraph});
@@ -1009,7 +1009,13 @@ else{const id=readdirSync(join(config.state_dir,"omp-runs")).find(ext.isRunId);a
       config.driver_credential_file=issued.credential_file;await ext.attachDriver(config,initial,"Fixture human requests exact transition");
       const specification={goal:spec.goal,phase:"implementation",requirements:[{id:"acceptance",acceptance:spec.acceptance_criteria}],constraints:spec.constraints,verification:spec.validation_command,scope:"Implement this exact approved graph without broadening behavior",references:[`git:${initial.repository_id}:${initial.base}`]};
       const batch = transition === "phase" ? {format:1,nodes:graph.nodes.slice(1),output:"build"} : undefined;
-      const pending=await ext.specificationChange(config,initial,{mode:"preview",specification,classification:"implementation_authorization",batch},transition==="adopt");
+      const pending=await ext.specificationChange(config,initial,{mode:"preview",specification,classification:"implementation_authorization",batch},transition!=="phase");
+      if(transition==="adopt-decline") {
+        await ext.resolveSpecificationPreview(config,initial,{preview_id:pending.preview.id,preview_hash:pending.preview.hash,approve:false,human_source:"Fixture human explicitly declines adoption"});
+        initial=await ext.continueWorkflow(config,initial,ui,{batch:{format:1,nodes:[],output:"build"}});
+        assert.equal(initial.phase,"done");assert.equal(initial.spec.supervision,undefined,"a declined preview must not activate reasoning gates for legacy work");
+        return;
+      }
       await assert.rejects(ext.resolveSpecificationPreview(config,initial,{preview_id:pending.preview.id,preview_hash:"changed",approve:true,human_source:"Invalid changed preview"}),/preview/);
       await ext.resolveSpecificationPreview(config,initial,{preview_id:pending.preview.id,preview_hash:pending.preview.hash,approve:true,human_source:"Fixture human approved the entire scope, checks, reconciliation and pinned budgets"});
       await ext.specificationChange(config,initial,{mode:"apply",preview_id:pending.preview.id,preview_hash:pending.preview.hash},transition==="adopt");

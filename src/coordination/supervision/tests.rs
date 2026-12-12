@@ -914,3 +914,26 @@ fn cross_session_applied_intent_replay_has_one_event_and_one_action() {
     assert_eq!(f.state().actions.len(), 1);
     assert_eq!(first.value.version, f.state().version);
 }
+
+#[test]
+fn an_unapplied_adoption_preview_does_not_activate_legacy_gates() {
+    let f = Fixture::new();
+    let p = f.preview(spec(Phase::Implementation), true);
+    f.command_as(
+        &f.driver,
+        Command::ResolvePreview {
+            preview_id: p.id,
+            preview_hash: p.hash,
+            approve: false,
+            human_source: "Human declines adoption".into(),
+        },
+    )
+    .unwrap();
+    let task = f.task();
+    assert!(dispatch_guard(&f.db, f.run).unwrap().is_none());
+    assert!(submission_guard(&f.db, f.run, task, f.ctx.actor_id(), None)
+        .unwrap()
+        .is_none());
+    assert!(completion_guard(&f.db, f.run, &[]).unwrap().is_none());
+    assert!(f.state().revisions.is_empty());
+}

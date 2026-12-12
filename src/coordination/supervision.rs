@@ -1718,6 +1718,10 @@ pub fn dispatch_guard(db: &Database, run: RunId) -> CoreResult<Option<StatePreco
     let Some((state, revision)) = snapshot(db, run)? else {
         return Ok(None);
     };
+    if state.revisions.is_empty() {
+        return Ok(None);
+    }
+
     if state
         .revisions
         .last()
@@ -1743,6 +1747,10 @@ pub fn submission_guard(
     let Some((state, revision)) = snapshot(db, run)? else {
         return Ok(None);
     };
+    if state.revisions.is_empty() {
+        return Ok(None);
+    }
+
     let delivery = state
         .deliveries
         .iter()
@@ -1784,6 +1792,10 @@ pub fn completion_guard(
     let Some((state, revision)) = snapshot(db, run)? else {
         return Ok(None);
     };
+    if state.revisions.is_empty() {
+        return Ok(None);
+    }
+
     let current = state.current().revision;
     if state.checkpoints.iter().any(|c| {
         c.spec_revision == current

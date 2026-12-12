@@ -28,6 +28,12 @@ Delivery branch: the assignment's isolated checkout; no push or merge.
   interrupted setup. Those issues were corrected; focused `smoke` and
   `smoke-retry` subsequently passed. These failed runs are not reported as passes.
 
+A completed full gate subsequently returned **exit 0**: 118 Rust unit tests,
+13 Rust integration tests, 28 Bun smoke scenarios, and all three Node gates passed.
+This preceded the final adoption-decline guard correction. Its new focused
+`reasoning-adopt-decline` coordinator/Git regression also passed; the complete
+gate is rerun on the resulting delivered SHA, with that result in the final report.
+
 The final delivery report records the final gate exit and delivered SHA. A local
 pass is supporting evidence, not independent review or controller acceptance.
 Tesselate must run `bun omp/validate.ts` on the delivered integration SHA.

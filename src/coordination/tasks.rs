@@ -1482,7 +1482,7 @@ impl TaskEngine {
         }
         let (mut record, task_revision) = self.load_task(request.task_id)?;
         let (mut run, run_revision) = self.load_run(record.task.run_id)?;
-        if super::supervision::snapshot(&self.db, run.id)?.is_some() {
+        if super::supervision::snapshot(&self.db, run.id)?.is_some_and(|(state,_)|!state.revisions.is_empty()) {
             return Err(CoreError::Invalid("supervised budget changes require a separate exact policy-authorized preview; repair cannot reset pinned attempts or limits".into()));
         }
         if record.task.run_id != request.run_id || run.id != request.run_id {
