@@ -199,15 +199,21 @@ struct Activity {
 }
 
 /// Run a one-shot snapshot or continuously refresh until interrupted.
-pub fn run(state_dir: &Path, watch: bool, interval_ms: u64, all: bool) -> io::Result<()> {
+///
+/// `watch` is the number of most recently updated runs to show. It is `None`
+/// for a one-shot snapshot.
+pub fn run(state_dir: &Path, watch: Option<u32>, interval_ms: u64, all: bool) -> io::Result<()> {
     let interval = Duration::from_millis(interval_ms.clamp(80, 5_000));
     let stdout = io::stdout();
     let mut frame = 0usize;
     loop {
-        let runs = snapshot(state_dir, all);
+        let runs = match watch {
+            Some(limit) => snapshot(state_dir, all, Some(limit)),
+            None => snapshot(state_dir, all, None),
+        };
         let body = render(&runs, frame, terminal_width());
         let mut out = stdout.lock();
-        if watch {
+        if watch.is_some() {
             write!(out, "\x1b[H\x1b[J{body}")?;
             write!(
                 out,
@@ -220,7 +226,7 @@ pub fn run(state_dir: &Path, watch: bool, interval_ms: u64, all: bool) -> io::Re
             write!(out, "{body}")?;
         }
         out.flush()?;
-        if !watch {
+        if watch.is_none() {
             return Ok(());
         }
         frame = frame.wrapping_add(1);
@@ -228,7 +234,12 @@ pub fn run(state_dir: &Path, watch: bool, interval_ms: u64, all: bool) -> io::Re
     }
 }
 
-fn snapshot(state_dir: &Path, all: bool) -> Vec<RunView> {
+/// Collect the runs to display.
+///
+/// With no `limit`, active runs are shown and the most recent run is the
+/// fallback when nothing is active. A `limit` (watch mode) keeps that many of
+/// the most recently updated runs and leaves the selection to `all`.
+fn snapshot(state_dir: &Path, all: bool, limit: Option<u32>) -> Vec<RunView> {
     let root = state_dir.join("omp-runs");
     let Ok(entries) = fs::read_dir(&root) else {
         return Vec::new();
@@ -254,6 +265,13 @@ fn snapshot(state_dir: &Path, all: bool) -> Vec<RunView> {
         runs.push((build_run(&dir, record), active));
     }
     runs.sort_by_key(|(run, _)| std::cmp::Reverse(run.updated));
+    if let Some(limit) = limit {
+        return runs
+            .into_iter()
+            .take(limit.max(1) as usize)
+            .map(|(run, _)| run)
+            .collect();
+    }
     if all {
         return runs.into_iter().map(|(run, _)| run).collect();
     }
@@ -843,7 +861,7 @@ mod tests {
             heartbeat("coder", "revise return behavior · round 2", "editing files · 2s ago", "working", true, &now),
         )
         .unwrap();
-        let runs = snapshot(&temp.0, true);
+        let runs = snapshot(&temp.0, true, None);
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].phase, "coding");
         assert!(runs[0].supervisor.working);
@@ -874,7 +892,7 @@ mod tests {
             &run,
             &format!(r#""reviewer-0-round-1":{{"role":"reviewer","finished":true,"started_at":"{started}","log":"{}"}}"#, log.display()),
         );
-        let runs = snapshot(&temp.0, true);
+        let runs = snapshot(&temp.0, true, None);
         assert_eq!(runs.len(), 1);
         let duration = runs[0].agents[0].elapsed.expect("finished worker has a duration");
         // The log was written after start; allow for scheduling and second truncation.
@@ -898,7 +916,7 @@ mod tests {
             when(7200), first.display(), when(3600), second.display()
         );
         write_record(&run, &workers);
-        let runs = snapshot(&temp.0, true);
+        let runs = snapshot(&temp.0, true, None);
         let duration = runs[0].supervisor.elapsed.expect("run duration");
         assert!(duration.as_secs() >= 3_500, "unexpected run duration: {duration:?}");
     }
@@ -929,7 +947,7 @@ mod tests {
             heartbeat("supervisor", "Make idle units return after combat", "coding · round 2", "working", true, &stale),
         )
         .unwrap();
-        let runs = snapshot(&temp.0, true);
+        let runs = snapshot(&temp.0, true, None);
         assert!(runs[0].supervisor_stale);
         assert!(!runs[0].supervisor.working);
         assert_eq!(runs[0].supervisor.status, "needs driver · no supervisor heartbeat");
@@ -975,10 +993,10 @@ mod tests {
                 .unwrap();
         }
 
-        let active_only = snapshot(&temp.0, false);
+        let active_only = snapshot(&temp.0, false, None);
         assert_eq!(active_only.len(), 1);
         assert_eq!(active_only[0].short, "12345678");
-        assert_eq!(snapshot(&temp.0, true).len(), 3);
+        assert_eq!(snapshot(&temp.0, true, None).len(), 3);
     }
 
     #[test]
@@ -1014,18 +1032,64 @@ mod tests {
                 .unwrap();
         }
 
-        let runs = snapshot(&temp.0, false);
+        let runs = snapshot(&temp.0, false, None);
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].short, "bbbbbbbb");
         assert!(runs[0].recent);
         assert!(render(&runs, 0, 120).contains("No active runs; showing the most recent run."));
-        assert_eq!(snapshot(&temp.0, true).len(), 2);
+        assert_eq!(snapshot(&temp.0, true, None).len(), 2);
+    }
+
+    #[test]
+    fn watch_limit_shows_only_the_newest_runs() {
+        let temp = TempDir::new();
+        let ids = [
+            "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff",
+            "cccccccc-dddd-4eee-8fff-aaaaaaaaaaaa",
+        ];
+        for (index, id) in ids.iter().enumerate() {
+            let dir = temp.0.join("omp-runs").join(id);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("record.json"),
+                format!(
+                    r#"{{"version":1,"run_id":"{id}","repository":"/tmp/demo","phase":"coding","spec":{{"goal":"run {index}"}},"workers":{{}}}}"#
+                ),
+            )
+            .unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let connection = Connection::open(temp.0.join("coordinator.sqlite3")).unwrap();
+        connection
+            .execute_batch("CREATE TABLE runs(id TEXT PRIMARY KEY, payload_json TEXT NOT NULL);")
+            .unwrap();
+        for id in ids {
+            connection
+                .execute(
+                    "INSERT INTO runs(id,payload_json) VALUES (?1,?2)",
+                    rusqlite::params![id, format!(r#"{{"id":"{id}","status":"active"}}"#)],
+                )
+                .unwrap();
+        }
+
+        let one = snapshot(&temp.0, true, Some(1));
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].short, "cccccccc");
+        assert!(!one[0].recent, "an explicit watch limit is not a fallback notice");
+
+        let two = snapshot(&temp.0, true, Some(2));
+        assert_eq!(two.iter().map(|run| run.short.as_str()).collect::<Vec<_>>(), ["cccccccc", "bbbbbbbb"]);
+
+        // Zero still shows the most recent run rather than an empty view.
+        assert_eq!(snapshot(&temp.0, true, Some(0)).len(), 1);
+        assert_eq!(snapshot(&temp.0, true, Some(5)).len(), 3);
     }
 
     #[test]
     fn missing_state_is_empty() {
         let temp = TempDir::new();
-        assert!(snapshot(&temp.0, true).is_empty());
+        assert!(snapshot(&temp.0, true, None).is_empty());
         let rendered = render(&[], 3, 80);
         assert!(rendered.contains("No OMP runs"));
         assert!(rendered.contains("0 runs"));

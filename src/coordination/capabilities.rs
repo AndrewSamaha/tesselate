@@ -4,6 +4,8 @@ use crate::core::{CoreError, CoreResult, Role, SessionContext};
 pub fn allows(role: Role, operation: &str) -> bool {
     use Role::*;
     let roles: &[Role] = match operation {
+        "supervision.snapshot" => &[Supervisor, Driver, Cli],
+        "supervision.command" => &[Supervisor, Driver],
         "workspaces.request" => &[Supervisor, Coder],
         "reviews.submit" => &[Supervisor, Reviewer],
         "reviews.disposition" | "tasks.disposition" | "tasks.repair" | "runs.complete" => &[Supervisor],

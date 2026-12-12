@@ -58,6 +58,8 @@ try {
     "driver authorization runs before provisioning, so the original failure survives");
 
   assert.equal(runState(base()), "needs-driver", "idle run needs the driver");
+  assert.equal(runState(base({ pending_input: { kind: "confirm", question: "Approve the exact preview?" } })), "needs-approval", "expected harness question is not a controller crash");
+  assert.equal(runState(base({ supervisor_waiting: { checkpoint_id: "checkpoint", spec_revision: 1, evidence_version: "v1", question: "Which behavior?" } })), "needs-approval", "reasoning escalation survives controller exit");
   assert.equal(runState(base({ error: "freehand reviewer exited 1" })), "needs-retry", "transport failure is retryable");
   assert.equal(runState(base({ error: "Coder workspace has uncommitted files" })), "stopped", "manual failure needs a person");
   assert.equal(runState(base({ publish: { status: "needs-approval" } })), "needs-approval");

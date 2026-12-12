@@ -1,0 +1,47 @@
+// Runs every Tesselate workflow smoke suite against the local binary.
+// Requires Bun: the OMP harness reads .tesselate.toml with Bun.TOML.
+// Usage: bun omp/run-tests.ts [case]   (no argument runs all cases)
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { runComparisonSmoke, runReasoningSmoke, runSmoke, runWorkflowSmoke } from "./tesselate.test.ts";
+
+if (!(globalThis as { Bun?: unknown }).Bun) {
+  console.error("Run this suite with Bun (https://bun.sh): bun omp/run-tests.ts");
+  process.exit(2);
+}
+
+const binary = join(dirname(fileURLToPath(import.meta.url)), "..", "target", "debug", "tesselate");
+const cases: Array<[string, () => Promise<void>]> = [
+  ["reasoning-human", () => runReasoningSmoke(binary, 2, false, false, true)],
+  ["reasoning-detached", () => runReasoningSmoke(binary, 2, false, true)],
+  ["reasoning", () => runReasoningSmoke(binary)],
+  ["reasoning-serial", () => runReasoningSmoke(binary, 1)],
+  ["reasoning-missing-ack", () => runReasoningSmoke(binary, 2, true)],
+  ["smoke", () => runSmoke()],
+  ["smoke-trailing", () => runSmoke(false, true)],
+  ["smoke-retry", () => runSmoke(false, false, true)],
+  ["smoke-repair", () => runSmoke(false, false, false, "", true)],
+  ["smoke-blockux", () => runSmoke(false, false, false, "", false, true)],
+  ["comparison", () => runComparisonSmoke(binary)],
+  ["comparison-rejectA", () => runComparisonSmoke(binary, true)],
+  ["workflow", () => runWorkflowSmoke(binary)],
+];
+
+const only = process.argv[2];
+if (only && !cases.some(([name]) => name === only)) {
+  console.error(`Unknown case ${only}. Cases: ${cases.map(([name]) => name).join(", ")}`);
+  process.exit(2);
+}
+let failed = 0;
+for (const [name, run] of cases) {
+  if (only && name !== only) continue;
+  const started = Date.now();
+  try {
+    await run();
+    console.log(`PASS ${name} (${Date.now() - started}ms)`);
+  } catch (error) {
+    failed++;
+    console.error(`FAIL ${name}:`, error);
+  }
+}
+process.exit(failed ? 1 : 0);

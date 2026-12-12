@@ -371,10 +371,28 @@ the initiating session's selected model. Select the model before starting or
 resuming; an in-flight worker is not switched.
 Ordinary OMP subagents share their parent's MCP connection and cannot represent
 independent Tesselate roles. A task worktree is not the integration branch.
-Validation never runs in a coder or reviewer checkout. Do not run shared
-services in task worktrees. Bitwars' configured ignored files are copied into
-the integration checkout only after approval; absent optional files are skipped.
-No automatic push, PR creation, or merge into local `main`.
+Coders and reviewers may install locked dependencies and run service-free
+checks (typecheck, lint, unit or integration tests) in their own checkouts as
+supporting evidence. Shared services — the app, engine, Redis, live games — are
+forbidden in task worktrees, and the integration validation of the exact
+reviewed SHA remains the authoritative result. Bitwars' configured ignored files
+are copied into the integration checkout only after approval; absent optional
+files are skipped. No automatic push, PR creation, or merge into local `main`.
+
+## Running the workflow tests
+
+The OMP harness reads `.tesselate.toml` with `Bun.TOML`, so its smoke suites
+require [Bun](https://bun.sh) (`brew install bun`). Run all cases against the
+local binary with:
+
+```sh
+bun omp/run-tests.ts            # every case
+bun omp/run-tests.ts workflow   # one case
+```
+
+The same file also runs under `node omp/commands.test.ts` for the prompt-policy
+check, which does not need Bun. Fixtures create their own Git worktrees and
+never call a model.
 
 ## Freehand integration
 
@@ -432,6 +450,24 @@ cargo build --bin tesselate
 python3 freehand/smoke.py
 ```
 
+## Reasoning Supervision (Opt-In)
+
+New explicit workflow graphs can enable checkpoint reasoning with
+`"supervision": {"enabled": true}` in the Freehand start request. SQLite stores
+immutable specifications, decisions, finding groups, instruction manifests, and
+exact-commit validation evidence. The reasoning model proposes bounded actions;
+the controller still enforces authorization, retries, review, and completion.
+
+Opted-in Freehand start/continue/resume commands return detached launch receipts.
+Independent reviewers share the run's global worker cap and can overlap when two
+slots are available. Human escalations appear in status and use `feature resolve`
+with the exact checkpoint/specification/evidence identity, followed by `resume`.
+Live steering is explicitly unavailable rather than falsely advertised as delivered.
+
+See [the usage and rollout guide](docs/reasoning-supervisor.md) for requests,
+limits, verification, and intentionally unsupported rollout items. Legacy runs
+are not silently adopted; existing choices and approvals keep their owners.
+
 ## Publishing, awaiting, and steering
 
 `feature publish --request` pushes the validated head to a human-readable branch
@@ -439,25 +475,35 @@ without checking it out; `approve-publish` records the capability for that exact
 branch and SHA. `feature await` blocks until a run reaches `needs-driver`,
 `needs-approval`, `needs-retry`, `finished`, `stopped`, or `failed`.
 `feature reconcile` reports or clears a stale record left by a dead driver, and
-`feature steer` writes a control message for a live worker. `feature prune`
+`feature steer` queues an attempt-scoped control; current subprocess adapters report
+`delivery-blocked` because live injection is unavailable. `feature prune`
 removes a finished run's worktrees while keeping logs, artifacts, and the branch.
 
 Review nodes accept `role_preset` (`api-seam-reviewer`,
 `behavior-parity-reviewer`, `integration-reviewer`, `final-spec-auditor`), which
-adds a scoped brief and a soft budget. Budgets never terminate a review; they
-prompt a verdict with explicit unverified items.
+adds a scoped brief and a soft budget. Soft budgets guide verdicts with explicit
+unverified items; opted-in runs also enforce separate hard execution deadlines.
 
 Provisioning approvals are remembered per project as a hash of the copy list and
 file contents. Start requests are their own approval; the only remaining
-interactive gates are a deliberate human `choose` node and an explicit waiver of
-non-conventional commits.
+legacy interactive gates are a deliberate human `choose` node and an explicit
+waiver of non-conventional commits. Opted-in reasoning can also escalate a
+version-bound product or policy question.
 
 ## Live status
 
-Watch active OMP-coordinated runs, grouped by `run_id`, with one line per agent:
+Watch the latest OMP-coordinated run, grouped by `run_id`, with one line per
+agent:
 
 ```sh
 tesselate status --watch
+```
+
+`--watch` shows one run by default. Pass a count to watch the most recently
+updated runs, newest first:
+
+```sh
+tesselate status --watch 2
 ```
 
 Completed, stopped, and paused runs are hidden while any run is active. When no

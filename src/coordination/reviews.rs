@@ -304,11 +304,12 @@ impl ReviewCoordinator {
                 .map_err(storage_error)?,
             );
         }
-        let preconditions = vec![StatePrecondition {
+        let mut preconditions = vec![StatePrecondition {
             kind: EntityKind::Task,
             id: round.task_id.0.to_string(),
             expected_revision: task_revision,
         }];
+        if let Some(guard) = super::supervision::submission_guard(&self.db, run.id, round.task_id, ctx.actor_id(), Some(&round.commit_refs))? { preconditions.push(guard); }
         self.commit(
             ctx,
             OP,
@@ -404,7 +405,7 @@ impl ReviewCoordinator {
                 .iter()
                 .map(|d| &d.disposition)
                 .chain(request.dispositions.iter())
-                .any(|d| d.disposition == DispositionKind::Fixed);
+                .any(|d| matches!(d.disposition, DispositionKind::Fixed | DispositionKind::CorrectionRequired));
         let mut changes = Vec::new();
         let mut rounds_to_bump = HashMap::<ReviewRoundId, (ReviewRound, i64)>::new();
         for disposition in &request.dispositions {
@@ -555,7 +556,7 @@ impl ReviewCoordinator {
         let dispositions = self.dispositions_for_task(task_id)?;
         let fixed = dispositions
             .iter()
-            .filter(|record| record.disposition.disposition == DispositionKind::Fixed)
+            .filter(|record| matches!(record.disposition.disposition, DispositionKind::Fixed | DispositionKind::CorrectionRequired))
             .map(|record| record.disposition.finding_id)
             .collect::<HashSet<_>>();
         if !fixed.is_subset(&unique) {
@@ -766,7 +767,7 @@ impl ReviewCompletionGate for ReviewCoordinator {
             ));
         }
         for (finding_id, record) in &findings {
-            if dispositions[finding_id].disposition.disposition == DispositionKind::Fixed {
+            if matches!(dispositions[finding_id].disposition.disposition, DispositionKind::Fixed | DispositionKind::CorrectionRequired) {
                 let source_round = rounds
                     .iter()
                     .find(|round| round.id == record.round_id)

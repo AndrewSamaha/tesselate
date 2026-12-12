@@ -493,6 +493,15 @@ impl Application {
 }
 
 impl Coordination for Application {
+    fn supervision_snapshot(&self, ctx: &SessionContext, request: super::supervision::SnapshotRequest) -> CoreResult<Option<super::supervision::SupervisionState>> {
+        self.sessions.context_guard(ctx)?;
+        if !matches!(ctx.role(), Role::Supervisor | Role::Driver | Role::Cli) { return Err(CoreError::Forbidden); }
+        Ok(super::supervision::snapshot(&self.db, request.run_id)?.map(|(state, _)| state))
+    }
+    fn supervision_command(&self, ctx: &SessionContext, request: super::supervision::CommandRequest, key: IdempotencyKey) -> CoreResult<Mutation<super::supervision::SupervisionState>> {
+        super::supervision::execute(&self.db, ctx, self.sessions.context_guard(ctx)?, request, key)
+    }
+
     fn attach_driver(
         &self,
         ctx: &SessionContext,

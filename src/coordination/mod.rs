@@ -6,10 +6,14 @@ pub mod human;
 pub mod reviews;
 pub mod sessions;
 pub mod tasks;
+pub mod supervision;
 
 use crate::core::*;
 
 pub trait Coordination: Send + Sync {
+    fn supervision_snapshot(&self, _ctx: &SessionContext, _request: supervision::SnapshotRequest) -> CoreResult<Option<supervision::SupervisionState>> { Err(CoreError::Forbidden) }
+    fn supervision_command(&self, _ctx: &SessionContext, _request: supervision::CommandRequest, _key: IdempotencyKey) -> CoreResult<Mutation<supervision::SupervisionState>> { Err(CoreError::Forbidden) }
+
     fn attach_driver(
         &self,
         _ctx: &SessionContext,

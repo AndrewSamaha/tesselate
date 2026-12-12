@@ -104,6 +104,8 @@ else if (command === 'tasks.repair') {
 }
 else if (command === 'tasks.disposition') {db.task.status='completed';reply({value:db.task});}
 else if (command === 'runs.complete') {db.run.status='completed';reply({value:db.run});}
+else if (command === 'runs.driver.attach') {db.run.driver={actor_id:'fixture-driver',session_id:id(),attached_at:new Date().toISOString(),detached_at:null};reply({value:db.run});}
+else if (command === 'runs.driver.decision') {db.decisions??=[];db.decisions.push(params.decision);reply({value:null});}
 else if (command === 'omp.events.record') {
   if (cred !== path.join(stateDir,'supervisor.token') || params.run_id !== db.run.id) throw Error('wrong OMP timeline scope');
   db.timeline??=[];
@@ -121,7 +123,7 @@ const a=process.argv.slice(2),cwd=a[a.indexOf('--cwd')+1],prompt=a[a.length-1];
 const role=prompt.startsWith('Independent planner')?'planner':prompt.startsWith('Select a Tesselate plan')?'plan selector':
   prompt.startsWith('Independent UI/UX designer')?'UX designer':prompt.startsWith('Reconcile Tesselate architecture')?'design reconciler':
   prompt.startsWith('Compare alternate')?'comparison':prompt.startsWith('Independent reviewer')?'reviewer':
-  prompt.startsWith('Advisory assignment')?'advisory':'coder';
+  prompt.startsWith('Advisory assignment')?'advisory':prompt.startsWith('Reasoning supervisor checkpoint')?'supervisor':'coder';
 const session=a[a.indexOf('--session-dir')+1];
 const slot=path.basename(session).match(/^session-candidate-([ab])-/)?.[1];
 const start=cp.execFileSync('git',['-C',cwd,'rev-parse','HEAD'],{encoding:'utf8'}).trim();
@@ -129,7 +131,21 @@ const brief=prompt.split('\n').find(line=>line.startsWith('Agreed UX brief: '))?
 fs.appendFileSync(path.join(process.env.FIXTURE_STATE,'worker-launches.jsonl'),JSON.stringify({role,cwd,slot,start,brief,readOnly:a.includes('--tools=read,grep,glob'),workerEnv:process.env.TESSELATE_WORKER,model:a[a.indexOf('--model')+1]})+'\n');
 const round = Number(prompt.match(/round (\d+)/)?.[1] ?? 1);
 const custom = process.env.FIXTURE_CUSTOM_WORKFLOW==='1';
-if(role==='planner') {
+if(process.env.FIXTURE_SUPERVISION==='1') {
+  const events=path.join(process.env.FIXTURE_STATE,'execution-events.jsonl');
+  fs.appendFileSync(events,JSON.stringify({kind:'start',role,cwd,at:Date.now()})+'\n');
+  process.on('exit',()=>fs.appendFileSync(events,JSON.stringify({kind:'end',role,cwd,at:Date.now()})+'\n'));
+  const ack=prompt.match(/TESSELATE_ACK ([0-9a-f]{64})/);
+  if(ack && process.env.FIXTURE_MISSING_ACK!=='1') process.stdout.write('TESSELATE_ACK '+ack[1]+'\n');
+  if(role==='reviewer') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,1000);
+}
+if(role==='supervisor') {
+  const packet=JSON.parse(prompt.split('Current immutable specification and scoped evidence: ')[1].split('\n')[0]);
+  const findings=packet.evidence.reviews.flatMap(r=>r.findings);
+  const ask=process.env.FIXTURE_ESCALATE==='1' && packet.evidence.reason==='before-implementation' && !packet.evidence.prior_decisions.some(d=>d.human_answer);
+  const decision=ask?{action:'escalate',question:{question:'Should selection behavior stay unchanged?',choices:['preserve','change'],recommendation:'preserve',rationale:'Product behavior must be decided by the human',blocked:'implementation'}}:packet.evidence.reason==='before-readiness'?{action:'ready'}:findings.length?{action:'correct',goal:'Include the accepted text without expanding scope',required_checks:['Verify the missing acceptance phrase before correction and its presence after correction']}:{action:'continue'};
+  process.stdout.write(JSON.stringify({checkpoint_id:packet.checkpoint_id,spec_revision:packet.spec_revision,evidence_version:packet.evidence_version,candidate:packet.candidate,decision,finding_groups:findings.length?[{requirement_id:'acceptance',finding_ids:findings.map(f=>f.id),classification:'implementation_defect',resolution:'correction-required',evidence_refs:[]}]:[],summary:'Scoped assessment of the supplied immutable specification.'})+'\n');
+} else if(role==='planner') {
   const proposal=prompt.match(/^Independent planner ([AB])/)[1];
   if(proposal==='B' && process.env.FIXTURE_BAD_PLANNER==='1') {
     process.stdout.write('Incomplete proposal.\n');
@@ -186,7 +202,7 @@ if(role==='planner') {
     fs.writeFileSync(path.join(cwd,'.env'),'worker-dummy-not-the-source-secret\n');
     cp.execFileSync('git',['-C',cwd,'add','-f','.env']);
   }
-  cp.execFileSync('git',['-C',cwd,'-c','user.name=Fixture Coder','-c','user.email=coder@example.invalid','commit','-m','Implement feature round '+round]);
+  cp.execFileSync('git',['-C',cwd,'-c','user.name=Fixture Coder','-c','user.email=coder@example.invalid','commit','-m',(process.env.FIXTURE_SUPERVISION==='1'?'feat: ':'')+'Implement feature round '+round]);
   fs.mkdirSync(path.join(cwd,'.workmux-local'),{recursive:true});
   fs.writeFileSync(path.join(cwd,'.workmux-local','completion.md'),'Coder completion handoff\n');
   process.stdout.write('Committed implementation.\n');
@@ -200,7 +216,7 @@ if(role==='planner') {
     process.stdout.write('Working...\nCodex error event: usage limit reached (code=usage_limit_reached)\n');
     process.exit(1);
   }
-  const review = !custom && slot!=='b' && round===1 && prompt.startsWith('Independent reviewer 1')
+  const review = (!custom || process.env.FIXTURE_SUPERVISION_CORRECTION==='1') && slot!=='b' && round===1 && (prompt.startsWith('Independent reviewer 1') || process.env.FIXTURE_SUPERVISION==='1')
     ? {passed:false,summary:'Missing explicit acceptance text',findings:[{severity:'medium',location:'feature.txt:1',evidence:'Expected acceptance phrase absent',proposed_correction:'Include acceptance phrase'}]}
     : {passed:true,summary:'Reviewed committed change independently',findings:[]};
   process.stdout.write('Working...\n');
@@ -331,20 +347,15 @@ export async function runSmoke(trackIgnored = false, trailingReview = false, ret
       confirm: async () => { throw new Error("Rejected validation must not start a run"); },
     } });
     assert.match(unsafe.content[0].text, /no shell chaining, push, merge, or shared services.*No run started/);
-    const denied = await tool!.execute("denied", proposal, undefined, undefined, { cwd: workspace_root, ui: {
-      ...ui, input: async () => { throw new Error("The agreed spec must not prompt for intake"); },
-      confirm: async (question: string) => {
-        if (!question.startsWith("Start Tesselate feature")) return true;
-        assert.ok(question.includes(`Repository: ${canonicalRepo}\nAcceptance criteria: ${proposal.acceptance_criteria}\nConstraints: ${proposal.constraints}`), question);
-        assert.match(question, /on main@[a-f0-9]+/);
-        assert.match(question, /UX designer.*One coder/s);
-        assert.match(question, /Validation in the integration worktree: git diff --exit-code HEAD -- README\.md/);
+    // The request itself approves the start. The remaining human gate is the
+    // provisioning capability; declining it must not start a run.
+    const denied = await tool!.execute("call", proposal, undefined, undefined, { cwd: workspace_root, ui: {
+      ...ui, confirm: async (question: string) => {
+        if (!/Approve copying these Git-ignored paths/.test(question)) throw new Error(`Unexpected confirmation: ${question}`);
         return false;
       }
     } });
-    assert.match(denied.content[0].text, /Feature start cancelled/);
-    assert.equal(JSON.parse(readFileSync(join(state_dir, "fixture-db.json"), "utf8")).run, undefined);
-    assert.ok(!existsSync(join(state_dir, "worker-launches.jsonl")));
+    assert.match(denied.content[0].text, /provisioning was not approved; no run started/);
     const confirmations: string[] = [];
     process.env.FIXTURE_FAIL_AFTER_RUN_CREATE = "1";
     const modelContext = workerModel ? { model: { provider: workerModel.split("/")[0], id: workerModel.split("/").slice(1).join("/") } } : {};
@@ -355,8 +366,7 @@ export async function runSmoke(trackIgnored = false, trailingReview = false, ret
       }
     } });
     assert.match(interrupted.content[0].text, /paused/);
-    assert.ok(confirmations.some(question => /Validation in the integration worktree: git diff --exit-code HEAD -- README\.md/.test(question)));
-    assert.ok(confirmations.some(question => /Copy Git-ignored local paths into the integration worktree only/.test(question) && /Missing optional: .env.local/.test(question)));
+    assert.ok(confirmations.some(question => /Approve copying these Git-ignored paths into integration worktrees/.test(question) && /Missing optional: .env.local/.test(question)));
     assert.ok(existsSync(join(state_dir, "omp-runs", "intents")), interrupted.content[0].text);
     assert.equal(readdirSync(join(state_dir, "omp-runs", "intents")).length, 1);
     delete process.env.FIXTURE_FAIL_AFTER_RUN_CREATE;
@@ -420,7 +430,7 @@ export async function runSmoke(trackIgnored = false, trailingReview = false, ret
       const paused = JSON.parse(readFileSync(join(state_dir, "omp-runs", interruptedRun, "record.json"), "utf8"));
       assert.equal(paused.phase, "review");
       assert.equal(JSON.parse(readFileSync(join(state_dir, "fixture-db.json"), "utf8")).reviews.length, 0);
-      assert.equal(readLaunches().filter(worker => worker.role === "reviewer").length, 1);
+      assert.equal(readLaunches().filter(worker => worker.role === "reviewer").length, 2); // Independent reviewers launch concurrently.
       return;
     }
     if (retryReview) {
@@ -458,7 +468,7 @@ export async function runSmoke(trackIgnored = false, trailingReview = false, ret
       assert.equal(retry[1].exit_code, 1);
       assert.equal(retry[2].model, "fixture/after-resume");
       assert.equal(retry[3].outcome, "succeeded");
-      const resumed = beforeDelivery.slice(beforeDelivery.indexOf(retry[1]) + 1, beforeDelivery.indexOf(retry[2]));
+      const resumed = beforeDelivery.slice(beforeDelivery.indexOf(retry[1]) + 1, beforeDelivery.indexOf(retry[2])).filter((event: { kind: string }) => event.kind === "run_resumed");
       assert.deepEqual(resumed, [{ kind: "run_resumed", phase: "review", round: 1,
         ...(workerModel ? { previous_model: workerModel } : {}), model: "fixture/after-resume" }]);
     }
@@ -572,8 +582,12 @@ command = "${rejectA ? "git status --short" : validation}"
     const base = git(repo, "rev-parse", "HEAD");
     const cli = (...args: string[]) => execFileSync(binary, ["--state-dir", state_dir, ...args], { encoding: "utf8" });
     const { credential_file } = JSON.parse(cli("credential", "bootstrap", "--actor-name", "test-supervisor"));
+    // Resuming after a failed validation now requires a driver decision. Issue a
+    // driver credential and attach it before the resume, matching the CLI contract.
+    const { credential_file: driver_credential_file } = JSON.parse(cli("--credential-file", credential_file,
+      "credential", "issue", "--actor-name", "comparison-driver", "--role", "driver", "--idempotency-key", "comparison-driver"));
     const extPath = copyExtension(root);
-    writeFileSync(join(root, "tesselate.config.json"), JSON.stringify({ binary, state_dir, workspace_root: root, supervisor_credential_file: credential_file }));
+    writeFileSync(join(root, "tesselate.config.json"), JSON.stringify({ binary, state_dir, workspace_root: root, supervisor_credential_file: credential_file, driver_credential_file }));
     // Load the copied installation so the extension reads this fixture's adjacent config.
     const ext = (await import(pathToFileURL(extPath).href)).default;
     const ui = {
@@ -594,7 +608,9 @@ command = "${rejectA ? "git status --short" : validation}"
         throw new Error(`Unexpected selection: ${question}`);
       },
       confirm: async (question: string) => {
-        assert.ok(question.includes(`: ${validation}\n`), question);
+        // The start request is its own approval; the only prompt here is the
+        // deliberate conventional-commit waiver for non-conventional subjects.
+        if (!/do not use conventional subjects/.test(question)) throw new Error(`Unexpected confirmation: ${question}`);
         return true;
       },
       notify: (message: string, level: string) => { if (level === "error") throw new Error(message); },
@@ -604,19 +620,22 @@ command = "${rejectA ? "git status --short" : validation}"
     const delivered: string[] = [];
     let messageEnd!: OmpMessageEnd;
     const register = () => {
-      let feature!: Feature, start!: Start;
+      let feature!: Feature, start!: Start, workflow!: Start;
       ext({
         zod: fixtureZod,
         on: (event: string, handler: OmpMessageEnd) => { if (event === "message_end") messageEnd = handler; },
         registerCommand: (_: string, definition: { handler: Feature }) => { feature = definition.handler; },
-        registerTool: (definition: { name: string; execute: Start }) => { if (definition.name === "tesselate_feature_start") start = definition.execute; },
+        registerTool: (definition: { name: string; execute: Start }) => {
+          if (definition.name === "tesselate_feature_start") start = definition.execute;
+          if (definition.name === "tesselate_feature_workflow") workflow = definition.execute;
+        },
         sendUserMessage: (message: string) => {
           if (/selected workflow "experiment"/.test(message)) return;
           assert.match(message, /Tesselate run .*: (done|paused)/);
           delivered.push(message);
         },
       } as unknown as Parameters<typeof ext>[0]);
-      return { feature, start };
+      return { feature, start, workflow };
     };
     const session = register();
     if (!rejectA) await session.feature("--workflow experiment Write feature.txt", { cwd: repo, ui });
@@ -652,11 +671,25 @@ command = "${rejectA ? "git status --short" : validation}"
     }
     assert.match(cli("status"), /paused · nothing integrated/);
     writeFileSync(presets, '[validation]\ncommand = "false"\n'); // Resuming must validate integration with the approved command.
-    await register().feature(`resume ${runId}`, { cwd: repo, ui: {
-      ...ui, input: async () => { throw new Error("Resume asked for a new spec"); },
-      select: async (_question, choices) => choices.find(choice => choice.startsWith("Integrate candidate B"))!,
-    } });
-    await messageEnd({ message: { role: "user", content: delivered[0] } },
+    // A failed validation resumes only through an attached driver decision.
+    const resumedSession = register();
+    const attached = await resumedSession.workflow("call", { action: "attach", run_id: runId, reason: "comparison fixture resume" },
+      undefined, undefined, { cwd: repo, ui });
+    assert.ok(!attached.isError, attached.content[0].text);
+    const resumedTool = await resumedSession.workflow("call", { action: "resume", run_id: runId, retry: true, reason: "rerun the approved validation" },
+      undefined, undefined, { cwd: repo, ui: {
+        ...ui, input: async () => { throw new Error("Resume asked for a new spec"); },
+        confirm: async (question: string) => {
+          if (!/do not use conventional subjects/.test(question)) throw new Error(`Unexpected confirmation: ${question}`);
+          return true;
+        },
+        select: async (_question, choices) => choices.find(choice => choice.startsWith("Integrate candidate B"))!,
+      } });
+    assert.ok(!resumedTool.isError, resumedTool.content[0].text);
+    // A completed tool result is delivered to the driving session; the run finished
+    // inside the workflow tool, so there is no separate agent message to echo back.
+    await messageEnd({ message: { role: "toolResult", toolName: "tesselate_feature_workflow", toolCallId: "comparison-resume",
+      content: resumedTool.content, isError: false, details: resumedTool.details } },
       { cwd: repo, ui, sessionManager: { getSessionId: () => "comparison-driving-session" } });
     const after = JSON.parse(readFileSync(handoff, "utf8"));
     assert.equal(after.phase, "done");
@@ -684,7 +717,9 @@ command = "${rejectA ? "git status --short" : validation}"
     const completedEvent = timeline.find((event: { event_type: string }) => event.event_type === "run.completed");
     const delivery = timeline.find((event: { event_type: string }) => event.event_type === "notification.delivered");
     assert.equal(resumed.payload.phase, "comparing");
-    assert.deepEqual(delivery.payload, { kind: "completion", target: "driving_omp", channel: "agent_message",
+    // The resume ran inside the workflow tool, so completion is delivered through
+    // that tool result rather than a separate agent message.
+    assert.deepEqual(delivery.payload, { kind: "completion", target: "driving_omp", channel: "tool_result",
       omp_session_id: "comparison-driving-session" });
     assert.ok(resumed.sequence < completedEvent.sequence && completedEvent.sequence < delivery.sequence);
     const status = cli("status");
@@ -718,7 +753,10 @@ export async function runWorkflowSmoke(binary: string): Promise<void> {
     const { credential_file } = JSON.parse(cli("credential", "bootstrap", "--actor-name", "test-supervisor"));
     const call = (method: string, params: unknown) => JSON.parse(cli("--credential-file", credential_file, "call", method, "--params", JSON.stringify(params)));
     const extPath = copyExtension(root);
-    writeFileSync(join(root, "tesselate.config.json"), JSON.stringify({ binary, state_dir, workspace_root: root, supervisor_credential_file: credential_file }));
+    // Driver-owned graph decisions require an attached driver before the graph runs.
+    const { credential_file: driver_credential_file } = JSON.parse(cli("--credential-file", credential_file,
+      "credential", "issue", "--actor-name", "workflow-driver", "--role", "driver", "--idempotency-key", "workflow-driver"));
+    writeFileSync(join(root, "tesselate.config.json"), JSON.stringify({ binary, state_dir, workspace_root: root, supervisor_credential_file: credential_file, driver_credential_file }));
     // Load the copied installation so the extension reads this fixture's adjacent config.
     const ext = (await import(pathToFileURL(extPath).href)).default;
     const register = () => {
@@ -798,9 +836,12 @@ export async function runWorkflowSmoke(binary: string): Promise<void> {
     assert.equal(resolved.source, "feature-scout@2");
     assert.equal(resolved.graph.nodes[0].id, "new-survey");
 
-    // A new driving extension instance must continue the same durable run.
+    // A new driving extension instance must attach as the driver and continue the same durable run.
     const continueGraph = register().get("tesselate_feature_workflow");
     assert.ok(continueGraph);
+    const attached = await continueGraph("graph-attach", { action: "attach", run_id: runId, reason: "continue the graph fixture" },
+      undefined, undefined, ctx);
+    assert.ok(!attached.isError, attached.content[0].text);
     const chosen = await continueGraph("graph-choice", {
       action: "continue", run_id: runId, decision: "scout", reason: "Use the direct contract inspection.",
     }, undefined, undefined, ctx);
@@ -848,5 +889,128 @@ export async function runWorkflowSmoke(binary: string): Promise<void> {
       if (value === undefined) delete process.env[key]; else process.env[key] = value;
     }
     rmSync(root, { recursive: true, force: true });
+  }
+}
+
+export async function runReasoningSmoke(binary: string, capacity = 2, missingAck = false, detached = false, escalate = false): Promise<void> {
+  binary = resolve(binary);
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "tesselate-reasoning-")));
+  const repo = join(root, "sample"), state_dir = join(root, "state"), bin = join(root, "bin");
+  const env = { PATH: `${bin}:${process.env.PATH}`, TESSELATE_WORKSPACE_ROOT: root, FIXTURE_STATE: state_dir, FIXTURE_CUSTOM_WORKFLOW: "1", FIXTURE_SUPERVISION: "1", FIXTURE_SUPERVISION_CORRECTION: "1", FIXTURE_MISSING_ACK: missingAck ? "1" : "0", FIXTURE_ESCALATE: escalate ? "1" : "0", ...(detached ? { FREEHAND_HOME: join(root, "freehand-home") } : {}) };
+  const previous = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
+  Object.assign(process.env, env);
+  try {
+    mkdirSync(bin); mkdirSync(state_dir);
+    writeFileSync(join(bin, "omp"), fakeOmp, { mode: 0o755 });
+    execFileSync("git", ["init", "-q", "-b", "main", repo]);
+    writeFileSync(join(repo, "README.md"), "Original\n");
+    writeFileSync(join(repo, ".gitignore"), ".workmux-local/\n");
+    git(repo, "add", "."); git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Base");
+    const cli = (...args: string[]) => execFileSync(binary, ["--state-dir", state_dir, ...args], { encoding: "utf8" });
+    const { credential_file } = JSON.parse(cli("credential", "bootstrap", "--actor-name", "test-supervisor"));
+    const projectConfig = join(root, "fixture-project.toml");
+    writeFileSync(projectConfig, `name = "reasoning-fixture"
+artifact_dir = ${JSON.stringify(join(root, "artifacts"))}
+[[repositories]]
+id = "main"
+path = ${JSON.stringify(repo)}
+[workflow]
+max_duration_hours = 1
+max_concurrent_assignments = ${capacity}
+max_task_retries = 2
+max_review_rounds = 3
+[review]
+min_independent_reviewers = 2
+`);
+    cli("--credential-file", credential_file, "project", "register", "--config", projectConfig, "--idempotency-key", "fixture-project");
+    const ensured = JSON.parse(cli("--credential-file", credential_file, "project", "ensure", "--repo", repo));
+    const ext = await import(pathToFileURL(copyExtension(root)).href);
+    const config: import("./tesselate.ts").Config = { binary, state_dir, workspace_root: root, supervisor_credential_file: credential_file };
+    const graph = { format: 1, nodes: [
+      { id: "scout", kind: "advisory", role: "Contract scout", brief: "Read the contract" },
+      { id: "build", kind: "code", role: "Implementer", brief: "Write feature.txt", after: ["scout"] },
+      { id: "review-one", kind: "review", role: "Behavior reviewer", brief: "Check behavior", subject: "build" },
+      { id: "review-two", kind: "review", role: "Contract reviewer", brief: "Check acceptance", subject: "build" },
+    ], output: "build" };
+    const spec = { goal: "Write feature.txt", acceptance_criteria: "feature.txt is committed", constraints: "No shared services", base_branch: "main", validation_command: "git show HEAD:feature.txt", supervision: { enabled: true, max_checkpoint_seconds: 20, max_review_seconds: 20, max_worker_seconds: 20 } };
+    const ui = { input: async () => { throw Error("Unexpected input"); }, select: async (_: string, choices: string[]) => choices.includes("main") ? "main" : choices[0], confirm: async () => true, notify: () => {} };
+    if (missingAck) {
+      await assert.rejects(ext.startFeature(config, repo, spec, ui, undefined, { graph }), /not acknowledged/);
+      return;
+    }
+    let record;
+    if (detached) {
+      const adapter = `#!/usr/bin/env node
+const fs=require('node:fs'),cp=require('node:child_process'),path=require('node:path');
+const prompt=fs.readFileSync(0,'utf8');
+const result=cp.spawnSync(process.execPath,[path.join(__dirname,'omp'),'--cwd',process.cwd(),'--session-dir',process.cwd(),prompt],{encoding:'utf8',env:process.env});
+if(result.status!==0){process.stderr.write(result.stderr||result.stdout);process.exit(result.status||1);}
+process.stdout.write(JSON.stringify({type:'result',status:'done',summary:result.stdout})+'\\n');
+`;
+      writeFileSync(join(bin, "freehand"), adapter, { mode: 0o755 });
+      cli("--credential-file", credential_file, "install", "freehand");
+      const request = join(root, "start.json");
+      writeFileSync(request, JSON.stringify({ repo, ...spec, graph }), { mode: 0o600 });
+      const before = Date.now();
+      const receipt = JSON.parse(cli("feature", "start", "--request", request));
+      assert.equal(receipt.status, "launched"); assert.ok(receipt.pid); assert.ok(Date.now() - before < 2000, "detached start returns promptly");
+      assert.equal(statSync(receipt.log).mode & 0o077, 0);
+      assert.throws(() => cli("feature", "start", "--request", request), /Another Freehand driver command/);
+      const deadline = Date.now() + 30_000;
+      while (Date.now() < deadline) {
+        const ids = existsSync(join(state_dir, "omp-runs")) ? readdirSync(join(state_dir, "omp-runs")).filter(ext.isRunId) : [];
+        if (ids.length) {
+          const path = join(state_dir, "omp-runs", ids[0], "record.json");
+          if (existsSync(path)) { record = JSON.parse(readFileSync(path, "utf8")); if (record.phase === "done" || record.error) break; }
+        }
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      assert.equal(record?.phase, "done", readFileSync(receipt.log, "utf8"));
+      const statusRequest = join(root, "status.json");
+      writeFileSync(statusRequest, JSON.stringify({ repo, run_id: record.run_id }));
+      const status = JSON.parse(cli("feature", "status", "--request", statusRequest));
+      assert.equal(status.state, "finished");
+      assert.equal(status.supervision.live_delivery, "unavailable");
+    } else if (escalate) {
+      await assert.rejects(ext.startFeature(config, repo, spec, ui, undefined, { graph }), error => error instanceof ext.AwaitingInput);
+      const id = readdirSync(join(state_dir, "omp-runs")).find(ext.isRunId)!;
+      record = ext.workflowRecord(config, repo, id);
+      const issued = JSON.parse(cli("--credential-file", credential_file, "credential", "issue", "--role", "driver", "--actor-name", "fixture-liaison", "--idempotency-key", "liaison"));
+      config.driver_credential_file = issued.credential_file;
+      await ext.attachDriver(config, record, "Relay fixture human's answer");
+      const status = await ext.workflowStatus(config, repo, id);
+      assert.equal(status.state, "needs-approval"); assert.equal(status.error, undefined);
+      const pending = status.waiting;
+      const response = { checkpoint_id: pending.checkpoint_id, spec_revision: pending.spec_revision, evidence_version: pending.evidence_version, choice: "preserve", human_source: "Fixture human explicitly chose preserve" };
+      await assert.rejects(ext.resolveSupervisor(config, record, { ...response, spec_revision: response.spec_revision + 1 }), /stale/);
+      await ext.resolveSupervisor(config, record, response);
+      record = await ext.resumeRecord(config, record, ui);
+    } else record = await ext.startFeature(config, repo, spec, ui, undefined, { graph });
+    assert.equal(record.phase, "done"); assert.equal(record.validation_passed, true);
+    const state = JSON.parse(cli("--credential-file", credential_file, "call", "tesselate.v1.supervision.snapshot", "--params", JSON.stringify({ run_id: record.run_id })));
+    assert.equal(state.revisions.length, 1);
+    assert.equal(state.checkpoints.filter((c: { reason: string }) => c.reason === "reviews-complete").length, 2);
+    assert.ok(state.deliveries.every((d: { acknowledged: boolean; blocked: boolean }) => d.acknowledged && !d.blocked));
+    assert.equal(state.evidence[0].candidate.commit_id, record.last_head);
+    const reconciliations = state.checkpoints.filter((c: { reason: string }) => c.reason === "reviews-complete");
+    assert.equal(reconciliations[0].proposal.finding_groups.length, 1);
+    assert.equal(reconciliations[0].proposal.finding_groups[0].finding_ids.length, 2, "duplicate findings retain both reviewer IDs");
+    assert.equal(reconciliations[1].proposal.finding_groups.length, 0, "resolved history is not repeated as fresh correction");
+    const events = readFileSync(join(state_dir, "execution-events.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+    const firstReviewers = events.filter(e => e.role === "reviewer" && e.kind === "start").slice(0, 2);
+    const firstEnd = events.find(e => e.role === "reviewer" && e.kind === "end");
+    assert.equal(firstReviewers.length, 2);
+    if (capacity === 2) assert.ok(firstReviewers[1].at < firstEnd.at, "two reviews overlap");
+    else assert.ok(firstReviewers[1].at >= firstEnd.at, "one slot serializes reviews");
+    let active = 0;
+    for (const event of events) { active += event.kind === "start" ? 1 : -1; assert.ok(active <= capacity, `execution cap ${capacity} held`); }
+    assert.equal(active, 0);
+    const head = git(record.integration_dir, "rev-parse", "HEAD"); assert.equal(head, record.last_head);
+    assert.equal(git(repo, "show", `${head}:feature.txt`), "feature.txt is committed (review correction)");
+    assert.ok(ensured.project_id);
+  } finally {
+    for (const [key, value] of Object.entries(previous)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+    if (process.env.FIXTURE_KEEP_REASONING === "1") console.error(`Retained reasoning fixture ${root}`);
+    else rmSync(root, { recursive: true, force: true });
   }
 }

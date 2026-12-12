@@ -111,9 +111,10 @@ pub enum Command {
     },
     /// Show live active OMP run and agent status (read-only).
     Status {
-        /// Refresh continuously until interrupted.
-        #[arg(long)]
-        watch: bool,
+        /// Refresh continuously until interrupted. Shows the most recent run;
+        /// pass a count to keep watching that many runs (e.g. `--watch 2`).
+        #[arg(long, num_args = 0..=1, default_missing_value = "1", value_name = "N")]
+        watch: Option<u32>,
         #[arg(long, default_value_t = 150)]
         interval_ms: u64,
         /// Include completed, stopped, paused, and other inactive runs.
@@ -140,6 +141,7 @@ pub enum HarnessAction {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum GraphAction {
+    Resolve,
     Attach,
     Detach,
     Start,
@@ -703,6 +705,8 @@ fn dispatch(
         }};
     }
     match tool {
+        "tesselate.v1.supervision.snapshot" => read!(crate::coordination::supervision::SnapshotRequest, |a: &Application, c, r| a.supervision_snapshot(c, r)),
+        "tesselate.v1.supervision.command" => mutation!(crate::coordination::supervision::CommandRequest, |a: &Application, c, r, k| a.supervision_command(c, r, k)),
         "tesselate.v1.sessions.renew" => {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
@@ -1433,5 +1437,23 @@ completion_approval = {completion_gate}
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn status_watch_takes_an_optional_run_count() {
+        let watch = |args: &[&str]| {
+            let mut argv = vec!["tesselate", "status"];
+            argv.extend_from_slice(args);
+            let parsed = Cli::try_parse_from(argv).unwrap();
+            match parsed.command {
+                Command::Status { watch, .. } => watch,
+                other => panic!("expected status, got {other:?}"),
+            }
+        };
+        assert_eq!(watch(&[]), None);
+        assert_eq!(watch(&["--watch"]), Some(1));
+        assert_eq!(watch(&["--watch", "2"]), Some(2));
+        assert_eq!(watch(&["--watch", "2", "--all"]), Some(2));
+        assert_eq!(watch(&["--all", "--watch"]), Some(1));
     }
 }

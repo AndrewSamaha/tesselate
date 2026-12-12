@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { AwaitingInput, attachDriver, approvePublish, awaitRun, continueWorkflow, isRunId, publishRun, reconcileRun, repoFor,
-  pruneRun, resumeFeature, startFeature, steerRun, workflowRecord, workflowSettings, workflowStatus } from "./tesselate.ts";
+  pruneRun, resolveSupervisor, resumeFeature, startFeature, steerRun, workflowRecord, workflowSettings, workflowStatus } from "./tesselate.ts";
 import type { Config, Spec, UIOps } from "./tesselate.ts";
 import { parseWorkflowGraph } from "./workflow.ts";
 import { ROLE_PRESETS } from "./roles.ts";
@@ -36,7 +36,8 @@ async function main(): Promise<void> {
   repo = await repoFor(string(request.repo, "repo", true) ?? process.cwd(), config);
   const allowed = {
     start: ["goal", "acceptance_criteria", "constraints", "base_branch", "validation_command", "graph", "template", "model",
-      "accept_provisioning", "publish_branch"],
+      "accept_provisioning", "publish_branch", "supervision"],
+    resolve: ["run_id", "checkpoint_id", "spec_revision", "evidence_version", "choice", "human_source"],
     status: ["run_id"], templates: ["reference"], resume: ["run_id", "model", "retry", "reason"],
     attach: ["run_id", "reason"], detach: ["run_id", "reason"],
     continue: ["run_id", "batch", "decision", "reason"],
@@ -80,7 +81,16 @@ async function main(): Promise<void> {
     const template = string(request.template, "template", true);
     if ((request.graph === undefined) === !template) throw new Error("Supply exactly one of graph or template.");
     const settings = workflowSettings(config, repo);
+    let supervision: Spec["supervision"];
+    if (request.supervision !== undefined) {
+      const value = object(request.supervision);
+      const allowed = ["enabled", "phase", "max_checkpoint_seconds", "max_review_seconds", "max_worker_seconds"];
+      if (value.enabled !== true || Object.keys(value).some(k => !allowed.includes(k)) || (value.phase !== undefined && !["planning", "implementation"].includes(String(value.phase)))) throw new Error("Invalid explicit supervision opt-in.");
+      for (const k of allowed.slice(2)) if (value[k] !== undefined && (!Number.isInteger(value[k]) || Number(value[k]) < 1 || Number(value[k]) > 7200)) throw new Error(`Invalid finite ${k} budget.`);
+      supervision = value as Spec["supervision"];
+    }
     const spec: Spec = {
+      ...(supervision ? { supervision } : {}),
       goal: string(request.goal, "goal")!, acceptance_criteria: string(request.acceptance_criteria, "acceptance_criteria")!,
       constraints: request.constraints === "" || request.constraints === undefined ? "" : string(request.constraints, "constraints")!,
       base_branch: string(request.base_branch, "base_branch")!,
@@ -92,6 +102,13 @@ async function main(): Promise<void> {
     if (!("graph" in workflow) || !workflow.graph) throw new Error("Template did not resolve to a workflow graph.");
     const record = await startFeature(config, repo, spec, ui, model, { graph: workflow.graph, source: "source" in workflow ? workflow.source : undefined });
     runId = record.run_id;
+  } else if (action === "resolve") {
+    if (!id || !Number.isInteger(request.spec_revision)) throw new Error("A full run ID and exact specification revision are required.");
+    runId = id;
+    await resolveSupervisor(config, workflowRecord(config, repo, id), {
+      checkpoint_id: string(request.checkpoint_id, "checkpoint_id")!, spec_revision: Number(request.spec_revision),
+      evidence_version: string(request.evidence_version, "evidence_version")!, choice: string(request.choice, "choice")!, human_source: string(request.human_source, "human_source")!,
+    });
   } else if (action === "resume") {
     if (id) runId = id;
     const record = await resumeFeature(config, repo, ui, id, model, request.retry === true, string(request.reason, "reason", true));
@@ -142,7 +159,8 @@ async function main(): Promise<void> {
 
 try { await main(); }
 catch (error) {
-  if (error instanceof AwaitingInput && prompts.length) print({ status: "awaiting_input", repo, run_id: runId, prompts });
+  if (error instanceof AwaitingInput && !prompts.length) print({ status: "needs-approval", repo, run_id: runId, message: error.message });
+  else if (error instanceof AwaitingInput && prompts.length) print({ status: "awaiting_input", repo, run_id: runId, prompts });
   else {
     print({ status: "error", repo, run_id: runId, error: (error instanceof Error ? error.message : String(error))
       .replace(/\b(credential|token|secret)=[^\s]+/gi, "$1=[redacted]").slice(0, 2400) });

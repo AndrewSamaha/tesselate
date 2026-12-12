@@ -16,7 +16,7 @@ use std::{
 use thiserror::Error;
 use uuid::Uuid;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 const MAX_PAGE_SIZE: u32 = 500;
 
 #[derive(Debug, Error)]
@@ -66,6 +66,7 @@ pub enum EntityKind {
     HumanRequest,
     GitOperation,
     Artifact,
+    Supervision,
 }
 
 impl EntityKind {
@@ -90,6 +91,7 @@ impl EntityKind {
             Self::HumanRequest => "human_requests",
             Self::GitOperation => "git_operations",
             Self::Artifact => "artifact_refs",
+            Self::Supervision => "supervision",
         }
     }
 }
@@ -222,6 +224,10 @@ impl Database {
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
         })
+    }
+
+    pub fn latest_run_sequence(&self, run: RunId) -> Result<u64, PersistenceError> {
+        self.connection()?.query_row("SELECT COALESCE(MAX(sequence),0) FROM events WHERE run_id=?1", [run.0.to_string()], |row| row.get(0)).map_err(Into::into)
     }
 
     fn connection(&self) -> Result<MutexGuard<'_, Connection>, PersistenceError> {
@@ -746,6 +752,14 @@ fn migrate(connection: &Connection) -> Result<(), PersistenceError> {
         CREATE TABLE IF NOT EXISTS credentials(id TEXT PRIMARY KEY,project_id TEXT,run_id TEXT,task_id TEXT,owner_id TEXT REFERENCES actors(id),payload_json TEXT NOT NULL,revision INTEGER NOT NULL CHECK(revision>0));
         INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(2,CURRENT_TIMESTAMP);
         PRAGMA user_version=2;
+        COMMIT;")?;
+    }
+    let current: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if current == 2 {
+        connection.execute_batch("BEGIN IMMEDIATE;
+        CREATE TABLE supervision(id TEXT PRIMARY KEY,project_id TEXT REFERENCES projects(id),run_id TEXT NOT NULL REFERENCES runs(id),task_id TEXT,owner_id TEXT,payload_json TEXT NOT NULL,revision INTEGER NOT NULL CHECK(revision>0));
+        INSERT INTO schema_migrations(version,applied_at) VALUES(3,CURRENT_TIMESTAMP);
+        PRAGMA user_version=3;
         COMMIT;")?;
     }
     Ok(())

@@ -218,6 +218,31 @@ pub(in crate::cli) fn run(
         )
         .into());
     }
+    let driving = matches!(action, GraphAction::Start | GraphAction::Continue | GraphAction::Resume);
+    // Capture stdin before detaching; private requests are intents, not run-state authority.
+    let captured_request;
+    let request = if driving && request == Some(Path::new("-")) {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        io::stdin().take(1024 * 1024 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > 1024 * 1024 { return Err(CoreError::Invalid("feature request exceeds 1 MiB".into()).into()); }
+        let directory = state.join("feature-launches");
+        create_directory(&directory)?;
+        captured_request = directory.join(format!("request-{}.json", Uuid::new_v4()));
+        private_file(&captured_request, &bytes)?;
+        Some(captured_request.as_path())
+    } else { request };
+    let request_value: Value = if driving {
+        request.filter(|p| !p.as_os_str().is_empty())
+            .map(|p| -> Result<Value, CliError> { Ok(serde_json::from_slice(&fs::read(p)?)?) })
+            .transpose()?.unwrap_or_else(|| json!({}))
+    } else { json!({}) };
+    let supervised = request_value["supervision"]["enabled"] == true || request_value["run_id"].as_str()
+        .filter(|id| Uuid::parse_str(id).is_ok()).is_some_and(|id| {
+            fs::read(state.join("omp-runs").join(id).join("record.json")).ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .is_some_and(|record| record["spec"]["supervision"]["enabled"] == true)
+        });
     let mut cmd = Command::new("node");
     cmd.arg("--disable-warning=ExperimentalWarning")
         .arg(&paths[3])
@@ -230,10 +255,7 @@ pub(in crate::cli) fn run(
         cmd.arg(credential_path(credential)?);
     }
     // The parent holds the lock until the bridge exits. Status and template reads may run concurrently.
-    let _guard = if matches!(
-        action,
-        GraphAction::Start | GraphAction::Continue | GraphAction::Resume
-    ) {
+    let guard = if driving {
         use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
         let lock = OpenOptions::new()
             .write(true)
@@ -252,6 +274,40 @@ pub(in crate::cli) fn run(
     } else {
         None
     };
+    if driving && supervised {
+        use std::os::{fd::AsRawFd, unix::process::{CommandExt, ExitStatusExt}};
+        use std::process::Stdio;
+        let launch_id = Uuid::new_v4();
+        let directory = state.join("feature-launches");
+        create_directory(&directory)?;
+        let request_file = directory.join(format!("{launch_id}.request.json"));
+        private_file(&request_file, &serde_json::to_vec(&request_value)?)?;
+        let mut arguments: Vec<_> = cmd.get_args().map(|arg| arg.to_owned()).collect();
+        arguments[6] = request_file.into_os_string();
+        let mut detached = Command::new("node");
+        detached.args(arguments);
+        let log_path = directory.join(format!("{launch_id}.log"));
+        private_file(&log_path, b"")?;
+        let log = OpenOptions::new().append(true).open(&log_path)?;
+        let fd = guard.as_ref().expect("driving command lock").as_raw_fd();
+        // Transfer the OS lock without a release/reacquire race.
+        unsafe {
+            detached.pre_exec(move || {
+                if libc::setsid() < 0 { return Err(io::Error::last_os_error()); }
+                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 { return Err(io::Error::last_os_error()); }
+                Ok(())
+            });
+        }
+        let receipt_path = directory.join(format!("{launch_id}.json"));
+        let mut receipt = json!({"launch_id":launch_id,"status":"launching","run_id":request_value["run_id"],"log":log_path,"receipt":receipt_path});
+        private_file(&receipt_path, &serde_json::to_vec_pretty(&receipt)?)?;
+        let child = detached.stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log).spawn()?;
+        receipt["pid"] = json!(child.id());
+        receipt["status"] = json!("launched");
+        fs::write(&receipt_path, serde_json::to_vec_pretty(&receipt)?)?;
+        println!("{}", serde_json::to_string_pretty(&receipt)?);
+        return Ok(ExitStatus::from_raw(0));
+    }
     cmd.status().map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
             CoreError::Invalid(

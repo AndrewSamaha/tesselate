@@ -1630,12 +1630,13 @@ impl TaskEngine {
             Some(LifecycleState::Run(RunStatus::Completed)),
             TransitionIdentity::RunCompletion,
         )?;
-        let (reviewed_commits, review_guards) = if let Some(selected) = selected {
+        let (reviewed_commits, mut review_guards) = if let Some(selected) = selected {
             let review_guards = self.reviews.ensure_task_complete(selected.id)?;
             (selected.submitted_commits, review_guards)
         } else {
             (self.reviews.reviewed_commits_for_run(run.id)?, Vec::new())
         };
+        if let Some(guard) = super::supervision::completion_guard(&self.db, run.id, &reviewed_commits)? { review_guards.push(guard); }
         run.reviewed_commits = reviewed_commits;
         run.outstanding_integration_steps = request.outstanding_integration_steps.clone();
         run.status = RunStatus::Completed;
@@ -2017,6 +2018,10 @@ impl TaskEngine {
         preconditions: Vec<StatePrecondition>,
         lease_check: Option<(TaskId, ActorId)>,
     ) -> CoreResult<Mutation<Task>> {
+        let mut preconditions = preconditions;
+        if operation == "tasks.submit" {
+            if let Some(guard) = super::supervision::submission_guard(&self.db, task.run_id, task.id, ctx.actor_id(), None)? { preconditions.push(guard); }
+        }
         match self.db.commit_mutation(MutationInput {
             context: ctx,
             operation,

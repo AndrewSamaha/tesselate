@@ -534,7 +534,7 @@ impl SessionManager {
         Ok(())
     }
 
-    fn context_guard(&self, ctx: &SessionContext) -> CoreResult<StatePrecondition> {
+    pub(crate) fn context_guard(&self, ctx: &SessionContext) -> CoreResult<StatePrecondition> {
         let (key, record, revision) = self.find_session(ctx.session_id())?;
         self.validate_context(ctx, &record)?;
         Ok(StatePrecondition {

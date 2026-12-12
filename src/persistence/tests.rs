@@ -94,7 +94,7 @@ fn version_one_state_database_upgrades_to_lease_and_credential_tables() {
         .unwrap()
         .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
         .unwrap();
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
     assert!(db
         .load::<Value>(EntityKind::AssignmentLease, "missing")
         .unwrap()
