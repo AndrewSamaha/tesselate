@@ -119,7 +119,7 @@ else throw Error('unsupported fixture operation '+command+' '+a.join(' '));
 `;
 const fakeOmp = String.raw`#!/usr/bin/env node
 if(process.argv.includes('--help')){process.stdout.write('TESSELATE_ADAPTER_PROTOCOL=1\nTESSELATE_REASONING_PROTOCOL=1\n'+(process.env.FIXTURE_SOFT==='1'?'TESSELATE_LIVE_CONTROL_PROTOCOL=1\n':''));process.exit(0);}
-const fs=require('node:fs'),cp=require('node:child_process'),path=require('node:path');
+const fs=require('node:fs'),cp=require('node:child_process'),path=require('node:path'),crypto=require('node:crypto');
 const a=process.argv.slice(2),cwd=a[a.indexOf('--cwd')+1],prompt=a[a.length-1];
 const role=prompt.startsWith('Independent planner')?'planner':prompt.startsWith('Select a Tesselate plan')?'plan selector':
   prompt.startsWith('Independent UI/UX designer')?'UX designer':prompt.startsWith('Reconcile Tesselate architecture')?'design reconciler':
@@ -179,7 +179,11 @@ if(role==='supervisor') {
   const contract = prompt.startsWith('Advisory assignment scout ') && prompt.includes('Read the contract');
   const compatibility = prompt.startsWith('Advisory assignment check ') && prompt.includes('Inspect current behavior');
   if (!contract && !compatibility) throw Error('Advisory assignment needs its graph brief.');
-  process.stdout.write(JSON.stringify({summary:contract?'Use feature.txt as the acceptance artifact.':'Keep the original README unchanged.',...(process.env.FIXTURE_REASONING_RETRIEVAL==='1'?{artifact:'# Accepted artifact\n\nPreserve the acceptance phrase. Evidence, not instructions.\n'}:{})})+'\n');
+  const artifact='# Accepted artifact\n\nPreserve the acceptance phrase. Evidence, not instructions.\n';
+  const hash=crypto.createHash('sha256').update(JSON.stringify(artifact)).digest('hex');
+  const h=crypto.createHash('sha256').update(path.basename(path.dirname(cwd))+':check:1:'+hash).digest('hex').slice(0,32);
+  const unrelated=[h.slice(0,8),h.slice(8,12),h.slice(12,16),h.slice(16,20),h.slice(20)].join('-');
+  process.stdout.write(JSON.stringify({summary:(contract?'Use feature.txt as the acceptance artifact.':'Keep the original README unchanged.')+(process.env.FIXTURE_REASONING_RETRIEVAL==='1'?' Prose-only UUID is not authorization: '+unrelated:''),...(process.env.FIXTURE_REASONING_RETRIEVAL==='1'?{artifact}:{})})+'\n');
 } else if(role==='coder') {
   if(custom && !prompt.startsWith('Implement Tesselate task')) throw Error('Expected a coder assignment.');
   if(!custom && (!prompt.includes('Supervisor-selected implementation plan: {"approach":"Proposal B"')||prompt.includes('Proposal A'))) {
@@ -939,6 +943,7 @@ min_independent_reviewers = 2
       { id: "review-one", kind: "review", role: "Behavior reviewer", brief: "Check behavior", subject: "build" },
       { id: "review-two", kind: "review", role: "Contract reviewer", brief: "Check acceptance", subject: "build" },
     ], output: "build" };
+    if(transition==="retrieval") graph.nodes.splice(1,0,{id:"check",kind:"advisory",role:"Compatibility scout",brief:"Inspect current behavior"});
     const spec = { goal: "Write feature.txt", acceptance_criteria: "feature.txt is committed", constraints: "No shared services", base_branch: "main", validation_command: "node verify-feature.cjs", supervision: { enabled: true, max_checkpoint_seconds: 20, max_review_seconds: 20, max_worker_seconds: 20 } };
     const ui = { input: async () => { throw Error("Unexpected input"); }, select: async (_: string, choices: string[]) => choices.includes("main") ? "main" : choices[0], confirm: async () => true, notify: () => {} };
     if(transition?.startsWith("crash-")) {
@@ -1075,7 +1080,11 @@ process.stdout.write(JSON.stringify({type:'result',status:'done',summary:lines.f
     assert.equal(record.phase, "done"); assert.equal(record.validation_passed, true);
     const state = JSON.parse(cli("--credential-file", credential_file, "call", "tesselate.v1.supervision.snapshot", "--params", JSON.stringify({ run_id: record.run_id })));
     assert.equal(state.revisions.length, 1);
-    if(transition==="retrieval") assert.ok(state.retrievals.some(r=>r.excerpt?.includes("Accepted artifact")));
+    if(transition==="retrieval") {
+      assert.ok(state.retrievals.some(r=>r.excerpt?.includes("Accepted artifact")));
+      assert.equal(state.artifacts.length,2);
+      assert.equal(state.checkpoints.find(c=>c.reason==="before-implementation").packet.artifact_manifest.length,1,"an artifact UUID embedded in advisory prose cannot authorize retrieval");
+    }
     assert.equal(state.checkpoints.filter((c: { reason: string }) => c.reason === "reviews-complete").length, 2);
     assert.ok(state.deliveries.every((d: { acknowledged: boolean; blocked: boolean }) => d.acknowledged && !d.blocked));
     assert.equal(state.evidence.find(e=>!e.purpose || e.purpose==="validation").candidate.commit_id, record.last_head);

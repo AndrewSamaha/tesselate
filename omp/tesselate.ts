@@ -797,7 +797,7 @@ async function supervisorCheckpoint(config: Config, record: RunRecord, key: stri
       reviews: reviews.map(r => ({ reviewer: r.reviewer, passed: r.passed, summary: r.summary, findings: r.findings, unverified: r.unverified })),
       limits: record.limits, round: lane?.round, validation: { passed: record.validation_passed ?? false },
       prior_decisions: state.checkpoints.filter(c => c.spec_revision === spec.revision && c.status === "applied").slice(-4).map(c => ({ id: c.id, summary: c.proposal?.summary, human_answer: c.answer ?? null })),
-      artifact_manifest: (state.artifacts ?? []).filter(a => a.spec_revision === spec.revision && (!node || JSON.stringify(graphEvidence(record.graph!,node)).includes(a.id)))
+      artifact_manifest: (state.artifacts ?? []).filter(a => a.spec_revision === spec.revision && (!node || graphEvidence(record.graph!,node).some(e=>e.artifact?.id===a.id)))
         .map(a => ({id:a.id,hash:a.hash,bytes:Buffer.byteLength(a.content),kind:"advisory_markdown"})),
     };
     const head = lane?.last_head ?? record.last_head;
