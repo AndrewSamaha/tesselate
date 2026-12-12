@@ -148,7 +148,8 @@ if(role==='supervisor') {
   if(process.env.FIXTURE_REASONING_RETRIEVAL==='1' && packet.evidence.artifact_manifest.length && !prompt.includes('Last bounded lookup')){console.log(JSON.stringify({retrieval_request:{artifact_id:packet.evidence.artifact_manifest[0].id,offset:0,length:8192}}));process.exit(0);}
   const findings=packet.evidence.reviews.flatMap(r=>r.findings);
   const ask=process.env.FIXTURE_ESCALATE==='1' && packet.evidence.reason==='before-implementation' && !packet.evidence.prior_decisions.some(d=>d.human_answer);
-  const decision=ask?{action:'escalate',question:{question:'Should selection behavior stay unchanged?',choices:['preserve','change'],recommendation:'preserve',rationale:'Product behavior must be decided by the human',blocked:'implementation'}}:packet.evidence.reason==='before-readiness'?{action:'ready'}:findings.length?{action:'correct',goal:'Include the accepted text without expanding scope',required_checks:['Verify the missing acceptance phrase before correction and its presence after correction']}:{action:'continue'};
+  const clarify=process.env.FIXTURE_CLARIFICATION==='1' && packet.evidence.reason==='before-implementation';
+  const decision=clarify?{action:'correct',goal:'Preserve the accepted README and implement only the acceptance artifact',required_checks:['Run the approved verification command; retain README unchanged']}:ask?{action:'escalate',question:{question:'Should selection behavior stay unchanged?',choices:['preserve','change'],recommendation:'preserve',rationale:'Product behavior must be decided by the human',blocked:'implementation'}}:packet.evidence.reason==='before-readiness'?{action:'ready'}:findings.length?{action:'correct',goal:'Include the accepted text without expanding scope',required_checks:['Verify the missing acceptance phrase before correction and its presence after correction']}:{action:'continue'};
   process.stdout.write(JSON.stringify({checkpoint_id:packet.checkpoint_id,spec_revision:packet.spec_revision,evidence_version:packet.evidence_version,candidate:packet.candidate,decision,finding_groups:findings.length?[{requirement_id:'acceptance',finding_ids:findings.map(f=>f.id),classification:'implementation_defect',resolution:'correction-required',evidence_refs:[]}]:[],summary:'Scoped assessment of the supplied immutable specification.'})+'\n');
 } else if(role==='planner') {
   const proposal=prompt.match(/^Independent planner ([AB])/)[1];
@@ -185,6 +186,7 @@ if(role==='supervisor') {
   const unrelated=[h.slice(0,8),h.slice(8,12),h.slice(12,16),h.slice(16,20),h.slice(20)].join('-');
   process.stdout.write(JSON.stringify({summary:(contract?'Use feature.txt as the acceptance artifact.':'Keep the original README unchanged.')+(process.env.FIXTURE_REASONING_RETRIEVAL==='1'?' Prose-only UUID is not authorization: '+unrelated:''),...(process.env.FIXTURE_REASONING_RETRIEVAL==='1'?{artifact}:{})})+'\n');
 } else if(role==='coder') {
+  if(process.env.FIXTURE_CLARIFICATION==='1' && !prompt.includes('Controller-approved current correction/clarification for this attempt')) throw Error('Applied initial clarification must actually reach the coder prompt');
   if(custom && !prompt.startsWith('Implement Tesselate task')) throw Error('Expected a coder assignment.');
   if(!custom && (!prompt.includes('Supervisor-selected implementation plan: {"approach":"Proposal B"')||prompt.includes('Proposal A'))) {
     throw Error('Expected only the selected proposal in the coder brief.');
@@ -902,11 +904,11 @@ export async function runWorkflowSmoke(binary: string): Promise<void> {
   }
 }
 
-export async function runReasoningSmoke(binary: string, capacity = 2, missingAck = false, detached = false, escalate = false, transition?: "phase" | "adopt" | "timeout" | "final-only" | "retrieval" | "soft" | "crash-ack" | "crash-apply" | "crash-review" | "crash-reserve" | "crash-final-ack" | "crash-disposition" | "crash-validation" | "crash-complete"): Promise<void> {
+export async function runReasoningSmoke(binary: string, capacity = 2, missingAck = false, detached = false, escalate = false, transition?: "phase" | "adopt" | "timeout" | "final-only" | "retrieval" | "soft" | "crash-ack" | "crash-apply" | "crash-review" | "crash-reserve" | "crash-final-ack" | "crash-disposition" | "crash-validation" | "crash-complete" | "clarification"): Promise<void> {
   binary = resolve(binary);
   const root = realpathSync(mkdtempSync(join(tmpdir(), "tesselate-reasoning-")));
   const repo = join(root, "sample"), state_dir = join(root, "state"), bin = join(root, "bin");
-  const env = { TESSELATE_WORKER:"0", PATH: `${bin}:${process.env.PATH}`, TESSELATE_WORKSPACE_ROOT: root, FIXTURE_STATE: state_dir, FIXTURE_CUSTOM_WORKFLOW: "1", FIXTURE_SUPERVISION: "1", FIXTURE_SUPERVISION_CORRECTION: "1", FIXTURE_MISSING_ACK: missingAck ? "1" : "0", FIXTURE_SOFT:transition==="soft"?"1":"0", FIXTURE_REASONING_RETRIEVAL:transition==="retrieval"?"1":"0", FIXTURE_FINAL_ONLY:transition==="final-only"?"1":"0", FIXTURE_TIMEOUT:transition==="timeout"?"1":"0", FIXTURE_ESCALATE: escalate ? "1" : "0", ...(detached ? { FREEHAND_HOME: join(root, "freehand-home") } : {}) };
+  const env = { TESSELATE_WORKER:"0", PATH: `${bin}:${process.env.PATH}`, TESSELATE_WORKSPACE_ROOT: root, FIXTURE_STATE: state_dir, FIXTURE_CUSTOM_WORKFLOW: "1", FIXTURE_SUPERVISION: "1", FIXTURE_SUPERVISION_CORRECTION: "1", FIXTURE_MISSING_ACK: missingAck ? "1" : "0", FIXTURE_CLARIFICATION:transition==="clarification"?"1":"0", FIXTURE_SOFT:transition==="soft"?"1":"0", FIXTURE_REASONING_RETRIEVAL:transition==="retrieval"?"1":"0", FIXTURE_FINAL_ONLY:transition==="final-only"?"1":"0", FIXTURE_TIMEOUT:transition==="timeout"?"1":"0", FIXTURE_ESCALATE: escalate ? "1" : "0", ...(detached ? { FREEHAND_HOME: join(root, "freehand-home") } : {}) };
   const previous = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
   Object.assign(process.env, env);
   try {

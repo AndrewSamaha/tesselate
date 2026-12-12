@@ -797,6 +797,9 @@ async function supervisorCheckpoint(config: Config, record: RunRecord, key: stri
       reviews: reviews.map(r => ({ reviewer: r.reviewer, passed: r.passed, summary: r.summary, findings: r.findings, unverified: r.unverified })),
       limits: record.limits, round: lane?.round, validation: { passed: record.validation_passed ?? false },
       prior_decisions: state.checkpoints.filter(c => c.spec_revision === spec.revision && c.status === "applied").slice(-4).map(c => ({ id: c.id, summary: c.proposal?.summary, human_answer: c.answer ?? null })),
+      evidence_refs:[...reviews.flatMap(r=>r.findings.map(f=>f.id)),
+        ...(state.artifacts ?? []).filter(a=>a.spec_revision===spec.revision && (!node || graphEvidence(record.graph!,node).some(e=>e.artifact?.id===a.id))).map(a=>a.id),
+        ...(state.evidence ?? []).filter(e=>e.candidate.commit_id===(lane?.last_head ?? record.last_head)).map(e=>e.id)],
       artifact_manifest: (state.artifacts ?? []).filter(a => a.spec_revision === spec.revision && (!node || graphEvidence(record.graph!,node).some(e=>e.artifact?.id===a.id)))
         .map(a => ({id:a.id,hash:a.hash,bytes:Buffer.byteLength(a.content),kind:"advisory_markdown"})),
     };
@@ -1558,7 +1561,7 @@ async function regressionProbe(config:Config,record:RunRecord,lane:TaskLane,head
 }
 async function resolveCorrections(config:Config,record:RunRecord,lane:TaskLane) {
   let state=(await supervisionSnapshot(config,record))!;
-  for(const action of state.actions?.filter(a=>a.task_id===lane.task_id && a.spec_revision===state.revisions.at(-1)!.revision && a.decision.decision.action==="correct" && !state.resolutions?.some(r=>r.action_id===a.id)) ?? []) {
+  for(const action of state.actions?.filter(a=>a.task_id===lane.task_id && a.spec_revision===state.revisions.at(-1)!.revision && a.decision.decision.action==="correct" && a.decision.finding_groups.length>0 && !state.resolutions?.some(r=>r.action_id===a.id)) ?? []) {
     const findingIds=(action.decision.finding_groups as Array<{finding_ids:string[]}>).flatMap(g=>g.finding_ids);
     const before=state.evidence?.filter(e=>e.purpose==="regression_before" && findingIds.every(id=>e.finding_ids.includes(id))).map(e=>e.id) ?? [];
     const after=await regressionProbe(config,record,lane,lane.last_head!,"regression_after",findingIds);
@@ -1630,7 +1633,10 @@ async function superviseLane(config: Config, record: RunRecord, lane: TaskLane,
     }
     if (lane.phase === "coding" || lane.phase === "revision") {
       const revision = lane.phase === "revision";
-      if (record.spec.supervision?.enabled) await supervisorCheckpoint(config, record, `dispatch:${lane.task_id}:${lane.round}`, "before-implementation", lane);
+      if (record.spec.supervision?.enabled) {
+        const dispatch=await supervisorCheckpoint(config,record,`dispatch:${lane.task_id}:${lane.round}`,"before-implementation",lane);
+        if(dispatch.decision.action==="correct") lane.correction_brief=JSON.stringify({correction:dispatch.decision,finding_groups:dispatch.finding_groups});
+      }
       if (task.status === "revision_required") {
         if (limits && ((task.attempts ?? 0) > limits.max_task_retries || lane.round > limits.max_review_rounds)) {
           if (!await repairOrContinue("Coding retry or review round budget exhausted.")) return;
@@ -1650,8 +1656,10 @@ async function superviseLane(config: Config, record: RunRecord, lane: TaskLane,
       }
       if (revision && record.spec.supervision?.enabled) {
         const authoritative = (await supervisionSnapshot(config, record))!;
-        const correction = authoritative.actions?.filter(a => a.task_id === lane.task_id && a.spec_revision === authoritative.revisions.at(-1)!.revision && a.decision.decision.action === "correct").at(-1);
-        if (correction) lane.correction_brief = JSON.stringify({correction:correction.decision.decision,finding_groups:correction.decision.finding_groups});
+        const actions=authoritative.actions?.filter(a=>a.task_id===lane.task_id && a.spec_revision===authoritative.revisions.at(-1)!.revision && a.decision.decision.action==="correct") ?? [];
+        const corrections=actions.filter(a=>a.decision.finding_groups.length>0 && !authoritative.resolutions?.some(r=>r.action_id===a.id));
+        const direction=actions.at(-1);if(direction && !direction.decision.finding_groups.length)corrections.push(direction);
+        if(corrections.length) lane.correction_brief=JSON.stringify({corrections:corrections.map(a=>a.decision.decision),finding_groups:corrections.flatMap(a=>a.decision.finding_groups)});
       }
       const priorFindings = revision ? (await listed<ReviewState>(config, config.supervisor_credential_file, "reviews.list", { task_id: lane.task_id }))
         .flatMap(r => r.findings).filter(f => (lane.current_finding_ids ?? lane.previous_finding_ids).includes(f.id))
@@ -1663,7 +1671,7 @@ async function superviseLane(config: Config, record: RunRecord, lane: TaskLane,
       const collaboration = profile?.combine?.length
         ? "Inspect the named contribution commits in this worktree. Do not inspect other worktrees or merge unrelated commits."
         : "Work independently; do not inspect other worktrees or other agents' work. Do not merge.";
-      const prompt = `Implement Tesselate task ${lane.task_id}, round ${lane.round}. Goal: ${record.spec.goal}\nAcceptance criteria: ${record.spec.acceptance_criteria}\nConstraints: ${record.spec.constraints}${plan}${graphBrief}\n${revision ? `Address these reviewer findings with new commits:\n${lane.correction_brief ?? priorFindings}` : ""}\n${workerCommands(config, "coder")} ${collaboration} Do not push or start shared app/server/Redis services in this task worktree. Do not copy secrets or assume they exist. Commit your changes on this task branch. Do not use Tesselate credentials or operations. End with a concise plain-text summary; Tesselate captures the Git commits directly.`;
+      const prompt = `Implement Tesselate task ${lane.task_id}, round ${lane.round}. Goal: ${record.spec.goal}\nAcceptance criteria: ${record.spec.acceptance_criteria}\nConstraints: ${record.spec.constraints}${plan}${graphBrief}\n${lane.correction_brief?`Controller-approved current correction/clarification for this attempt (not evidence of completion): ${lane.correction_brief}\n`:""}${revision ? `Address these reviewer findings with new commits:\n${lane.correction_brief ?? priorFindings}` : ""}\n${workerCommands(config, "coder")} ${collaboration} Do not push or start shared app/server/Redis services in this task worktree. Do not copy secrets or assume they exist. Commit your changes on this task branch. Do not use Tesselate credentials or operations. End with a concise plain-text summary; Tesselate captures the Git commits directly.`;
       const tools = workerTools(config, record, label, lane.coder_credential_file);
       const coderReport = await launch(record, config, label, "coder", lane.workspace_dir, lane.coder_credential_file, assignment,
         `${prompt}${workerToolPrompt(tools)}`, profile, undefined, tools);
