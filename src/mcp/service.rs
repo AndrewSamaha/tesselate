@@ -296,7 +296,8 @@ fn error_response(version: u16, request_id: String, error: CoreError) -> Value {
 fn is_mutation(tool: &str) -> bool {
     !matches!(
         tool,
-        "tesselate.v1.projects.list"
+        "tesselate.v1.supervision.snapshot"
+            | "tesselate.v1.projects.list"
             | "tesselate.v1.repositories.list"
             | "tesselate.v1.agents.list"
             | "tesselate.v1.runs.list"
@@ -375,6 +376,8 @@ fn invoke(
         }};
     }
     match tool {
+        "tesselate.v1.supervision.snapshot" => read!(crate::coordination::supervision::SnapshotRequest, |s: &dyn Coordination, c, r| s.supervision_snapshot(c, r)),
+        "tesselate.v1.supervision.command" => mutation!(crate::coordination::supervision::CommandRequest, |s: &dyn Coordination, c, r, k| s.supervision_command(c, r, k)),
         "tesselate.v1.projects.list" => read!(PageRequest, |s: &dyn Coordination, c, p| s
             .list_projects(c, p)),
         "tesselate.v1.repositories.list" => {
@@ -768,6 +771,8 @@ fn params_schema(tool: &str) -> Value {
         ],
     );
     match tool {
+        "tesselate.v1.supervision.snapshot" => object_schema(json!({"run_id": id_schema()}), &["run_id"]),
+        "tesselate.v1.supervision.command" => object_schema(json!({"run_id": id_schema(), "expected_version": {"type":"integer"}, "command": {"type":"object","additionalProperties":true}}), &["run_id", "expected_version", "command"]),
         "tesselate.v1.projects.list" => page_schema(),
         "tesselate.v1.repositories.list"
         | "tesselate.v1.agents.list"
@@ -867,7 +872,7 @@ fn params_schema(tool: &str) -> Value {
             &["task_id", "commit_refs", "previous_finding_ids"],
         ),
         "tesselate.v1.reviews.submit" => object_schema(
-            json!({"round_id":id_schema(),"passed":{"type":"boolean"},"summary":string_schema(),"findings":array_schema(findings)}),
+            json!({"round_id":id_schema(),"passed":{"type":"boolean"},"summary":string_schema(),"findings":array_schema(findings),"unverified":array_schema(string_schema()),"resolved_findings":array_schema(object_schema(json!({"finding_id":id_schema(),"reason":string_schema()}), &["finding_id","reason"]))}),
             &["round_id", "passed", "summary", "findings"],
         ),
         "tesselate.v1.reviews.list" | "tesselate.v1.reviews.rounds.list" => object_schema(
@@ -876,7 +881,7 @@ fn params_schema(tool: &str) -> Value {
         ),
         "tesselate.v1.reviews.disposition" => object_schema(
             json!({"task_id":task_id,"dispositions":array_schema(object_schema(
-                json!({"finding_id":id_schema(),"disposition":{"type":"string","enum":["fixed","accepted","deferred"]},"reason":string_schema()}),
+                json!({"finding_id":id_schema(),"disposition":{"type":"string","enum":["fixed","correction_required","accepted","deferred"]},"reason":string_schema()}),
                 &["finding_id", "disposition", "reason"],
             ))}),
             &["task_id", "dispositions"],
@@ -925,6 +930,7 @@ fn validate_params(params: &Value, schema: &Value) -> Result<(), String> {
             return validate_params(params, branch);
         }
     }
+    if schema["additionalProperties"] == true { return Ok(()); }
     if let Some(object) = params.as_object() {
         let properties = schema
             .get("properties")
@@ -954,6 +960,19 @@ fn validate_params(params: &Value, schema: &Value) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_schema_accepts_scoped_assessments_and_incomplete_evidence() {
+        let params = json!({"round_id":uuid::Uuid::new_v4(),"passed":false,"summary":"Check incomplete", "findings":[],"unverified":["One check unavailable"],"resolved_findings":[{"finding_id":uuid::Uuid::new_v4(),"reason":"Verified against the candidate"}]});
+        let schema = params_schema("tesselate.v1.reviews.submit");
+        validate_params(&params, &schema).unwrap();
+        let decoded: SubmitReview = serde_json::from_value(params.clone()).unwrap();
+        assert_eq!(decoded.resolved_findings.len(), 1);
+        assert_eq!(decoded.unverified.len(), 1);
+        let mut invalid = params;
+        invalid["resolved_findings"][0]["approve_policy"] = json!(true);
+        assert!(validate_params(&invalid, &schema).is_err());
+    }
 
     #[test]
     fn tool_definitions_match_the_versioned_contract_and_mark_mutations() {

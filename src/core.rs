@@ -336,12 +336,23 @@ pub struct FindingDisposition {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum DispositionKind {
+    CorrectionRequired,
     Fixed,
     Accepted,
     Deferred,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ResolvedFindingAssessment {
+    pub finding_id: FindingId,
+    pub reason: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Review {
+    #[serde(default)]
+    pub resolved_findings: Vec<ResolvedFindingAssessment>,
+    #[serde(default)]
+    pub unverified: Vec<String>,
     pub id: ReviewId,
     pub round_id: ReviewRoundId,
     pub task_id: TaskId,
@@ -574,6 +585,10 @@ pub struct ReadMessages {
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SubmitReview {
+    #[serde(default)]
+    pub resolved_findings: Vec<ResolvedFindingAssessment>,
+    #[serde(default)]
+    pub unverified: Vec<String>,
     pub round_id: ReviewRoundId,
     pub passed: bool,
     pub summary: String,

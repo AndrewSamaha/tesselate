@@ -8,6 +8,17 @@ This records what the run exposed about Tesselate and proposes concrete changes.
 It is a design note, not an accepted decision. Each item lists the observed
 failure, the proposed mechanism, and acceptance checks.
 
+## Historical Scope
+
+The proposals and implementation status below describe the original run and
+then-current assumptions, not current harness capabilities. In particular,
+message polling, injecting `tesselate_check_messages`, and resuming a session
+while it is thinking must not be treated as supported stock behavior. The
+[revised supervision specification](../reasoning-supervisor-spec.md) supersedes
+those assumptions: use invocation-boundary guidance and owned cancellation,
+without changing Freehand. Historical text is retained as evidence, not silently
+rewritten to claim capabilities that were absent.
+
 ## Context
 
 The run used a driver-authored graph: planner, API adversary, behavior

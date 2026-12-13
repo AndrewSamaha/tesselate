@@ -1,0 +1,1055 @@
+//! Controller-owned previews and execution ledger. Files and PIDs are observations only.
+use super::*;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Preview {
+    pub id: Uuid,
+    pub hash: String,
+    pub specification: Specification,
+    pub classification: Amendment,
+    pub adoption: bool,
+    pub context: Value,
+    pub retained: Value,
+    pub evidence_version: String,
+    pub answer: Option<PreviewAnswer>,
+    pub applied_revision: Option<u32>,
+    #[serde(default)]
+    pub applied_event: Option<EventId>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PreviewAnswer {
+    pub approve: bool,
+    pub human_source: String,
+    pub actor: ActorId,
+    pub at: DateTime<Utc>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ActionIntent {
+    pub id: String,
+    #[serde(default)]
+    pub applied_event: Option<EventId>,
+    pub checkpoint_id: Uuid,
+    pub spec_revision: u32,
+    pub task_id: Option<TaskId>,
+    #[serde(default)]
+    pub task_revision: Option<i64>,
+    pub candidate: Option<CommitRef>,
+    pub decision: Proposal,
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum AttemptOutcome {
+    Reserved,
+    Running,
+    Succeeded,
+    Failed,
+    Interrupted,
+    TimedOut,
+    Unknown,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionAttempt {
+    pub id: Uuid,
+    pub label: String,
+    pub role: String,
+    #[serde(default)]
+    pub task_id: Option<TaskId>,
+    #[serde(default)]
+    pub recovery: Option<Value>,
+    pub started_at: DateTime<Utc>,
+    pub deadline_at: DateTime<Utc>,
+    pub outcome: AttemptOutcome,
+    pub receipt: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RegressionPlan {
+    pub id: String,
+    pub action_id: String,
+    pub finding_ids: Vec<FindingId>,
+    pub source: CommitRef,
+    pub path: String,
+    pub command: String,
+    pub content: String,
+    pub payload_hash: String,
+}
+pub(super) fn register_regression(
+    db: &Database,
+    run: &Run,
+    state: &mut SupervisionState,
+    plan: &RegressionPlan,
+) -> CoreResult<()> {
+    if let Some(prior) = state.regression_plans.iter().find(|p| p.id == plan.id) {
+        return if prior == plan {
+            Ok(())
+        } else {
+            Err(invalid("immutable regression plan identity conflict"))
+        };
+    }
+    let action = state
+        .actions
+        .iter()
+        .find(|a| {
+            a.id == plan.action_id
+                && a.spec_revision == state.current().revision
+                && matches!(a.decision.decision, Action::Correct { .. })
+        })
+        .ok_or(CoreError::NotFound)?;
+    let task = action
+        .task_id
+        .ok_or_else(|| invalid("regression needs task scope"))?;
+    validate_candidate(db, run, Some(task), &plan.source)?;
+    let name = plan
+        .path
+        .strip_prefix(".tesselate-regressions/")
+        .ok_or_else(|| invalid("regression payload must use the confined test directory"))?;
+    if name.is_empty()
+        || name.starts_with('.')
+        || name.contains('/')
+        || !name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+        || ![".cjs", ".mjs", ".js", ".ts"]
+            .iter()
+            .any(|ext| name.ends_with(ext))
+        || ![format!("node {}", plan.path), format!("bun {}", plan.path)].contains(&plan.command)
+        || plan.content.is_empty()
+        || plan.content.len() > 64 * 1024
+        || plan.payload_hash != format!("{:x}", Sha256::digest(plan.content.as_bytes()))
+        || plan.id
+            != digest(&(
+                &plan.action_id,
+                &plan.source,
+                &plan.command,
+                &plan.path,
+                &plan.payload_hash,
+            ))?
+        || plan.finding_ids.is_empty()
+        || !plan.finding_ids.iter().all(|id| {
+            action
+                .decision
+                .finding_groups
+                .iter()
+                .any(|g| g.finding_ids.contains(id))
+        })
+    {
+        return Err(invalid("invalid scoped immutable regression payload"));
+    }
+    state.regression_plans.push(plan.clone());
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AlternativeRequest {
+    pub id: Uuid,
+    pub action_id: String,
+    pub finding_ids: Vec<FindingId>,
+    pub candidate: CommitRef,
+    pub reproduction: String,
+    pub infeasible_reason: String,
+    pub before_observation: String,
+    pub after_observation: String,
+    pub evidence_refs: Vec<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct VerificationAlternative {
+    pub request: AlternativeRequest,
+    pub hash: String,
+    pub spec_revision: u32,
+    pub evidence_version: String,
+    pub answer: Option<PreviewAnswer>,
+}
+
+fn retained(
+    db: &Database,
+    run: &Run,
+    state: &SupervisionState,
+    guards: &mut Vec<StatePrecondition>,
+) -> CoreResult<Value> {
+    let mut records = serde_json::Map::new();
+    let scope = EntityScope {
+        run_id: Some(run.id.0.to_string()),
+        ..Default::default()
+    };
+    for kind in [
+        EntityKind::Task,
+        EntityKind::Assignment,
+        EntityKind::AssignmentLease,
+        EntityKind::Workspace,
+        EntityKind::WorkspaceCommit,
+        EntityKind::ReviewRound,
+        EntityKind::Review,
+        EntityKind::GitOperation,
+        EntityKind::FindingDisposition,
+        EntityKind::HumanRequest,
+    ] {
+        let page: Page<Value> = db
+            .list_entities(
+                kind,
+                &scope,
+                PageRequest {
+                    limit: 500,
+                    after: None,
+                },
+            )
+            .map_err(storage)?;
+        if page.items.len() >= 500 {
+            return Err(invalid("preview evidence capacity exhausted"));
+        }
+        for v in &page.items {
+            let id = v.get("task").unwrap_or(v)["id"].as_str();
+            if let Some(id) = id {
+                if let Some((_, rev)) = db.load::<Value>(kind, id).map_err(storage)? {
+                    guards.push(StatePrecondition {
+                        kind,
+                        id: id.to_owned(),
+                        expected_revision: rev,
+                    });
+                }
+            }
+        }
+        records.insert(format!("{kind:?}"), json!(page.items));
+    }
+    let mut validation_executions = Vec::new();
+    if let Some((projection, revision)) = db
+        .load::<ControllerRecord>(EntityKind::ControllerRecord, &run.id.0.to_string())
+        .map_err(storage)?
+    {
+        guards.push(StatePrecondition {
+            kind: EntityKind::ControllerRecord,
+            id: run.id.0.to_string(),
+            expected_revision: revision,
+        });
+        let record = &projection.record;
+        let mut add = |scope: String, state: &Value| {
+            if let Some(execution) = state.get("validation_execution").filter(|v| !v.is_null()) {
+                validation_executions.push(json!({"scope":scope,"execution":execution}));
+            }
+        };
+        add("integration".into(), record);
+        for (name, lane) in record
+            .pointer("/graph/lanes")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+        {
+            add(format!("graph:{name}"), lane);
+        }
+        for (index, lane) in record
+            .pointer("/comparison/lanes")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            add(format!("candidate:{index}"), lane);
+        }
+        for (name, probe) in record
+            .get("probes")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+        {
+            add(format!("probe:{name}"), probe);
+        }
+    }
+    // Driver attachments, heartbeat/session renewal, previews, and their answers are not work evidence.
+    Ok(
+        json!({"records":records, "run_id":run.id,"started_at":run.started_at,"limits":run.limits,
+        "validation_executions":validation_executions,"status":run.status,"reviewed_commits":run.reviewed_commits,"outstanding_integration_steps":run.outstanding_integration_steps,
+        "specification_hash":state.revisions.last().map(|r| &r.hash), "legacy_specification":state.legacy_specification,
+        "instructions":state.instructions,"deliveries":state.deliveries,"checks":state.evidence,"attempts":state.attempts.iter().map(|a| { let mut public=a.clone();public.recovery=None;public }).collect::<Vec<_>>(),"regression_plans":state.regression_plans,"resolutions":state.resolutions}),
+    )
+}
+fn quiescent(retained: &Value) -> CoreResult<()> {
+    if retained["validation_executions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|v| {
+            !v["execution"]["terminal"].is_object()
+                || !["succeeded", "failed", "timed_out"]
+                    .contains(&v["execution"]["outcome"].as_str().unwrap_or(""))
+        })
+    {
+        return Err(invalid("reconciliation-blocked: live or ambiguous validation execution must reach its verified terminal receipt first"));
+    }
+    for value in retained["records"]["Task"].as_array().into_iter().flatten() {
+        let t = value.get("task").unwrap_or(value);
+        if ["assigned", "coding"].contains(&t["status"].as_str().unwrap_or("")) {
+            return Err(invalid("reconciliation-blocked: assigned/coding task must be released through checked operations first"));
+        }
+    }
+    for value in retained["records"]["GitOperation"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        if !["recorded", "cleaned"].contains(&value["checkpoint"].as_str().unwrap_or("")) {
+            return Err(invalid("reconciliation-blocked: unresolved Git intent; preserve work and reconcile Git first"));
+        }
+    }
+    if retained["attempts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|a| ["reserved", "running", "unknown"].contains(&a["outcome"].as_str().unwrap_or("")))
+    {
+        return Err(invalid(
+            "reconciliation-blocked: live or ambiguous execution attempt",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn apply(
+    db: &Database,
+    ctx: &SessionContext,
+    run: &Run,
+    state: &mut SupervisionState,
+    command: &Command,
+    guards: &mut Vec<StatePrecondition>,
+    changes: &mut Vec<StateChange>,
+) -> CoreResult<()> {
+    match command {
+        Command::PreviewAlternative { alternative } => {
+            for text in [
+                &alternative.reproduction,
+                &alternative.infeasible_reason,
+                &alternative.before_observation,
+                &alternative.after_observation,
+            ] {
+                bounded(text, 4000, "reproduction/alternative evidence")?;
+            }
+            let action = state
+                .actions
+                .iter()
+                .find(|a| {
+                    a.id == alternative.action_id
+                        && a.spec_revision == state.current().revision
+                        && matches!(a.decision.decision, Action::Correct { .. })
+                })
+                .ok_or(CoreError::NotFound)?;
+            validate_candidate(db, run, action.task_id, &alternative.candidate)?;
+            if action.candidate.as_ref() == Some(&alternative.candidate)
+                || alternative.finding_ids.is_empty()
+                || alternative.evidence_refs.is_empty()
+                || alternative.evidence_refs.len() > 16
+                || alternative.finding_ids.iter().any(|id| {
+                    !action
+                        .decision
+                        .finding_groups
+                        .iter()
+                        .any(|g| g.finding_ids.contains(id))
+                })
+            {
+                return Err(invalid("alternative needs exact later candidate, scoped findings and attributed reproduction evidence"));
+            }
+            let reviews: Page<Review> = db
+                .list_entities(
+                    EntityKind::Review,
+                    &EntityScope {
+                        run_id: Some(run.id.0.to_string()),
+                        task_id: action.task_id.map(|t| t.0.to_string()),
+                        ..Default::default()
+                    },
+                    PageRequest {
+                        limit: 500,
+                        after: None,
+                    },
+                )
+                .map_err(storage)?;
+            if alternative.evidence_refs.iter().any(|id| {
+                !reviews.items.iter().any(|r| r.id.0.to_string() == *id)
+                    && !state.evidence.iter().any(|e| e.id == *id)
+            }) {
+                return Err(invalid("alternative references must identify recorded scoped reviews or controller checks"));
+            }
+            let retained = retained(db, run, state, guards)?;
+            let evidence_version = digest(&retained)?;
+            let hash = digest(&(alternative, state.current().revision, &evidence_version))?;
+            if let Some(prior) = state
+                .verification_alternatives
+                .iter()
+                .find(|a| a.request.id == alternative.id)
+            {
+                if prior.hash == hash {
+                    return Ok(());
+                }
+                return Err(invalid("immutable alternative identity conflict"));
+            }
+            state
+                .verification_alternatives
+                .push(VerificationAlternative {
+                    request: alternative.clone(),
+                    hash,
+                    spec_revision: state.current().revision,
+                    evidence_version,
+                    answer: None,
+                });
+        }
+        Command::ResolveAlternative {
+            preview_id,
+            preview_hash,
+            approve,
+            human_source,
+        } => {
+            bounded(human_source, 2000, "human alternative source")?;
+            let p = state
+                .verification_alternatives
+                .last()
+                .filter(|p| {
+                    p.request.id == *preview_id
+                        && p.hash == *preview_hash
+                        && p.spec_revision == state.current().revision
+                })
+                .ok_or_else(|| invalid("stale or superseded verification alternative"))?;
+            if let Some(answer) = &p.answer {
+                if answer.approve == *approve
+                    && answer.human_source == *human_source
+                    && answer.actor == ctx.actor_id()
+                {
+                    return Ok(());
+                }
+                return Err(invalid("alternative already answered differently"));
+            }
+            if digest(&retained(db, run, state, guards)?)? != p.evidence_version {
+                return Err(invalid(
+                    "changed alternative evidence requires renewed approval",
+                ));
+            }
+            state.verification_alternatives.last_mut().unwrap().answer = Some(PreviewAnswer {
+                approve: *approve,
+                human_source: human_source.clone(),
+                actor: ctx.actor_id(),
+                at: Utc::now(),
+            });
+        }
+        Command::PinLegacySpecification { specification } => {
+            if !state.revisions.is_empty()
+                || specification["validation_command"]
+                    .as_str()
+                    .is_none_or(|s| s.trim().is_empty())
+            {
+                return Err(invalid(
+                    "legacy approved specification snapshot required before adoption",
+                ));
+            }
+            if let Some(prior) = &state.legacy_specification {
+                if prior != specification {
+                    return Err(invalid("legacy approved specification is immutable; renewed policy authority required"));
+                }
+            } else {
+                state.legacy_specification = Some(specification.clone());
+            }
+        }
+        Command::Preview {
+            id,
+            specification,
+            classification,
+            adoption,
+            context,
+        } => {
+            validate_spec(specification)?;
+            if *adoption != state.revisions.is_empty() {
+                return Err(invalid(
+                    "use explicit adoption only for an unsupervised legacy run",
+                ));
+            }
+            if matches!(classification, Amendment::Initial | Amendment::Policy) {
+                return Err(invalid("initial/policy changes are not authorized by a product preview; policy authority is required"));
+            }
+            if *adoption
+                && state
+                    .legacy_specification
+                    .as_ref()
+                    .and_then(|s| s["validation_command"].as_str())
+                    != Some(specification.verification.as_str())
+            {
+                return Err(invalid("adoption must preserve the pinned legacy verification command; separate policy authority required"));
+            }
+            if let Some(prior) = state.revisions.last() {
+                if prior.content.phase != specification.phase
+                    && *classification != Amendment::ImplementationAuthorization
+                {
+                    return Err(invalid(
+                        "phase transition requires implementation authorization",
+                    ));
+                }
+                if prior.content.verification != specification.verification {
+                    return Err(invalid(
+                        "verification changes require a separate policy-authorized operation",
+                    ));
+                }
+            }
+            if serde_json::to_vec(context).map_err(serialization)?.len() > 16 * 1024 {
+                return Err(invalid("preview context too large; no scope was truncated"));
+            }
+            let retained = retained(db, run, state, guards)?;
+            quiescent(&retained)?;
+            for value in retained["records"]["Task"].as_array().into_iter().flatten() {
+                let t = value.get("task").unwrap_or(value);
+                let task: Task = serde_json::from_value(t.clone()).map_err(serialization)?;
+                let spent = retained["records"]["ReviewRound"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|r| r["task_id"] == json!(task.id))
+                    .filter_map(|r| r["round"].as_u64())
+                    .max()
+                    .unwrap_or(0);
+                if task.attempts > run.limits.max_task_retries
+                    || spent >= run.limits.max_review_rounds as u64
+                {
+                    return Err(invalid("adoption/amendment reconciliation is budget-blocked; no attempts, review rounds or run clock may be reset"));
+                }
+            }
+            let evidence_version = digest(&retained)?;
+            let hash = digest(&(
+                id,
+                specification,
+                classification,
+                adoption,
+                context,
+                &retained,
+            ))?;
+            if let Some(p) = state.previews.iter().find(|p| p.id == *id) {
+                if p.hash == hash {
+                    return Ok(());
+                }
+                return Err(invalid(
+                    "immutable preview ID already exists with different content",
+                ));
+            }
+            state.previews.push(Preview {
+                id: *id,
+                hash,
+                specification: specification.clone(),
+                classification: *classification,
+                adoption: *adoption,
+                context: context.clone(),
+                retained,
+                evidence_version,
+                answer: None,
+                applied_revision: None,
+                applied_event: None,
+            });
+        }
+        Command::ResolvePreview {
+            preview_id,
+            preview_hash,
+            approve,
+            human_source,
+        } => {
+            bounded(human_source, 2000, "human source")?;
+            let p = state
+                .previews
+                .last()
+                .filter(|p| p.id == *preview_id && p.hash == *preview_hash)
+                .ok_or_else(|| {
+                    invalid("stale or superseded preview; show the full current preview again")
+                })?;
+            if p.applied_revision.is_some() {
+                return Err(invalid("preview already applied"));
+            }
+            if let Some(answer) = &p.answer {
+                if answer.approve == *approve
+                    && answer.human_source == *human_source
+                    && answer.actor == ctx.actor_id()
+                {
+                    return Ok(());
+                }
+                return Err(invalid("preview already answered differently"));
+            }
+            if digest(&retained(db, run, state, guards)?)? != p.evidence_version {
+                return Err(invalid("stale preview evidence"));
+            }
+            state.previews.last_mut().unwrap().answer = Some(PreviewAnswer {
+                approve: *approve,
+                human_source: human_source.clone(),
+                actor: ctx.actor_id(),
+                at: Utc::now(),
+            });
+        }
+        Command::ApplyPreview {
+            preview_id,
+            preview_hash,
+        } => {
+            let p = state
+                .previews
+                .last()
+                .filter(|p| p.id == *preview_id && p.hash == *preview_hash)
+                .ok_or_else(|| invalid("stale or superseded preview"))?
+                .clone();
+            if p.applied_revision.is_some() {
+                return Ok(());
+            }
+            if !p.answer.as_ref().is_some_and(|a| a.approve) {
+                return Err(invalid("preview has no explicitly approving human outcome"));
+            }
+            if digest(&retained(db, run, state, guards)?)? != p.evidence_version {
+                return Err(invalid(
+                    "preview evidence changed after answer; renewed approval required",
+                ));
+            }
+            quiescent(&p.retained)?;
+            // Invalidating acceptance never discards commits, attempts, round history, or pinned budgets.
+            for value in p.retained["records"]["Task"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                let t = value.get("task").unwrap_or(value);
+                let task: Task = serde_json::from_value(t.clone()).map_err(serialization)?;
+                if matches!(
+                    task.status,
+                    TaskStatus::Completed | TaskStatus::InReview | TaskStatus::Submitted
+                ) {
+                    let (mut record, rev): (Value, i64) = db
+                        .load(EntityKind::Task, &task.id.0.to_string())
+                        .map_err(storage)?
+                        .ok_or(CoreError::NotFound)?;
+                    let t = if record.get("task").is_some() {
+                        &mut record["task"]
+                    } else {
+                        &mut record
+                    };
+                    t["status"] = json!(TaskStatus::RevisionRequired);
+                    t["result"] = json!("Current specification requires a new budgeted assignment and independent review; prior commits remain historical.");
+                    if record.get("task").is_some() {
+                        record["final_disposition"] = Value::Null;
+                    }
+                    changes.push(
+                        StateChange::update(
+                            EntityKind::Task,
+                            task.id.0.to_string(),
+                            EntityScope {
+                                project_id: Some(run.project_id.0.to_string()),
+                                run_id: Some(run.id.0.to_string()),
+                                task_id: Some(task.id.0.to_string()),
+                                ..Default::default()
+                            },
+                            rev,
+                            &record,
+                        )
+                        .map_err(storage)?,
+                    );
+                }
+            }
+            let n = state.revisions.last().map_or(1, |r| r.revision + 1);
+            let mut r = revision(
+                p.specification,
+                n,
+                ctx,
+                format!("preview:{}:{}", p.id, p.hash),
+                p.classification,
+            )?;
+            r.authorization = Some(p.id);
+            state.delivered_candidate = None;
+            state.revisions.push(r);
+            state.previews.last_mut().unwrap().applied_revision = Some(n);
+        }
+        Command::ReserveAttempt { attempt } => {
+            dispatch_state_guard(
+                state,
+                attempt.task_id,
+                matches!(attempt.role.as_str(), "coder" | "reviewer"),
+            )?;
+            bounded(&attempt.label, 300, "worker label")?;
+            bounded(&attempt.role, 100, "worker role")?;
+            if let Some(prior) = state.attempts.iter().find(|a| a.id == attempt.id) {
+                if prior.label == attempt.label
+                    && prior.started_at == attempt.started_at
+                    && prior.deadline_at == attempt.deadline_at
+                {
+                    return Ok(());
+                }
+                return Err(invalid("attempt identity reused"));
+            }
+            let run_deadline =
+                run.started_at + chrono::Duration::hours(run.limits.max_duration_hours as i64);
+            if attempt.outcome != AttemptOutcome::Reserved
+                || attempt.receipt.is_some()
+                || attempt.started_at > Utc::now() + chrono::Duration::seconds(5)
+                || attempt.deadline_at <= Utc::now()
+                || attempt.deadline_at <= attempt.started_at
+                || attempt.deadline_at > run_deadline
+                || attempt.deadline_at - attempt.started_at > chrono::Duration::hours(2)
+            {
+                return Err(invalid(
+                    "invalid immutable attempt deadline or initial state",
+                ));
+            }
+            if state
+                .attempts
+                .iter()
+                .filter(|a| a.label == attempt.label)
+                .count()
+                >= 2
+            {
+                return Err(invalid("two-attempt hard retry budget exhausted"));
+            }
+            if state
+                .attempts
+                .iter()
+                .filter(|a| {
+                    matches!(
+                        a.outcome,
+                        AttemptOutcome::Reserved
+                            | AttemptOutcome::Running
+                            | AttemptOutcome::Unknown
+                    )
+                })
+                .count()
+                >= run.limits.max_concurrent_assignments as usize
+            {
+                return Err(invalid(
+                    "global execution capacity exhausted or unknown attempt needs reconciliation",
+                ));
+            }
+            state.attempts.push(attempt.clone());
+        }
+        Command::FinishAttempt {
+            attempt_id,
+            outcome,
+            receipt,
+            finished_at,
+        } => {
+            bounded(receipt, 2000, "attempt receipt")?;
+            if matches!(outcome, AttemptOutcome::Reserved | AttemptOutcome::Running) {
+                return Err(invalid("terminal outcome required"));
+            }
+            let a = state
+                .attempts
+                .iter_mut()
+                .find(|a| a.id == *attempt_id)
+                .ok_or(CoreError::NotFound)?;
+            if *finished_at < a.started_at
+                || *finished_at > Utc::now() + chrono::Duration::seconds(5)
+                || (*outcome == AttemptOutcome::Succeeded && *finished_at > a.deadline_at)
+            {
+                return Err(invalid(
+                    "terminal outcome violates immutable attempt deadline",
+                ));
+            }
+            if !matches!(
+                a.outcome,
+                AttemptOutcome::Reserved | AttemptOutcome::Running | AttemptOutcome::Unknown
+            ) {
+                if a.outcome == *outcome && a.receipt.as_ref() == Some(receipt) {
+                    return Ok(());
+                }
+                return Err(invalid("terminal attempt outcome is immutable"));
+            }
+            a.outcome = *outcome;
+            a.receipt = Some(receipt.clone());
+        }
+        Command::BindPrompt {
+            attempt_id,
+            manifest_hash,
+            prompt_hash,
+        }
+        | Command::ObserveLaunch {
+            attempt_id,
+            manifest_hash,
+            prompt_hash,
+            ..
+        } => {
+            let valid_hash = |h: &str| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit());
+            if !valid_hash(prompt_hash) {
+                return Err(invalid("invalid prompt hash"));
+            }
+            let attempt = state
+                .attempts
+                .iter()
+                .find(|a| a.id == *attempt_id)
+                .ok_or(CoreError::NotFound)?;
+            if !matches!(
+                attempt.outcome,
+                AttemptOutcome::Reserved | AttemptOutcome::Running | AttemptOutcome::Unknown
+            ) {
+                return Err(invalid("cannot change evidence of a terminal attempt"));
+            }
+            let current = state.current().revision;
+            let d = state
+                .deliveries
+                .iter_mut()
+                .find(|d| d.attempt_id == *attempt_id)
+                .ok_or(CoreError::NotFound)?;
+            if !d.stock
+                || d.spec_revision != current
+                || d.blocked
+                || d.manifest_hash != *manifest_hash
+            {
+                return Err(invalid("stale, legacy or blocked prompt evidence"));
+            }
+            match command {
+                Command::BindPrompt { .. } => {
+                    if d.prompt.as_ref().is_some_and(|p| p.hash != *prompt_hash)
+                        || d.startup_acknowledged
+                    {
+                        return Err(invalid(
+                            "prompt identity is immutable; legacy receipts cannot be reinterpreted",
+                        ));
+                    }
+                    d.prompt.get_or_insert(PromptEvidence {
+                        hash: prompt_hash.clone(),
+                        launch_log_hash: None,
+                    });
+                }
+                Command::ObserveLaunch { log_hash, .. } => {
+                    if !valid_hash(log_hash) {
+                        return Err(invalid("invalid launch log hash"));
+                    }
+                    let p = d
+                        .prompt
+                        .as_mut()
+                        .ok_or_else(|| invalid("bind prompt before observing launch"))?;
+                    if p.hash != *prompt_hash
+                        || p.launch_log_hash.as_ref().is_some_and(|h| h != log_hash)
+                    {
+                        return Err(invalid("launch evidence identity mismatch"));
+                    }
+                    p.launch_log_hash = Some(log_hash.clone());
+                }
+                _ => unreachable!(),
+            }
+        }
+        Command::Startup {
+            attempt_id,
+            manifest_hash,
+        } => {
+            let current = state.current().revision;
+            let d = state
+                .deliveries
+                .iter_mut()
+                .find(|d| d.attempt_id == *attempt_id)
+                .ok_or(CoreError::NotFound)?;
+            if d.stock
+                || d.spec_revision != current
+                || d.blocked
+                || d.manifest_hash != *manifest_hash
+            {
+                return Err(invalid(
+                    "stock delivery or stale/mismatched legacy startup receipt",
+                ));
+            }
+            d.startup_acknowledged = true;
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
+pub(super) fn validate_candidate(
+    db: &Database,
+    run: &Run,
+    task: Option<TaskId>,
+    commit: &CommitRef,
+) -> CoreResult<()> {
+    validate_commit(commit)?;
+    let (repository, _): (Repository, i64) = db
+        .load(EntityKind::Repository, &commit.repository_id.0.to_string())
+        .map_err(storage)?
+        .ok_or(CoreError::NotFound)?;
+    if repository.project_id != run.project_id {
+        return Err(CoreError::Forbidden);
+    }
+    if let Some(task) = task {
+        let (v, _): (Value, i64) = db
+            .load(EntityKind::Task, &task.0.to_string())
+            .map_err(storage)?
+            .ok_or(CoreError::NotFound)?;
+        let t = v.get("task").unwrap_or(&v);
+        let refs: Vec<CommitRef> =
+            serde_json::from_value(t["submitted_commits"].clone()).map_err(serialization)?;
+        if !refs.contains(commit) && !refs.is_empty() {
+            return Err(invalid("candidate is not captured for this task"));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn required_reviewers(db: &Database, project: ProjectId) -> CoreResult<usize> {
+    let (record, _): (Value, i64) = db
+        .load(EntityKind::Project, &project.0.to_string())
+        .map_err(storage)?
+        .ok_or(CoreError::NotFound)?;
+    let count = record
+        .pointer("/config/review_policy/min_independent_reviewers")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| invalid("project review policy is unavailable"))?;
+    usize::try_from(count.max(2))
+        .map_err(|_| invalid("project reviewer count exceeds supported bounds"))
+}
+
+pub(super) fn resolve_findings(
+    db: &Database,
+    run: &Run,
+    state: &mut SupervisionState,
+    resolution: &FindingResolution,
+    guards: &mut Vec<StatePrecondition>,
+) -> CoreResult<()> {
+    if let Some(prior) = state
+        .resolutions
+        .iter()
+        .find(|r| r.action_id == resolution.action_id && r.finding_ids == resolution.finding_ids)
+    {
+        if prior == resolution {
+            return Ok(());
+        }
+        return Err(invalid("finding resolution identity conflict"));
+    }
+    let action = state
+        .actions
+        .iter()
+        .find(|a| a.id == resolution.action_id && a.spec_revision == state.current().revision)
+        .ok_or(CoreError::NotFound)?;
+    let task = action
+        .task_id
+        .ok_or_else(|| invalid("correction lacks task scope"))?;
+    let before = action
+        .candidate
+        .as_ref()
+        .ok_or_else(|| invalid("correction lacks candidate"))?;
+    validate_candidate(db, run, Some(task), &resolution.candidate)?;
+    if before == &resolution.candidate {
+        return Err(invalid("correction needs a later candidate"));
+    }
+    let rounds: Page<ReviewRound> = db
+        .list_entities(
+            EntityKind::ReviewRound,
+            &EntityScope {
+                task_id: Some(task.0.to_string()),
+                run_id: Some(run.id.0.to_string()),
+                ..Default::default()
+            },
+            PageRequest {
+                limit: 500,
+                after: None,
+            },
+        )
+        .map_err(storage)?;
+    let latest = rounds
+        .items
+        .iter()
+        .max_by_key(|r| r.round)
+        .ok_or(CoreError::NotFound)?;
+    if !latest.commit_refs.contains(&resolution.candidate) {
+        return Err(invalid("resolution candidate is not the current round"));
+    }
+    let reviews: Page<Review> = db
+        .list_entities(
+            EntityKind::Review,
+            &EntityScope {
+                task_id: Some(task.0.to_string()),
+                run_id: Some(run.id.0.to_string()),
+                ..Default::default()
+            },
+            PageRequest {
+                limit: 500,
+                after: None,
+            },
+        )
+        .map_err(storage)?;
+    let all_ids: Vec<_> = action
+        .decision
+        .finding_groups
+        .iter()
+        .flat_map(|g| g.finding_ids.iter().copied())
+        .collect();
+    let ids = if resolution.finding_ids.is_empty() {
+        all_ids.clone()
+    } else {
+        resolution.finding_ids.clone()
+    };
+    let unique: std::collections::HashSet<_> = ids.iter().collect();
+    if ids.is_empty()
+        || unique.len() != ids.len()
+        || ids.iter().any(|id| !all_ids.contains(id))
+        || action.decision.finding_groups.iter().any(|g| {
+            g.finding_ids.iter().any(|id| ids.contains(id))
+                && !g.finding_ids.iter().all(|id| ids.contains(id))
+        })
+    {
+        return Err(invalid(
+            "resolution must cover complete scoped finding groups",
+        ));
+    }
+    let passes: std::collections::HashSet<_> = reviews
+        .items
+        .iter()
+        .filter(|r| {
+            r.round_id == latest.id
+                && r.unverified.is_empty()
+                && ids
+                    .iter()
+                    .all(|id| r.resolved_findings.iter().any(|a| a.finding_id == *id))
+        })
+        .map(|r| r.reviewer)
+        .collect();
+    if passes.len() < required_reviewers(db, run.project_id)? {
+        return Err(invalid("resolution needs the project-required independent explicit scoped reviewer assessments"));
+    }
+    let behavioral = action
+        .decision
+        .finding_groups
+        .iter()
+        .filter(|g| g.finding_ids.iter().any(|id| ids.contains(id)))
+        .any(|g| {
+            matches!(
+                g.classification,
+                FindingClass::ImplementationDefect | FindingClass::Duplicate
+            )
+        });
+    let approved_alternative = state.verification_alternatives.iter().find(|a| {
+        a.spec_revision == state.current().revision
+            && a.request.action_id == action.id
+            && a.request.candidate == resolution.candidate
+            && ids.iter().all(|id| a.request.finding_ids.contains(id))
+            && a.answer.as_ref().is_some_and(|a| a.approve)
+            && resolution.evidence_ids.contains(&a.request.id.to_string())
+    });
+    if let Some(alternative) = approved_alternative {
+        if digest(&retained(db, run, state, guards)?)? != alternative.evidence_version {
+            return Err(invalid(
+                "approved alternative evidence became stale; renewed approval required",
+            ));
+        }
+    }
+    if behavioral && approved_alternative.is_none() {
+        let before_plans: Vec<_> = state
+            .evidence
+            .iter()
+            .filter(|e| {
+                resolution.evidence_ids.contains(&e.id)
+                    && e.candidate == *before
+                    && e.purpose == CheckPurpose::RegressionBefore
+                    && e.exit_code != 0
+            })
+            .map(|e| e.regression_plan.as_ref())
+            .collect();
+        for (purpose, candidate, passing) in [
+            (CheckPurpose::RegressionBefore, before, false),
+            (CheckPurpose::RegressionAfter, &resolution.candidate, true),
+        ] {
+            if !state.evidence.iter().any(|e| {
+                e.spec_revision == state.current().revision
+                    && e.candidate == *candidate
+                    && e.purpose == purpose
+                    && !e.dirty
+                    && (e.exit_code == 0) == passing
+                    && resolution.evidence_ids.contains(&e.id)
+                    && ids.iter().all(|id| e.finding_ids.contains(id))
+                    && before_plans.contains(&e.regression_plan.as_ref())
+            }) {
+                return Err(invalid("behavioral resolution requires exact fail-before/pass-after controller evidence or a separately authorized verification alternative"));
+            }
+        }
+    }
+    state.resolutions.push(resolution.clone());
+    Ok(())
+}

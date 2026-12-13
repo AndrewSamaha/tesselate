@@ -782,6 +782,7 @@ impl TaskEngine {
         require_role(ctx, Role::Coder)?;
         let (mut run, run_revision) = self.load_task_run(request.task_id)?;
         self.ensure_run_active(ctx, &mut run, run_revision)?;
+        super::supervision::dispatch_guard(&self.db, run.id, Some(request.task_id))?;
         let (mut record, task_revision) = self.load_task(request.task_id)?;
         if record.task.status == TaskStatus::Assigned && record.task.owner == Some(ctx.actor_id()) {
             self.ensure_transition(
@@ -844,6 +845,7 @@ impl TaskEngine {
     ) -> CoreResult<Mutation<Task>> {
         let (mut run, run_revision) = self.load_task_run(task_id)?;
         self.ensure_run_active(ctx, &mut run, run_revision)?;
+        super::supervision::dispatch_guard(&self.db, run.id, Some(task_id))?;
         let (record, task_revision) = self.load_task(task_id)?;
         if record.waiting_on_dependencies {
             return Err(CoreError::Recoverable(
@@ -1480,6 +1482,9 @@ impl TaskEngine {
         }
         let (mut record, task_revision) = self.load_task(request.task_id)?;
         let (mut run, run_revision) = self.load_run(record.task.run_id)?;
+        if super::supervision::snapshot(&self.db, run.id)?.is_some_and(|(state,_)|!state.revisions.is_empty()) {
+            return Err(CoreError::Invalid("supervised budget changes require a separate exact policy-authorized preview; repair cannot reset pinned attempts or limits".into()));
+        }
         if record.task.run_id != request.run_id || run.id != request.run_id {
             return Err(CoreError::Invalid("task does not belong to this run".into()));
         }
@@ -1630,12 +1635,13 @@ impl TaskEngine {
             Some(LifecycleState::Run(RunStatus::Completed)),
             TransitionIdentity::RunCompletion,
         )?;
-        let (reviewed_commits, review_guards) = if let Some(selected) = selected {
+        let (reviewed_commits, mut review_guards) = if let Some(selected) = selected {
             let review_guards = self.reviews.ensure_task_complete(selected.id)?;
             (selected.submitted_commits, review_guards)
         } else {
             (self.reviews.reviewed_commits_for_run(run.id)?, Vec::new())
         };
+        if let Some(guard) = super::supervision::completion_guard(&self.db, run.id, &reviewed_commits)? { review_guards.push(guard); }
         run.reviewed_commits = reviewed_commits;
         run.outstanding_integration_steps = request.outstanding_integration_steps.clone();
         run.status = RunStatus::Completed;
@@ -2017,6 +2023,13 @@ impl TaskEngine {
         preconditions: Vec<StatePrecondition>,
         lease_check: Option<(TaskId, ActorId)>,
     ) -> CoreResult<Mutation<Task>> {
+        let mut preconditions = preconditions;
+        if matches!(operation, "tasks.assign" | "tasks.claim") {
+            if let Some(guard) = super::supervision::dispatch_guard(&self.db, task.run_id, Some(task.id))? {preconditions.push(guard);}
+        }
+        if operation == "tasks.submit" {
+            if let Some(guard) = super::supervision::submission_guard(&self.db, task.run_id, task.id, ctx.actor_id(), None)? { preconditions.push(guard); }
+        }
         match self.db.commit_mutation(MutationInput {
             context: ctx,
             operation,

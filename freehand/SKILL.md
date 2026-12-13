@@ -17,19 +17,59 @@ In these examples, `FEATURE` is the installed command prefix:
 @FEATURE_COMMAND@
 ```
 
-Append `templates`, `start`, `status`, `continue`, or `resume`. Pass a JSON object with `--request -` and a quoted heredoc, or `--request` and a private file. Without `repo`, the command uses the current Git repository. Begin with a clean checkout and choose a local base branch explicitly. For Bitwars, use synced `main` as the base, never as an integration destination, and don't start app/server/Redis in task worktrees.
+Append `templates`, `start`, `status`, `continue`, or `resume`. Pass a JSON object with `--request -` and a quoted heredoc, or `--request` and a private file. Without `repo`, the command uses the current Git repository. Begin with a clean checkout and choose a local base branch explicitly. For Bitwars, use synced `main` as the base, never as an integration destination, and don't start app/server/Redis in task worktrees (service-free checks such as vitest are allowed there).
 
-- `start`: `goal`, `acceptance_criteria`, `constraints`, `base_branch`, and `graph` (or an explicitly selected `template`). Include `validation_command` only when choosing or replacing the repository default. Optional `model` is a Freehand model ID. `accept_provisioning` pre-authorizes copying the configured Git-ignored files; `publish_branch` names the human-readable branch to publish to. The request is the approval — there is no separate start prompt. Do not pass credentials in requests.
+- `start`: `goal`, `acceptance_criteria`, `constraints`, `base_branch`, and `graph` (or an explicitly selected `template`). Include `validation_command` only when choosing or replacing the repository default. Optional `model` is a Freehand model ID. `accept_provisioning` pre-authorizes copying the configured Git-ignored files; `publish_branch` names the human-readable branch to publish to. The request is the approval — there is no separate start prompt. Optional `supervision: {enabled: true}` enables bounded reasoning checkpoints for this new graph and automatic detached launch through stock prompt/result interfaces; no custom harness protocol is required. Do not pass credentials in requests.
+- `resolve`: relay a recorded human answer with `run_id`, `checkpoint_id`, `spec_revision`, `evidence_version`, `choice`, and `human_source`. Requires the attached Driver. Show the whole pending packet and ask the person first; recommendations are not answers. Resume afterward for fresh reasoning.
 - `status`: optional `run_id` for a particular run's state, graph, results, waiting state, capabilities, publish status, and per-worker duration. With no ID it lists runs for the repository. Use the full run UUID in subsequent calls.
-- `continue`: `run_id` and either `batch` (append-only format-1 graph fragment) or `decision` (an offered node ID) and `reason` (why). Use this for driver-owned checkpoints, not human-owned choices. To finalize previously reviewed work, a batch can have `nodes: []` and `output`.
+- `continue`: `run_id` and either `batch` (append-only format-1 graph fragment) or `decision` (an offered node ID) and `reason` (why). Use this for driver-owned checkpoints, not human-owned choices. To finalize previously reviewed work, a batch can have `nodes: []` and `output`. This drives the run: see "Drive without blocking" below.
 - `resume`: `run_id` for a paused/interrupted run or a human checkpoint. If start reports interrupted setup without a run ID, resume from the same repository without an ID. Pass `retry: true` to rerun an interrupted integration validation; without it, resume refuses and names the flag. An accepted batch or driver choice is already saved; use `resume` instead of submitting it again.
-- `await`: `run_id`, optional `until` (a list of `needs-driver`, `needs-approval`, `needs-retry`, `finished`, `stopped`, `failed`), and `timeout_seconds`. It blocks until the run reaches one of those states, so a driver does not poll status or logs. Use this instead of sleeping after a batch or resume.
+- `await`: `run_id`, optional `until` (a list of `needs-driver`, `needs-approval`, `needs-retry`, `finished`, `stopped`, `failed`), and `timeout_seconds`. It blocks until the run reaches one of those states. Only use it inside a script that has nothing else to do; a person-facing driver stays responsive instead.
 - `publish`: `run_id` plus optional `branch`, `title`, `body`, `draft` (default true), and `accept`. Requires a completed, validated run. It pushes the validated SHA to the human-readable branch without checking it out. Without a remembered approval it returns `needs-approval`; rerun with `accept: true` after confirming, or use `approve-publish` with `accept: true`.
 - `approve-publish`: `run_id` and `accept`; records the human approval for the exact branch and SHA.
 - `reconcile`: `run_id` and optional `apply`. Reports or clears a stale error on a run with no live supervisor or worker. Inspect the error before applying.
-- `steer`: `run_id`, `worker` label, `kind` (`STOP_AND_REPORT`, `NARROW_SCOPE`, or `RETURN_VERDICT`), and optional `note`. Writes a durable control message; workers call the Tesselate worker tool to read it.
+- `steer`: `run_id`, `worker` label, `kind` (`STOP_AND_REPORT`, `NARROW_SCOPE`, or `RETURN_VERDICT`), and optional `note`. Queues an attempt-scoped control. In supervised stock runs, NARROW_SCOPE/RETURN_VERDICT report `queued` and are explicitly carried as guidance for the next invocation, not received by the current worker. They cannot amend acceptance or scope. STOP_AND_REPORT requests the owning runner to cancel its child, preserves partial work, and requires terminal reconciliation plus an attached Driver's explicit `retry: true` and `reason` before replacement. Unknown runner ownership reports `reconciliation-blocked`; never signal a bare PID. Legacy runs remain queued-only/delivery-blocked. Do not invent a message-reading tool, promise a graceful report after cancellation, or resume a live session concurrently.
 - `prune`: `run_id` for a finished run. Removes its Git worktrees, including detached reviewer and planning checkouts, while keeping logs, artifacts, and the branch.
 - `templates`: optional `reference` returns editable graph JSON. Include that graph in `start` if you customize it.
+
+## Drive without blocking
+
+For a new graph with `supervision.enabled: true`, `start` and subsequent
+`continue`/`resume` requests with the run ID detach automatically and return a
+launch receipt, private log, and durable receipt path. Launch is not completion;
+use bounded status snapshots. Do not launch another controller while the lock is
+held. Resolve a human checkpoint faithfully, then resume the same run.
+
+Legacy runs (and interrupted setup resumed without a run ID) still use the
+background workflow below. `start`, `continue`, and `resume` **run the workflow until it next needs a
+driver**, so they are long-lived: a round of coding plus review can take tens of
+minutes. Run them as a detached background job and leave the session free to
+talk with the person and act on other things:
+
+```sh
+nohup "$FEATURE" continue --request request.json > /tmp/tesselate-run.log 2>&1 &
+```
+
+- **Detach, always.** A foreground invocation dies with the shell or tool call
+  that started it, and the supervising process dies with it. Work already
+  committed by a worker stays on its branch, but the run does not record the
+  result, and resuming later repeats the capture step. Prefer `nohup` (or the
+  harness's own background-job facility) over `&` alone.
+- **Check with `status`, not with a wait.** Report progress from `status`
+  (`--watch` for a live view) whenever the person asks. `feature await` and
+  `sleep` are for unattended scripts; using them in an interactive session
+  makes the driver deaf for the whole round.
+- **One driver command at a time.** Starting a second `continue`/`resume` while
+  one is driving fails on the driver lock — that is expected, not an error to
+  work around.
+- **Concurrency is capped.** With the default `max_concurrent_assignments = 2`,
+  reviewers run one or two at a time, so a two-review gate legitimately sits at
+  "1/4 assignments resolved" for a while. That is progress, not a stall.
+- **Know what "stalled" looks like.** `status` reports a stale supervisor (no
+  heartbeat for 15s) or a worker whose process ended without a result. Inspect
+  the worker's log tail, then `reconcile` a record with no live supervisor or
+  `resume` to pick the committed work back up. Do not restart the run from
+  scratch; committed work is captured from the task branch.
 
 A normal start does not prompt: approve provisioning once per project, and the approval is remembered until the file list or contents change. `awaiting_input` now appears only for a deliberate decision, such as a human `choose` node or a conventional-commit waiver.
 

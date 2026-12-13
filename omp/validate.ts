@@ -1,0 +1,39 @@
+// Service-free acceptance gate. Run from any directory with: bun omp/validate.ts
+import { spawn } from "node:child_process";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+export const validationSteps = [
+  ["cargo", "build"],
+  ["cargo", "test"],
+  ["bun", "omp/run-tests.ts"],
+  ["node", "omp/commands.test.ts"],
+  ["node", "omp/tests/run-state.test.ts"],
+  ["node", "omp/tests/provisioning.test.ts"],
+] as const;
+export async function runValidation(
+  run: (command: readonly string[], index: number) => Promise<number>,
+): Promise<number> {
+  for (const [index, command] of validationSteps.entries()) {
+    const code = await run(command, index);
+    if (code !== 0) return code;
+  }
+  return 0;
+}
+export function runValidationStep(command:readonly string[],index:number,root:string):Promise<number> {
+  return new Promise(resolve => {
+    console.log(`\n> ${command.join(" ")}`);
+    const child = spawn(command[0], command.slice(1), {
+      cwd: root, stdio: "inherit", env: { ...process.env, ...(index === 1 ? { TMPDIR: "/tmp" } : {}) },
+    });
+    child.once("error", error => { console.error(error.message); resolve(127); });
+    child.once("close", (code, signal) => {
+      if (signal) console.error(`Validation child terminated by ${signal}`);
+      resolve(code ?? 1);
+    });
+  });
+}
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const root = dirname(dirname(fileURLToPath(import.meta.url)));
+  process.exitCode = await runValidation((command,index)=>runValidationStep(command,index,root));
+}

@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 pub const PROTOCOL_VERSION: u16 = 1;
 pub const TOOL_NAMESPACE: &str = "tesselate.v1";
 pub const TOOLS: &[&str] = &[
+    "tesselate.v1.supervision.snapshot",
+    "tesselate.v1.supervision.command",
     "tesselate.v1.runs.driver.attach",
     "tesselate.v1.runs.driver.detach",
     "tesselate.v1.runs.driver.decision",

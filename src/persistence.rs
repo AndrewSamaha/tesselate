@@ -16,7 +16,7 @@ use std::{
 use thiserror::Error;
 use uuid::Uuid;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 4;
 const MAX_PAGE_SIZE: u32 = 500;
 
 #[derive(Debug, Error)]
@@ -66,6 +66,8 @@ pub enum EntityKind {
     HumanRequest,
     GitOperation,
     Artifact,
+    Supervision,
+    ControllerRecord,
 }
 
 impl EntityKind {
@@ -90,6 +92,8 @@ impl EntityKind {
             Self::HumanRequest => "human_requests",
             Self::GitOperation => "git_operations",
             Self::Artifact => "artifact_refs",
+            Self::Supervision => "supervision",
+            Self::ControllerRecord => "controller_records",
         }
     }
 }
@@ -222,6 +226,10 @@ impl Database {
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
         })
+    }
+
+    pub fn latest_run_sequence(&self, run: RunId) -> Result<u64, PersistenceError> {
+        self.connection()?.query_row("SELECT COALESCE(MAX(sequence),0) FROM events WHERE run_id=?1", [run.0.to_string()], |row| row.get(0)).map_err(Into::into)
     }
 
     fn connection(&self) -> Result<MutexGuard<'_, Connection>, PersistenceError> {
@@ -747,6 +755,21 @@ fn migrate(connection: &Connection) -> Result<(), PersistenceError> {
         INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(2,CURRENT_TIMESTAMP);
         PRAGMA user_version=2;
         COMMIT;")?;
+    }
+    let current: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if current == 2 {
+        connection.execute_batch("BEGIN IMMEDIATE;
+        CREATE TABLE supervision(id TEXT PRIMARY KEY,project_id TEXT REFERENCES projects(id),run_id TEXT NOT NULL REFERENCES runs(id),task_id TEXT,owner_id TEXT,payload_json TEXT NOT NULL,revision INTEGER NOT NULL CHECK(revision>0));
+        INSERT INTO schema_migrations(version,applied_at) VALUES(3,CURRENT_TIMESTAMP);
+        PRAGMA user_version=3;
+        COMMIT;")?;
+    }
+    let current:i64=connection.pragma_query_value(None,"user_version",|row|row.get(0))?;
+    if current==3 {
+        connection.execute_batch("BEGIN IMMEDIATE;
+        CREATE TABLE controller_records(id TEXT PRIMARY KEY,project_id TEXT REFERENCES projects(id),run_id TEXT NOT NULL REFERENCES runs(id),task_id TEXT,owner_id TEXT,payload_json TEXT NOT NULL,revision INTEGER NOT NULL CHECK(revision>0));
+        INSERT INTO schema_migrations(version,applied_at) VALUES(4,CURRENT_TIMESTAMP);
+        PRAGMA user_version=4; COMMIT;")?;
     }
     Ok(())
 }

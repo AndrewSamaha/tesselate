@@ -195,13 +195,22 @@ impl ReviewCoordinator {
         }
         super::capabilities::require(ctx, "reviews.submit")?;
         require_role(ctx, Role::Reviewer)?;
-        if request.summary.trim().is_empty() || request.passed == !request.findings.is_empty() {
+        if request.summary.trim().is_empty() || request.unverified.len() > 100
+            || request.unverified.iter().any(|s| s.trim().is_empty() || s.len() > 2000)
+            || (request.unverified.is_empty() && request.passed == !request.findings.is_empty())
+            || (!request.unverified.is_empty() && request.passed) {
             return Err(CoreError::Invalid(
                 "review must be an explicit pass without findings or findings without a pass"
                     .into(),
             ));
         }
         let (round, round_revision) = self.load_round(request.round_id)?;
+        let mut assessed = HashSet::new();
+        if request.resolved_findings.len() > 100 || request.resolved_findings.iter().any(|a|
+            !round.previous_finding_ids.contains(&a.finding_id) || !assessed.insert(a.finding_id)
+            || a.reason.trim().is_empty() || a.reason.len() > 2000) {
+            return Err(CoreError::Invalid("resolved findings need unique prior-round IDs and explicit scoped reviewer assessments".into()));
+        }
         let (task_record, task_revision) = self.load_task(round.task_id)?;
         if task_record.task.status != TaskStatus::InReview
             || !same_refs(&task_record.task.submitted_commits, &round.commit_refs)
@@ -260,6 +269,8 @@ impl ReviewCoordinator {
             json!({"round_id":round.id,"passed":request.passed,"finding_count":request.findings.len()}),
         );
         let review = Review {
+            resolved_findings: request.resolved_findings.clone(),
+            unverified: request.unverified.clone(),
             id: ReviewId::new(),
             round_id: round.id,
             task_id: round.task_id,
@@ -304,11 +315,12 @@ impl ReviewCoordinator {
                 .map_err(storage_error)?,
             );
         }
-        let preconditions = vec![StatePrecondition {
+        let mut preconditions = vec![StatePrecondition {
             kind: EntityKind::Task,
             id: round.task_id.0.to_string(),
             expected_revision: task_revision,
         }];
+        if let Some(guard) = super::supervision::submission_guard(&self.db, run.id, round.task_id, ctx.actor_id(), Some(&round.commit_refs))? { preconditions.push(guard); }
         self.commit(
             ctx,
             OP,
@@ -404,7 +416,7 @@ impl ReviewCoordinator {
                 .iter()
                 .map(|d| &d.disposition)
                 .chain(request.dispositions.iter())
-                .any(|d| d.disposition == DispositionKind::Fixed);
+                .any(|d| matches!(d.disposition, DispositionKind::Fixed | DispositionKind::CorrectionRequired));
         let mut changes = Vec::new();
         let mut rounds_to_bump = HashMap::<ReviewRoundId, (ReviewRound, i64)>::new();
         for disposition in &request.dispositions {
@@ -555,7 +567,7 @@ impl ReviewCoordinator {
         let dispositions = self.dispositions_for_task(task_id)?;
         let fixed = dispositions
             .iter()
-            .filter(|record| record.disposition.disposition == DispositionKind::Fixed)
+            .filter(|record| matches!(record.disposition.disposition, DispositionKind::Fixed | DispositionKind::CorrectionRequired))
             .map(|record| record.disposition.finding_id)
             .collect::<HashSet<_>>();
         if !fixed.is_subset(&unique) {
@@ -739,6 +751,9 @@ impl ReviewCompletionGate for ReviewCoordinator {
             })?;
         let reviews = self.reviews_for_round(current.id)?;
         let authors = self.authors.authors(&task.submitted_commits)?;
+        if reviews.iter().any(|r| !r.unverified.is_empty()) {
+            return Err(CoreError::Recoverable("incomplete review is not a pass; preserve unverified evidence".into()));
+        }
         let reviewers = reviews
             .iter()
             .map(|review| review.reviewer)
@@ -766,7 +781,7 @@ impl ReviewCompletionGate for ReviewCoordinator {
             ));
         }
         for (finding_id, record) in &findings {
-            if dispositions[finding_id].disposition.disposition == DispositionKind::Fixed {
+            if matches!(dispositions[finding_id].disposition.disposition, DispositionKind::Fixed | DispositionKind::CorrectionRequired) {
                 let source_round = rounds
                     .iter()
                     .find(|round| round.id == record.round_id)

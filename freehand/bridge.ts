@@ -1,13 +1,14 @@
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync, renameSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { AwaitingInput, attachDriver, approvePublish, awaitRun, continueWorkflow, isRunId, publishRun, reconcileRun, repoFor,
-  pruneRun, resumeFeature, startFeature, steerRun, workflowRecord, workflowSettings, workflowStatus } from "./tesselate.ts";
+  pruneRun, specificationChange, reviseSupervisorQuestion, resolveSpecificationPreview, resolveSupervisor, resumeFeature, startFeature, steerRun, workflowRecord, workflowSettings, workflowStatus } from "./tesselate.ts";
 import type { Config, Spec, UIOps } from "./tesselate.ts";
 import { parseWorkflowGraph } from "./workflow.ts";
 import { ROLE_PRESETS } from "./roles.ts";
 
 const [action, configPath, stateDir, binary, requestPath, credentialFile] = process.argv.slice(2);
+let launchState="returned";
 let runId: string | undefined;
 let repo: string | undefined;
 const prompts: Array<{ id: string; kind: "text" | "select" | "confirm"; question: string; choices?: string[] }> = [];
@@ -23,6 +24,15 @@ function string(value: unknown, field: string, optional = false): string | undef
 }
 function print(value: unknown): void { process.stdout.write(`${JSON.stringify(value, null, 2)}\n`); }
 
+function launchObservation(status:string, error?:string) {
+  const path=process.env.TESSELATE_LAUNCH_RECEIPT;
+  if (!path) return;
+  const receipt=object(JSON.parse(readFileSync(path,"utf8")));
+  if (receipt.launch_id !== process.env.TESSELATE_LAUNCH_ID) throw new Error("Launch receipt identity mismatch");
+  const temporary=`${path}.${process.pid}.tmp`;
+  writeFileSync(temporary,JSON.stringify({...receipt,status,pid:process.pid,run_id:runId ?? receipt.run_id,updated_at:new Date().toISOString(),...(error?{error}: {})}),{mode:0o600,flag:"wx"});
+  renameSync(temporary,path);
+}
 async function main(): Promise<void> {
   if (process.env.TESSELATE_WORKER === "1") throw new Error("Workers must not drive Tesselate runs.");
   const config = { ...object(JSON.parse(readFileSync(configPath, "utf8"))), state_dir: stateDir, binary,
@@ -36,7 +46,11 @@ async function main(): Promise<void> {
   repo = await repoFor(string(request.repo, "repo", true) ?? process.cwd(), config);
   const allowed = {
     start: ["goal", "acceptance_criteria", "constraints", "base_branch", "validation_command", "graph", "template", "model",
-      "accept_provisioning", "publish_branch"],
+      "accept_provisioning", "publish_branch", "supervision", "independent_work", "predecessor_run_id"],
+    question:["run_id","checkpoint_id","question","human_source"],
+    amend:["alternative","batch","run_id","mode","specification","classification","preview_id","preview_hash"],
+    adopt:["batch","run_id","mode","specification","classification","preview_id","preview_hash"],
+    resolve: ["preview_id", "preview_hash", "approve", "run_id", "checkpoint_id", "spec_revision", "evidence_version", "choice", "human_source"],
     status: ["run_id"], templates: ["reference"], resume: ["run_id", "model", "retry", "reason"],
     attach: ["run_id", "reason"], detach: ["run_id", "reason"],
     continue: ["run_id", "batch", "decision", "reason"],
@@ -70,7 +84,7 @@ async function main(): Promise<void> {
     return answer;
   };
   const ui: UIOps = {
-    onRun(id) { runId = id; },
+    onRun(id) { runId = id; launchObservation("run-linked"); },
     async input(question) { return ask("text", question); },
     async select(question, choices) { return ask("select", question, choices); },
     async confirm(question) { return ask("confirm", question, ["yes", "no"]) === "yes"; },
@@ -80,7 +94,22 @@ async function main(): Promise<void> {
     const template = string(request.template, "template", true);
     if ((request.graph === undefined) === !template) throw new Error("Supply exactly one of graph or template.");
     const settings = workflowSettings(config, repo);
+    let supervision: Spec["supervision"];
+    if (request.supervision !== undefined) {
+      const value = object(request.supervision);
+      const allowed = ["enabled", "phase", "max_checkpoint_seconds", "max_review_seconds", "max_worker_seconds", "review_soft_seconds", "retrieval_limits"];
+      if (value.enabled !== true || Object.keys(value).some(k => !allowed.includes(k)) || (value.phase !== undefined && !["planning", "implementation"].includes(String(value.phase)))) throw new Error("Invalid explicit supervision opt-in.");
+      for (const k of allowed.slice(2).filter(k=>k!=="retrieval_limits")) if (value[k] !== undefined && (!Number.isInteger(value[k]) || Number(value[k]) < 1 || Number(value[k]) > 7200)) throw new Error(`Invalid finite ${k} budget.`);
+      if(value.retrieval_limits!==undefined) {
+        const limits=object(value.retrieval_limits);const ceilings={max_count:8,max_bytes:65536,max_seconds:30};
+        if(Object.keys(limits).sort().join(",")!=="max_bytes,max_count,max_seconds" || Object.entries(ceilings).some(([k,max])=>!Number.isInteger(limits[k]) || Number(limits[k])<1 || Number(limits[k])>max))throw new Error("Invalid bounded retrieval limits");
+      }
+      supervision = value as Spec["supervision"];
+    }
     const spec: Spec = {
+      ...(supervision ? { supervision } : {}),
+      ...(request.independent_work===true?{independent_work:true}:{}),
+      ...(request.predecessor_run_id?{predecessor_run_id:string(request.predecessor_run_id,"predecessor_run_id")!}:{}),
       goal: string(request.goal, "goal")!, acceptance_criteria: string(request.acceptance_criteria, "acceptance_criteria")!,
       constraints: request.constraints === "" || request.constraints === undefined ? "" : string(request.constraints, "constraints")!,
       base_branch: string(request.base_branch, "base_branch")!,
@@ -92,6 +121,24 @@ async function main(): Promise<void> {
     if (!("graph" in workflow) || !workflow.graph) throw new Error("Template did not resolve to a workflow graph.");
     const record = await startFeature(config, repo, spec, ui, model, { graph: workflow.graph, source: "source" in workflow ? workflow.source : undefined });
     runId = record.run_id;
+  } else if(action==="question") {
+    if(!id)throw new Error("A full run ID is required");runId=id;
+    await reviseSupervisorQuestion(config,workflowRecord(config,repo,id),{checkpoint_id:string(request.checkpoint_id,"checkpoint_id")!,question:object(request.question),human_source:string(request.human_source,"human_source")!});
+  } else if (action === "amend" || action === "adopt") {
+    if (!id || !["preview","apply"].includes(String(request.mode))) throw new Error("Supply run_id and mode preview/apply.");
+    runId = id;
+    print(await specificationChange(config, workflowRecord(config, repo, id), request as never, action === "adopt")); return;
+  } else if (action === "resolve" && request.preview_id) {
+    if (!id || typeof request.approve !== "boolean") throw new Error("Exact preview response requires run_id and boolean approve.");
+    runId = id;
+    await resolveSpecificationPreview(config, workflowRecord(config, repo, id), {preview_id:string(request.preview_id,"preview_id")!, preview_hash:string(request.preview_hash,"preview_hash")!,approve:request.approve,human_source:string(request.human_source,"human_source")!});
+  } else if (action === "resolve") {
+    if (!id || !Number.isInteger(request.spec_revision)) throw new Error("A full run ID and exact specification revision are required.");
+    runId = id;
+    await resolveSupervisor(config, workflowRecord(config, repo, id), {
+      checkpoint_id: string(request.checkpoint_id, "checkpoint_id")!, spec_revision: Number(request.spec_revision),
+      evidence_version: string(request.evidence_version, "evidence_version")!, choice: string(request.choice, "choice")!, human_source: string(request.human_source, "human_source")!,
+    });
   } else if (action === "resume") {
     if (id) runId = id;
     const record = await resumeFeature(config, repo, ui, id, model, request.retry === true, string(request.reason, "reason", true));
@@ -137,12 +184,16 @@ async function main(): Promise<void> {
     await continueWorkflow(config, workflowRecord(config, repo, id), ui,
       { batch: request.batch, decision: string(request.decision, "decision", true), reason: string(request.reason, "reason", true) });
   }
-  print(await workflowStatus(config, repo, runId));
+  const status=await workflowStatus(config, repo, runId);
+  launchState="state" in status?String(status.state):"returned";
+  print(status);
 }
 
-try { await main(); }
+try { await main(); launchObservation(launchState); }
 catch (error) {
-  if (error instanceof AwaitingInput && prompts.length) print({ status: "awaiting_input", repo, run_id: runId, prompts });
+  launchObservation(error instanceof AwaitingInput ? "waiting" : "failed", error instanceof Error ? error.message.replace(/\b(credential|token|secret)=[^\s]+/gi,"$1=[redacted]").slice(0,1200) : "Launch failed");
+  if (error instanceof AwaitingInput && !prompts.length) print({ status: "needs-approval", repo, run_id: runId, message: error.message });
+  else if (error instanceof AwaitingInput && prompts.length) print({ status: "awaiting_input", repo, run_id: runId, prompts });
   else {
     print({ status: "error", repo, run_id: runId, error: (error instanceof Error ? error.message : String(error))
       .replace(/\b(credential|token|secret)=[^\s]+/gi, "$1=[redacted]").slice(0, 2400) });

@@ -3,6 +3,10 @@
 Status: Draft 0.1  
 Date: 2026-11-22
 
+Related specification: [Reasoning Supervisor and Human Liaison](reasoning-supervisor-spec.md)
+separates human interaction, supervisory reasoning, and deterministic execution.
+The [initial opt-in implementation](reasoning-supervisor.md) documents supported behavior and remaining rollout boundaries.
+
 ## 1. Purpose
 
 Tesselate is a local coordination layer for coding agents. It exposes tools through the Model Context Protocol (MCP) to agent harnesses such as oh-my-pi, coordinates agents working across multiple on-machine Git repositories, and records how work and decisions unfolded. Its primary use case is a long-running workflow that completes without human intervention. Projects may also configure human decision and approval points.
