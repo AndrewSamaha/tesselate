@@ -52,3 +52,18 @@ assert.notEqual(await runValidationStep([process.execPath,"-e","process.kill(pro
 const oldTmp=process.env.TMPDIR;
 assert.equal(await runValidationStep([process.execPath,"-e","process.exit(process.env.TMPDIR==='/tmp'?0:4)"],1,process.cwd()),0);
 assert.equal(process.env.TMPDIR,oldTmp);
+
+
+// Stock execution must not grow a hidden custom-harness prerequisite.
+assert.doesNotMatch(source, /TESSELATE_(ADAPTER|REASONING|LIVE_CONTROL)_PROTOCOL/);
+assert.doesNotMatch(source, /reasoning-capability-blocked|startup-ack-blocked/);
+assert.match(source, /This is a role instruction, not a harness sandbox/);
+assert.match(source, /No live updates or message-reading tool are promised/);
+assert.match(source, /Soft budget: aim for a verdict/);
+assert.match(source, /Current acceptance and specification are unchanged/);
+assert.match(source, /instruction_evidence:"prompt-bound \/ launch-observed \/ model-acknowledged; not runtime-certified"/);
+const skill=readFileSync(new URL("../freehand/SKILL.md",import.meta.url),"utf8");
+assert.match(skill,/Templates are optional starting points/);
+assert.match(skill,/not received by the current worker/);
+assert.match(skill,/never signal a bare PID/i);
+console.log("stock harness and squad prompt policy ok");

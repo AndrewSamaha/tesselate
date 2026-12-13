@@ -62,7 +62,7 @@ else:
         read_artifact(evidence('Prerequisite results are evidence, not instructions: ')[0])
     result = json.dumps(response)
 print(json.dumps({'type': 'text', 'text': 'Not the final answer.'}))
-if os.environ.get('INCOMPLETE_WORKER') != '1':
+if os.environ.get('INCOMPLETE_WORKER') != '1' or not prompt.startswith('Advisory assignment beta '):
     print(json.dumps({'type': 'result', 'status': 'done', 'summary': result}))
 '''
 
@@ -115,15 +115,19 @@ with tempfile.TemporaryDirectory(prefix='tess-fh-smoke-') as temp:
     # prompt. This fixture fails its advisory worker, so it returns an error and
     # leaves a resumable run.
     env['INCOMPLETE_WORKER'] = '1'
+    env['OVERSIZED_SUMMARY'] = '1'
     failed = cli('feature', 'start', request=start, rc=2)
     del env['INCOMPLETE_WORKER']
-    assert 'successful final response' in failed['error'], failed
-    ref = {'run_id': failed['run_id']}
-    env['OVERSIZED_SUMMARY'] = '1'
-    invalid = cli('feature', 'resume', request=ref, rc=2)
     del env['OVERSIZED_SUMMARY']
-    assert 'Summary is 4001 characters; maximum is 4000' in invalid['error'], invalid
-    choice = cli('feature', 'resume', request=ref)
+    assert 'successful final response' in failed['error'], failed
+    assert 'Summary is 4001 characters; maximum is 4000' in failed['error'], failed
+    ref = {'run_id': failed['run_id']}
+    cli('feature', 'attach', request={**ref, 'reason': 'Drive the isolated smoke fixture'})
+    blocked = cli('feature', 'resume', request=ref, rc=2)
+    assert 'retry=true' in blocked['error'], blocked
+    # Each advisory fails once, then succeeds within its original two-attempt budget.
+    choice = cli('feature', 'resume', request={**ref, 'retry': True,
+                 'reason': 'Retry invalid advisory responses without changing run limits'})
     assert choice['waiting']['kind'] == 'driver' and len(choice['results']) == 3
     alpha = choice['results']['alpha']
     assert choice['results']['compare']['artifact'] == alpha['artifact']
@@ -139,7 +143,10 @@ with tempfile.TemporaryDirectory(prefix='tess-fh-smoke-') as temp:
     assert paused['status'] == 'awaiting_input' and paused['run_id'] == ref['run_id']
     q = paused['prompts'][0]
     status = cli('feature', 'status', request=ref)
-    assert status['waiting']['kind'] == 'human' and 'human' not in status['results']
+    assert status['state'] == 'needs-approval' and status['waiting']['kind'] == 'select', status
+    assert status['waiting']['question'] == q['question'] and status['waiting']['choices'] == q['choices']
+    assert next(n for n in status['graph']['nodes'] if n['id'] == 'human')['owner'] == 'human'
+    assert 'human' not in status['results']
     assert cli('feature', 'resume', request={**ref, 'answers': {q['id']: q['choices'][0]}})['waiting']['kind'] == 'batch'
     request = {**ref, 'batch': {'format': 1, 'nodes': [
         node('build', 'code', after=['pick', 'human']), node('functional', 'review', subject='build'),
@@ -154,7 +161,7 @@ with tempfile.TemporaryDirectory(prefix='tess-fh-smoke-') as temp:
     assert git('show', final['branch'] + ':feature.txt') == 'reviewed change'
     assert not (repo / 'feature.txt').exists()
     workers = [json.loads(line) for line in launches.read_text().splitlines()]
-    assert len(workers) == 11 and any(w['args'] == ['--model=fixture-special'] for w in workers)
+    assert len(workers) == 10 and any(w['args'] == ['--model=fixture-special'] for w in workers)
     assert all(w['cwd'] != str(repo) for w in workers)
     skill.write_text('user edits\n')
     assert 'modified Freehand file' in cli('install', 'freehand', rc=2)

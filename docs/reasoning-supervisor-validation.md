@@ -38,6 +38,15 @@ The final delivery report records the final gate exit and delivered SHA. A local
 pass is supporting evidence, not independent review or controller acceptance.
 Tesselate must run `bun omp/validate.ts` on the delivered integration SHA.
 
+## Historical Contract Notice
+
+The round-one results below concern the earlier custom-protocol implementation.
+Its stock-harness blockers were real at that time, but are not requirements on
+Freehand under the [revised target](reasoning-supervisor-spec.md). The
+[migration audit](reasoning-supervisor-migration.md) and current acceptance map
+separate retained history from stock-interface evidence. This document does not
+retroactively certify later changes or installed harnesses.
+
 ## Capability And Coverage Limits At Round 1
 
 - Offline `freehand --help` was inspected. It documents JSON execution/resume,

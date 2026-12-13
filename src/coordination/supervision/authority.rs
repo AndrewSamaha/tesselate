@@ -43,6 +43,7 @@ pub enum AttemptOutcome {
     Running,
     Succeeded,
     Failed,
+    Interrupted,
     TimedOut,
     Unknown,
 }
@@ -746,6 +747,77 @@ pub(super) fn apply(
             a.outcome = *outcome;
             a.receipt = Some(receipt.clone());
         }
+        Command::BindPrompt {
+            attempt_id,
+            manifest_hash,
+            prompt_hash,
+        }
+        | Command::ObserveLaunch {
+            attempt_id,
+            manifest_hash,
+            prompt_hash,
+            ..
+        } => {
+            let valid_hash = |h: &str| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit());
+            if !valid_hash(prompt_hash) {
+                return Err(invalid("invalid prompt hash"));
+            }
+            let attempt = state
+                .attempts
+                .iter()
+                .find(|a| a.id == *attempt_id)
+                .ok_or(CoreError::NotFound)?;
+            if !matches!(
+                attempt.outcome,
+                AttemptOutcome::Reserved | AttemptOutcome::Running | AttemptOutcome::Unknown
+            ) {
+                return Err(invalid("cannot change evidence of a terminal attempt"));
+            }
+            let current = state.current().revision;
+            let d = state
+                .deliveries
+                .iter_mut()
+                .find(|d| d.attempt_id == *attempt_id)
+                .ok_or(CoreError::NotFound)?;
+            if !d.stock
+                || d.spec_revision != current
+                || d.blocked
+                || d.manifest_hash != *manifest_hash
+            {
+                return Err(invalid("stale, legacy or blocked prompt evidence"));
+            }
+            match command {
+                Command::BindPrompt { .. } => {
+                    if d.prompt.as_ref().is_some_and(|p| p.hash != *prompt_hash)
+                        || d.startup_acknowledged
+                    {
+                        return Err(invalid(
+                            "prompt identity is immutable; legacy receipts cannot be reinterpreted",
+                        ));
+                    }
+                    d.prompt.get_or_insert(PromptEvidence {
+                        hash: prompt_hash.clone(),
+                        launch_log_hash: None,
+                    });
+                }
+                Command::ObserveLaunch { log_hash, .. } => {
+                    if !valid_hash(log_hash) {
+                        return Err(invalid("invalid launch log hash"));
+                    }
+                    let p = d
+                        .prompt
+                        .as_mut()
+                        .ok_or_else(|| invalid("bind prompt before observing launch"))?;
+                    if p.hash != *prompt_hash
+                        || p.launch_log_hash.as_ref().is_some_and(|h| h != log_hash)
+                    {
+                        return Err(invalid("launch evidence identity mismatch"));
+                    }
+                    p.launch_log_hash = Some(log_hash.clone());
+                }
+                _ => unreachable!(),
+            }
+        }
         Command::Startup {
             attempt_id,
             manifest_hash,
@@ -756,8 +828,14 @@ pub(super) fn apply(
                 .iter_mut()
                 .find(|d| d.attempt_id == *attempt_id)
                 .ok_or(CoreError::NotFound)?;
-            if d.spec_revision != current || d.blocked || d.manifest_hash != *manifest_hash {
-                return Err(invalid("stale or mismatched startup receipt"));
+            if d.stock
+                || d.spec_revision != current
+                || d.blocked
+                || d.manifest_hash != *manifest_hash
+            {
+                return Err(invalid(
+                    "stock delivery or stale/mismatched legacy startup receipt",
+                ));
             }
             d.startup_acknowledged = true;
         }

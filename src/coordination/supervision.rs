@@ -16,6 +16,10 @@ mod retrieval;
 pub use authority::*;
 pub use retrieval::*;
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 pub const MAX_PACKET_BYTES: usize = 32 * 1024;
 const MAX_STATE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -218,7 +222,14 @@ pub struct Instruction {
     pub acknowledged: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PromptEvidence {
+    pub hash: String,
+    pub launch_log_hash: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Delivery {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stock: bool,
     pub attempt_id: Uuid,
     pub task_id: TaskId,
     pub actor: ActorId,
@@ -233,6 +244,19 @@ pub struct Delivery {
     pub action_id: String,
     #[serde(default)]
     pub startup_acknowledged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<PromptEvidence>,
+}
+impl Delivery {
+    fn has_launch_evidence(&self) -> bool {
+        if self.stock {
+            self.prompt
+                .as_ref()
+                .is_some_and(|p| p.launch_log_hash.is_some())
+        } else {
+            self.startup_acknowledged
+        }
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Milestone {
@@ -386,6 +410,20 @@ pub enum Command {
         attempt_id: Uuid,
         manifest_hash: String,
     },
+    BindPrompt {
+        attempt_id: Uuid,
+        manifest_hash: String,
+        prompt_hash: String,
+    },
+    ObserveLaunch {
+        attempt_id: Uuid,
+        manifest_hash: String,
+        prompt_hash: String,
+        log_hash: String,
+    },
+    CarryForward {
+        instruction_id: Uuid,
+    },
     Startup {
         attempt_id: Uuid,
         manifest_hash: String,
@@ -435,6 +473,8 @@ pub enum Command {
         body: String,
     },
     Deliver {
+        #[serde(default, skip_serializing_if = "is_false")]
+        stock: bool,
         attempt_id: Uuid,
         task_id: TaskId,
         actor: ActorId,
@@ -1036,7 +1076,9 @@ pub fn execute(
         | Command::ApplyPreview { .. }
         | Command::ReserveAttempt { .. }
         | Command::FinishAttempt { .. }
-        | Command::Startup { .. } => {
+        | Command::Startup { .. }
+        | Command::BindPrompt { .. }
+        | Command::ObserveLaunch { .. } => {
             authority::apply(
                 db,
                 ctx,
@@ -1490,13 +1532,42 @@ pub fn execute(
                 acknowledged: false,
             };
             for d in &mut state.deliveries {
-                if d.task_id == *task_id && attempt_id.is_none_or(|a| a == d.attempt_id) {
+                if d.task_id == *task_id
+                    && attempt_id.is_none_or(|a| a == d.attempt_id)
+                    && (!d.stock || matches!(control, Control::StopAndReport))
+                {
                     d.blocked = true;
                 }
             }
             state.instructions.push(instruction);
         }
+        Command::CarryForward { instruction_id } => {
+            let source = state
+                .instructions
+                .iter()
+                .find(|i| i.id == *instruction_id)
+                .ok_or(CoreError::NotFound)?
+                .clone();
+            if source.spec_revision != state.current().revision
+                || !matches!(source.kind, Control::NarrowScope | Control::ReturnVerdict)
+            {
+                return Err(invalid(
+                    "only current advisory controls can be explicitly carried forward",
+                ));
+            }
+            state.instructions.push(Instruction {
+                id: Uuid::new_v4(),
+                task_id: source.task_id,
+                attempt_id: None,
+                spec_revision: source.spec_revision,
+                kind: Control::Guidance,
+                body: format!("Carry-forward of {}: {}", source.id, source.body),
+                hash: digest(&(source.id, &source.body))?,
+                acknowledged: false,
+            });
+        }
         Command::Deliver {
+            stock,
             attempt_id,
             task_id,
             actor,
@@ -1535,37 +1606,53 @@ pub fn execute(
                     "attempt already has an immutable delivery manifest",
                 ));
             }
-            let intent = state
-                .actions
-                .iter()
-                .rev()
-                .find(|a| {
-                    a.task_id == Some(*task_id)
-                        && a.spec_revision == state.current().revision
-                        && (actor_record.role != Role::Reviewer || a.candidate == *candidate)
-                        && matches!(
-                            a.decision.decision,
-                            Action::Continue {} | Action::Correct { .. }
-                        )
-                })
-                .ok_or_else(|| {
-                    invalid("dispatch requires an exact task/candidate action intent")
-                })?;
             dispatch_state_guard(&state, Some(*task_id), true)?;
             let task_revision = require_task(db, run.id, *task_id)?;
-            let allowance = if actor_record.role == Role::Coder {
-                2
+            let intent = state.actions.iter().rev().find(|a| {
+                a.task_id == Some(*task_id)
+                    && a.spec_revision == state.current().revision
+                    && (actor_record.role != Role::Reviewer || a.candidate == *candidate)
+                    && matches!(
+                        a.decision.decision,
+                        Action::Continue {} | Action::Correct { .. }
+                    )
+            });
+            let action_id = if actor_record.role == Role::Reviewer {
+                // Reviewing captured work is deterministic scheduling, not another model decision.
+                validate_candidate(db, &run, Some(*task_id), candidate.as_ref().unwrap())?;
+                let (value, _): (Value, i64) = db
+                    .load(EntityKind::Task, &task_id.0.to_string())
+                    .map_err(storage)?
+                    .ok_or(CoreError::NotFound)?;
+                let task: Task =
+                    serde_json::from_value(value.get("task").unwrap_or(&value).clone())
+                        .map_err(serialization)?;
+                if task.status != TaskStatus::InReview
+                    || !task.submitted_commits.contains(candidate.as_ref().unwrap())
+                {
+                    return Err(invalid(
+                        "review dispatch requires the current captured in-review candidate",
+                    ));
+                }
+                guards.push(StatePrecondition {
+                    kind: EntityKind::Task,
+                    id: task_id.0.to_string(),
+                    expected_revision: task_revision,
+                });
+                format!("review:{}:{}", task_id.0, digest(candidate)?)
             } else {
-                0
+                let intent = intent.ok_or_else(|| {
+                    invalid("dispatch requires an exact task/candidate action intent")
+                })?;
+                if !intent.task_revision.is_some_and(|revision| {
+                    task_revision >= revision && task_revision <= revision + 2
+                }) {
+                    return Err(invalid(
+                        "historical action intent cannot dispatch a later task/review round",
+                    ));
+                }
+                intent.id.clone()
             };
-            if !intent.task_revision.is_some_and(|revision| {
-                task_revision >= revision && task_revision <= revision + allowance
-            }) {
-                return Err(invalid(
-                    "historical action intent cannot dispatch a later task/review round",
-                ));
-            }
-            let action_id = intent.id.clone();
             let ids: Vec<Uuid> = state
                 .instructions
                 .iter()
@@ -1587,6 +1674,7 @@ pub fn execute(
                 actor_record.role,
             ))?;
             state.deliveries.push(Delivery {
+                stock: *stock,
                 attempt_id: *attempt_id,
                 task_id: *task_id,
                 actor: *actor,
@@ -1599,6 +1687,7 @@ pub fn execute(
                 blocked: false,
                 action_id,
                 startup_acknowledged: false,
+                prompt: None,
             });
         }
         Command::ControlReceipt {
@@ -1717,6 +1806,9 @@ pub fn execute(
         Command::Resolve { .. } | Command::ResolvePreview { .. } => Some("human-response-recorded"),
         Command::ReviseQuestion { .. } => Some("human-request-revised"),
         Command::Startup { .. } => Some("startup-acknowledged"),
+        Command::BindPrompt { .. } => Some("prompt-bound"),
+        Command::ObserveLaunch { .. } => Some("launch-observed"),
+        Command::CarryForward { .. } => Some("instruction-carried-forward"),
         Command::Queue { .. } => Some("instruction-queued"),
         Command::Evidence { .. } => Some("check-recorded"),
         Command::FinishAttempt { .. } => Some("attempt-finished"),
@@ -1916,7 +2008,7 @@ pub fn submission_guard(
             .candidate
             .as_ref()
             .is_some_and(|c| refs.contains(c))
-    }) || !delivery.startup_acknowledged
+    }) || !delivery.has_launch_evidence()
         || !delivery.acknowledged
         || delivery.blocked
         || delivery.spec_revision != state.current().revision
@@ -2026,7 +2118,7 @@ pub fn completion_guard(
             .filter(|d| {
                 d.task_id == task.id
                     && d.spec_revision == current
-                    && d.startup_acknowledged
+                    && d.has_launch_evidence()
                     && d.acknowledged
                     && !d.blocked
             })

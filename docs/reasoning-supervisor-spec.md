@@ -1,6 +1,6 @@
 # Reasoning Supervisor and Human Liaison
 
-Status: Approved target, revised for stock harnesses; implementation changes pending.
+Status: Approved target; stock-harness implementation behind explicit workflow opt-in.
 Implementation and remaining rollout boundaries: [usage guide](reasoning-supervisor.md).
 Date: 2026-12-12
 Related: [Product specification](spec.md), [shared contracts](contracts.md),
@@ -33,9 +33,11 @@ It does not replace the coordinator, change server-side authorization into
 prompt guidance, or weaken the independent-review gate.
 
 The stock-harness contract below supersedes the earlier requirement for custom
-confined-reasoning, startup-receipt, and live-control protocols. The current
-implementation still requires those protocols on supervised paths; documenting
-this revision does not remove those blockers or establish stock-harness support.
+confined-reasoning, startup-receipt, and live-control protocols. New execution uses
+stock prompt/result interfaces; historical receipts retain their original meaning.
+The [acceptance evidence](reasoning-supervisor-acceptance.md) and
+[migration audit](reasoning-supervisor-migration.md) distinguish tested controller
+behavior from installed-harness and model-quality evidence not yet collected.
 
 ## 2. Motivation and observed failures
 
@@ -635,9 +637,9 @@ runtime compatibility or model judgment quality.
 | Supervisor proposes a roster or ownership change | No silent graph mutation occurs; the change follows the authorized extension/amendment path and preserves history and budgets. |
 | Template or repository default changes before resume | Saved graph, selected revision, and decision owners remain pinned; changes require an explicit authorized operation. |
 
-These are acceptance requirements, not a claim that new dedicated tests have
-already been implemented. Existing custom-graph evidence may be reused only where
-its actual assertions establish the stated property.
+The acceptance map records implemented checks and remaining evidence limits.
+Existing custom-graph evidence may be reused only where its actual assertions
+establish the stated property; listing a scenario is not a test pass.
 
 ## 12. Delivery sequence and success measures
 

@@ -333,6 +333,7 @@ fn planning_does_not_authorize_coding() {
         .command_as(
             &f.ctx,
             Command::Deliver {
+                stock: false,
                 attempt_id: Uuid::new_v4(),
                 task_id: task,
                 actor: f.ctx.actor_id(),
@@ -359,6 +360,7 @@ fn instructions_are_attempt_scoped_and_acknowledgment_is_required() {
         body: "stop the old attempt".into(),
     });
     let s = f.command(Command::Deliver {
+        stock: false,
         attempt_id: new,
         task_id: task,
         actor: f.ctx.actor_id(),
@@ -417,6 +419,7 @@ fn queued_guidance_is_snapshotted_and_retains_its_hash() {
         body: "preserve cancellation behavior".into(),
     });
     let delivered = f.command(Command::Deliver {
+        stock: false,
         attempt_id: Uuid::new_v4(),
         task_id: task,
         actor: f.ctx.actor_id(),
@@ -733,6 +736,7 @@ fn unrelated_checkpoint_cannot_dispatch_another_task() {
         .command_as(
             &f.ctx,
             Command::Deliver {
+                stock: false,
                 attempt_id: Uuid::new_v4(),
                 task_id: other,
                 actor: f.ctx.actor_id(),
@@ -1139,4 +1143,227 @@ fn typed_controls_cannot_implicitly_carry_forward_to_future_attempts() {
         body: "Preserve the accepted requirement".into(),
     });
     assert_eq!(f.state().instructions.len(), 1);
+}
+
+#[test]
+fn stock_prompt_launch_and_model_ack_are_distinct_from_legacy_startup() {
+    let f = Fixture::new();
+    f.initialize(Phase::Implementation);
+    let task = f.task();
+    let checkpoint = f.checkpoint(Action::Continue {});
+    f.command(Command::Apply {
+        checkpoint_id: checkpoint.id,
+    });
+    let attempt = Uuid::new_v4();
+    let state = f.command(Command::Deliver {
+        stock: true,
+        attempt_id: attempt,
+        task_id: task,
+        actor: f.ctx.actor_id(),
+        candidate: None,
+    });
+    let manifest = state.deliveries[0].manifest_hash.clone();
+    let hash = "a".repeat(64);
+    assert!(f
+        .command_as(
+            &f.ctx,
+            Command::Startup {
+                attempt_id: attempt,
+                manifest_hash: manifest.clone()
+            }
+        )
+        .is_err());
+    assert!(f
+        .command_as(
+            &f.ctx,
+            Command::ObserveLaunch {
+                attempt_id: attempt,
+                manifest_hash: manifest.clone(),
+                prompt_hash: hash.clone(),
+                log_hash: "b".repeat(64)
+            }
+        )
+        .is_err());
+    f.command(Command::BindPrompt {
+        attempt_id: attempt,
+        manifest_hash: manifest.clone(),
+        prompt_hash: hash.clone(),
+    });
+    assert!(!f.state().deliveries[0].has_launch_evidence());
+    assert!(f
+        .command_as(
+            &f.ctx,
+            Command::BindPrompt {
+                attempt_id: attempt,
+                manifest_hash: manifest.clone(),
+                prompt_hash: "c".repeat(64)
+            }
+        )
+        .is_err());
+    assert!(f
+        .command_as(
+            &f.ctx,
+            Command::ObserveLaunch {
+                attempt_id: attempt,
+                manifest_hash: manifest.clone(),
+                prompt_hash: "c".repeat(64),
+                log_hash: "b".repeat(64)
+            }
+        )
+        .is_err());
+    f.command(Command::ObserveLaunch {
+        attempt_id: attempt,
+        manifest_hash: manifest.clone(),
+        prompt_hash: hash,
+        log_hash: "b".repeat(64),
+    });
+    f.command(Command::FinishAttempt {
+        attempt_id: attempt,
+        outcome: AttemptOutcome::Succeeded,
+        receipt: "verified stock terminal receipt".into(),
+        finished_at: Utc::now(),
+    });
+    assert!(
+        submission_guard(&f.db, f.run, task, f.ctx.actor_id(), None).is_err(),
+        "launch is not model acknowledgment"
+    );
+    assert!(f
+        .command_as(
+            &f.driver,
+            Command::Acknowledge {
+                attempt_id: attempt,
+                manifest_hash: manifest.clone()
+            }
+        )
+        .is_err());
+    f.command(Command::Acknowledge {
+        attempt_id: attempt,
+        manifest_hash: manifest,
+    });
+    let state = f.state();
+    assert!(!state.deliveries[0].startup_acknowledged);
+    assert!(state.deliveries[0].has_launch_evidence());
+    assert!(submission_guard(&f.db, f.run, task, f.ctx.actor_id(), None)
+        .unwrap()
+        .is_some());
+}
+
+#[test]
+fn stock_guidance_does_not_block_current_delivery_and_carry_forward_is_explicit() {
+    let f = Fixture::new();
+    f.initialize(Phase::Implementation);
+    let task = f.task();
+    let checkpoint = f.checkpoint(Action::Continue {});
+    f.command(Command::Apply {
+        checkpoint_id: checkpoint.id,
+    });
+    let attempt = Uuid::new_v4();
+    let state = f.command(Command::Deliver {
+        stock: true,
+        attempt_id: attempt,
+        task_id: task,
+        actor: f.ctx.actor_id(),
+        candidate: None,
+    });
+    let manifest = state.deliveries[0].manifest_hash.clone();
+    f.command(Command::BindPrompt {
+        attempt_id: attempt,
+        manifest_hash: manifest,
+        prompt_hash: "a".repeat(64),
+    });
+    let state = f.command(Command::Queue {
+        task_id: task,
+        attempt_id: Some(attempt),
+        control: Control::NarrowScope,
+        body: "Advisory focus, no acceptance change".into(),
+    });
+    assert!(!state.deliveries[0].blocked);
+    assert!(
+        state.deliveries[0].instruction_ids.is_empty(),
+        "frozen manifest is not rewritten"
+    );
+    let source = state.instructions[0].id;
+    let state = f.command(Command::CarryForward {
+        instruction_id: source,
+    });
+    assert_eq!(state.instructions[1].attempt_id, None);
+    assert!(matches!(state.instructions[1].kind, Control::Guidance));
+    assert!(state.instructions[1].body.contains(&source.to_string()));
+    let state = f.command(Command::Queue {
+        task_id: task,
+        attempt_id: Some(attempt),
+        control: Control::StopAndReport,
+        body: "Stop owned attempt".into(),
+    });
+    assert!(state.deliveries[0].blocked);
+    assert!(
+        f.command_as(
+            &f.ctx,
+            Command::CarryForward {
+                instruction_id: state.instructions[2].id
+            }
+        )
+        .is_err(),
+        "old stop cannot carry forward implicitly"
+    );
+}
+
+#[test]
+fn legacy_startup_evidence_is_preserved_not_reinterpreted_as_a_prompt_launch() {
+    let f = Fixture::new();
+    f.initialize(Phase::Implementation);
+    let task = f.task();
+    let checkpoint = f.checkpoint(Action::Continue {});
+    f.command(Command::Apply {
+        checkpoint_id: checkpoint.id,
+    });
+    let attempt = Uuid::new_v4();
+    let state = f.command(Command::Deliver {
+        stock: false,
+        attempt_id: attempt,
+        task_id: task,
+        actor: f.ctx.actor_id(),
+        candidate: None,
+    });
+    let manifest = state.deliveries[0].manifest_hash.clone();
+    f.command(Command::Startup {
+        attempt_id: attempt,
+        manifest_hash: manifest.clone(),
+    });
+    assert!(f
+        .command_as(
+            &f.ctx,
+            Command::BindPrompt {
+                attempt_id: attempt,
+                manifest_hash: manifest,
+                prompt_hash: "a".repeat(64)
+            }
+        )
+        .is_err());
+    let mut value = serde_json::to_value(&f.state().deliveries[0]).unwrap();
+    value.as_object_mut().unwrap().remove("prompt");
+    value.as_object_mut().unwrap().remove("stock");
+    let restored: Delivery = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(
+        serde_json::to_value(&restored).unwrap(),
+        value,
+        "legacy evidence serialization and digests remain stable"
+    );
+    let legacy_command = serde_json::to_value(Command::Deliver {
+        stock: false,
+        attempt_id: attempt,
+        task_id: task,
+        actor: f.ctx.actor_id(),
+        candidate: None,
+    })
+    .unwrap();
+    assert!(
+        legacy_command.get("stock").is_none(),
+        "legacy idempotency identity remains stable"
+    );
+    assert!(
+        restored.startup_acknowledged
+            && restored.prompt.is_none()
+            && restored.has_launch_evidence()
+    );
 }

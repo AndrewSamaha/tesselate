@@ -7,65 +7,45 @@ adopted. Provider token/cost/billing/usage metering is **out of scope**, not a
 pending deliverable. Existing provider-limit errors and credential protections
 are unchanged.
 
-## Revised Target And Implementation Gap
+## Stock-Harness Contract
 
-The approved target now requires **unmodified stock harnesses**. No Freehand
-changes, custom capability strings, confined-reasoning protocol, startup event,
-or live injection channel are prerequisites. Tesselate must use ordinary
-prompt/result interfaces, record prompt/launch/model-ack evidence separately,
-and deliver guidance at invocation boundaries. See specification sections 3.1,
-4.3, 6.3, 9, and 11.1 for execution, trust limits, role prompts, and acceptance.
+Supervision uses **unmodified stock harness interfaces**: launch a prompt,
+observe available events/process outcome, and collect a final result. No Freehand
+changes, custom help-output markers, confined-reasoning protocol, runtime startup
+event, or live injection channel are prerequisites. Deterministic fixtures use
+ordinary CLI-shaped fake OMP and Freehand processes, not paid model calls; they
+do not establish installed-runtime compatibility or model judgment quality.
 
-**This is a specification revision, not an implemented stock execution path.**
-The capability checks, startup-receipt gates, and custom-protocol tests described
-below remain current implementation behavior. They must change on Tesselate's
-side; do not modify Freehand or add fake protocol advertisements to bypass them.
-The commands below describe that existing path, not a stock-harness setup recipe.
+The Driver/Human Liaison designs the squad or explicitly selects a template.
+Templates and review-role presets are optional starting points, not mandatory
+rosters. The controller preserves the submitted graph, supported node kinds,
+review-policy minimums, decision owners, limits, and exact-SHA validation. It does
+not insert optional planners, UX workers, or comparison agents into custom graphs.
 
-The revised target retains controller authority, required independent reviews,
-exact-SHA validation, bounded attempts, and recovery. It replaces mandatory
-runtime receipts with honest prompt/launch/model-ack evidence, makes live steering
-optional, and requires cancellation/reconciliation when work must stop now.
-Same-user shell agents are not sandboxed by prompts or separate worktrees.
-
-## Current Capability Reality
-
-Do not enable supervision expecting a prompt to add capabilities to a harness.
-The installed stock Freehand help documents JSON execution and resume, but not a
-confined reasoning interface, startup receipts, or live injection. Stock OMP's
-read/grep/glob selection likewise does not confine retrieval to authorized IDs.
-Those adapters cannot currently complete a supervised rollout:
-
-| Capability | Implemented Controller Behavior | Stock Subprocess Availability |
+| Concern | Stock Behavior | Evidence / Limit |
 | --- | --- | --- |
-| Confined reasoning | Declarative proposals and bounded ID-based artifact lookup across process boundaries | `reasoning-capability-blocked`; a prompt is not tool confinement |
-| Startup acknowledgment | Exact attempt/manifest adapter event, observed before tool/result events; final acknowledgment separately required | `startup-ack-blocked`; no final-only fallback |
-| Live controls | Attempt/revision-scoped queue and receipt validation; result remains blocked without receipt | `delivery-blocked`; no invented message-reading tool |
-| Soft verdict request | Runner sends typed RETURN_VERDICT through a supported adapter channel; records acknowledgment or delivery block | No supported channel; hard deadlines and prompt tool-call guidance still apply |
-| Tool-call telemetry | Existing observed event counts and review guidance | Availability depends on event format; absence is not proof of zero work |
+| Reasoning | Ordinary prompt and structured proposal; controller validates scope, schema, authority, freshness and budgets | Prompt restrictions are not tool confinement. |
+| Assignment instructions | Freeze prompt/manifest/specification/attempt, observe launch, then require the matching model acknowledgment and successful terminal result | Prompt and launch are controller observations; acknowledgment is a model claim, not runtime certification or compliance. |
+| Later guidance | Queue NARROW_SCOPE or RETURN_VERDICT for a later invocation through an explicit carry-forward record | Current worker has not received it; advisory guidance does not invalidate current output. Acceptance changes still require an approved amendment. |
+| Urgent stop | STOP_AND_REPORT requests cancellation through the owning runner's attempt-scoped file | Runner stops its owned child group and records interruption; no graceful verdict is promised. Unknown ownership remains blocked. |
+| Review budgets | Initial prompt requests a bounded verdict and explicit unverified items; runner enforces hard deadline | No live reminder is invented. Timeout/incomplete is not a pass. |
+| Recovery | Reconcile exact terminal receipts and preserve work before a bounded replacement invocation | No concurrent session resume; current implementation uses fresh sessions, not live resume/injection. |
+| Legacy evidence | Retain old startup fields/events and receipt interpretation for historical attempts | Never translate an old startup receipt into new prompt/launch evidence or silently backfill a missing receipt. |
 
-A repository-owned adapter protocol is exercised by deterministic fake harnesses,
-not asserted to exist in installed runtimes. A supported adapter advertises the
-specific protocol in offline help, and must actually implement it:
-`TESSELATE_ADAPTER_PROTOCOL=1` for a startup event,
-`TESSELATE_REASONING_PROTOCOL=1` for confined declarative reasoning, and
-`TESSELATE_LIVE_CONTROL_PROTOCOL=1` for typed controls over its supported input
-channel. Advertising alone is not a receipt. Startup events bind the exact
-`TESSELATE_STARTUP_ATTEMPT` and `TESSELATE_STARTUP_MANIFEST`; the runner validates
-both. Controls require matching acknowledgment events. No controller credential
-is given to a model. This is not an unsupported launcher fallback or permission
-to modify another repository/installed harness.
+Same-user shell agents are cooperating local processes, not securely isolated
+from host files. Keep credentials out of prompts/environments and check read-only
+checkout state, but do not claim those precautions create a sandbox. A workload
+requiring enforced isolation needs an explicitly configured external boundary or
+must be refused. No controller credential is given to the model.
 
-These interfaces describe the superseded custom-protocol design. Their absence
-currently blocks the affected supervised implementation, but is no longer an
-external harness deliverable. The pending fix belongs in Tesselate's execution,
-delivery, and acceptance rules. Until implemented and verified, do not claim
-stock supervised support or bypass the checks by inventing receipts. Legacy,
-non-opted-in execution is not silently migrated.
+The [migration audit](reasoning-supervisor-migration.md) records keep/refactor/remove
+dispositions. Real stock-harness smoke execution and a controlled model-workload
+comparison require separate authorization and evidence; they are not claimed by
+the service-free tests.
 
 ## Start And Observe
 
-For a capable adapter, add this fragment to the approved graph start request:
+Add this fragment to the approved graph start request:
 
 ```json
 {
@@ -198,7 +178,8 @@ Liaison permissions do not include task/review/evidence mutations or completion.
   remain separate from a model's Ready recommendation.
 - Immutable manifests include current specification and queued instructions;
   live controls do not rewrite them. Old attempt controls do not control a retry.
-  A startup receipt, final receipt and implementation evidence are distinct facts.
+  A prompt binding, observed launch, model acknowledgment and implementation
+  evidence are distinct facts. Legacy startup receipts retain their old meaning.
 - One execution pool plus SQLite attempt reservations bounds coding, review,
   advisory and reasoning. Parent orchestration holds no slot while reviews run.
   Capacity waits are named in status (`capacity_waits`, reason
@@ -253,8 +234,8 @@ alternatives are described above; conservative revalidation and blocking unknown
 process state remain deliberate safety boundaries, not successful recoveries.
 External notification transports/dashboards are not added; durable status and
 milestone replay remain available without them. Provider metering is excluded,
-not deferred. Do not describe this delivery as full target support while these
-limits or the pending stock-harness implementation gap remain.
+not deferred. Do not describe service-free fixture success as proof of actual
+installed-harness compatibility, model quality, or a controlled performance win.
 
 ## Service-Free Verification
 
@@ -273,7 +254,9 @@ is failure. No provider call or shared application service is required.
 Fixtures use real coordinator/Git state and fake harnesses. They cover phase
 approval, decline/staleness, explicit adoption, serial/parallel exact-SHA review,
 duplicate/current-only correction with actual fail-before/pass-after evidence,
-missing/final-only receipt, bounded lookup, soft incomplete verdicts, hard timeout
+missing/mismatched model acknowledgment and bounded retry, stock final-only results,
+next-invocation guidance, owned cancellation, bounded lookup, soft incomplete
+verdicts, hard timeout
 replay, Driver authority, and detached duplicate-launch exclusion. Fresh-controller
 crash tests cover reservation, decision application, terminal receipt before
 acknowledgment, acknowledgment, review submission, finding disposition, validation

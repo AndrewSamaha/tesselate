@@ -15,6 +15,11 @@ delete process.env.TESSELATE_WORKER;
 
 const binary = join(dirname(fileURLToPath(import.meta.url)), "..", "target", "debug", "tesselate");
 const cases: Array<[string, () => Promise<void>]> = [
+  ["stock-unknown", () => runReasoningSmoke(binary,2,false,false,false,"stock-unknown")],
+  ["stock-guidance", () => runReasoningSmoke(binary,2,false,false,false,"stock-guidance")],
+  ["stock-cancel", () => runReasoningSmoke(binary,2,false,false,false,"stock-cancel")],
+  ["stock-squad", () => runReasoningSmoke(binary,2,false,false,false,"stock-squad")],
+  ["stock-mismatched-ack", () => runReasoningSmoke(binary,2,false,false,false,"stock-mismatched-ack")],
   ["reasoning-happy-path", () => runReasoningSmoke(binary,2,false,false,false,"happy-path")],
   ["reasoning-fixture-repair", () => runReasoningSmoke(binary,2,false,false,false,"fixture-repair")],
   ["reasoning-fixture-ambiguity", () => runReasoningSmoke(binary,2,false,false,false,"fixture-ambiguity")],

@@ -452,10 +452,12 @@ python3 freehand/smoke.py
 
 ## Reasoning Supervision (Opt-In)
 
-This currently requires a protocol-capable harness adapter. Stock Freehand/OMP
-lack the required startup/confined-reasoning protocol and fail closed; fake-adapter
-test success is not a claim of production harness support. See the guide before
-enabling it on a real run.
+Supervision uses stock harness prompt/result interfaces, without requiring
+Freehand changes, custom startup events, or confined-reasoning protocols. The
+Driver/Human Liaison designs the squad; examples and templates are optional,
+while review policy and validation remain mandatory. Service-free fixtures do
+not establish installed-harness compatibility or model judgment quality. See the
+guide for the execution contract, trust limits, and verification evidence.
 
 New explicit workflow graphs can enable checkpoint reasoning with
 `"supervision": {"enabled": true}` in the Freehand start request. SQLite stores
@@ -467,7 +469,9 @@ Opted-in Freehand start/continue/resume commands return detached launch receipts
 Independent reviewers share the run's global worker cap and can overlap when two
 slots are available. Human escalations appear in status and use `feature resolve`
 with the exact checkpoint/specification/evidence identity, followed by `resume`.
-Live steering is explicitly unavailable rather than falsely advertised as delivered.
+Live injection is unavailable: advisory controls are explicitly queued for the
+next invocation, while urgent stop asks the owning runner to cancel its child.
+Neither is falsely advertised as a delivered model instruction.
 
 See [the usage and rollout guide](docs/reasoning-supervisor.md) for requests,
 limits, verification, and intentionally unsupported rollout items. Legacy runs
@@ -480,8 +484,10 @@ without checking it out; `approve-publish` records the capability for that exact
 branch and SHA. `feature await` blocks until a run reaches `needs-driver`,
 `needs-approval`, `needs-retry`, `finished`, `stopped`, or `failed`.
 `feature reconcile` reports or clears a stale record left by a dead driver, and
-`feature steer` queues an attempt-scoped control; current subprocess adapters report
-`delivery-blocked` because live injection is unavailable. `feature prune`
+`feature steer` queues an attempt-scoped control. In supervised stock runs,
+NARROW_SCOPE/RETURN_VERDICT are carried as guidance to the next invocation;
+STOP_AND_REPORT requests owned-runner cancellation and preserves partial work.
+Legacy runs retain their queued-only `delivery-blocked` behavior. `feature prune`
 removes a finished run's worktrees while keeping logs, artifacts, and the branch.
 
 Review nodes accept `role_preset` (`api-seam-reviewer`,

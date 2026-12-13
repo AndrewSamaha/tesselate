@@ -1,20 +1,20 @@
 # Reasoning Supervisor Acceptance Evidence
 
-The approved target has been revised for unmodified stock harnesses. This map
-records **existing implementation evidence**, largely for the earlier custom
-adapter protocol; it is not proof of the revised stock execution contract.
-Provider-usage metering is explicitly excluded. Tests use local Git/coordinator
-fixtures and fake adapters; they make no paid model calls.
+The approved target uses unmodified stock harness interfaces. The fixtures below
+exercise ordinary prompt/result processes without custom protocol markers or
+startup events. They prove controller/Git behavior, not actual installed-harness
+compatibility, model judgment quality, or secure harness confinement.
+Provider-usage metering is explicitly excluded. No paid model calls are made.
 
-The pending stock-interface cases are listed separately below. Current blockers
-must be fixed in Tesselate, not by changing Freehand, fabricating startup
-receipts, or claiming that prompt restrictions confine an unrestricted harness.
+The [migration audit](reasoning-supervisor-migration.md) records each evaluated
+old-contract occurrence and its keep/refactor/remove disposition. Legacy startup
+receipts remain historical evidence, not a requirement for new stock attempts.
 
 Run `bun omp/validate.ts` for the complete sequential gate. Individual smoke
 scenarios use `bun omp/run-tests.ts <case>`; Rust authority tests live in
 `src/coordination/supervision/tests.rs`.
 
-| Scenario | Existing Executable Evidence | Boundary / Revised-Target Gap |
+| Scenario | Executable Evidence | Boundary |
 | --- | --- | --- |
 | Planning-only restrictions conflict with implementation | `reasoning-phase`; `implementation_constraints_must_retire_global_planning_restrictions` | Exact human-approved phase preview required; no guessed precedence. |
 | Faulty seed literal or fixture | `reasoning-fixture-repair`, `reasoning-fixture-ambiguity` | Accepted implementation and requirement stay unchanged; disputed intent waits for an exact human answer. This tests the controller flow, not model judgment quality. |
@@ -22,8 +22,8 @@ scenarios use `bun omp/run-tests.ts <case>`; Rust authority tests live in
 | A is fixed while a new B is found | `reasoning-cross-round`, `reasoning-two-corrections` | Explicit scoped reviewer assessments and action/finding-specific probes; third brief omits resolved A. Restart is included. |
 | Proposed product behavior needs human judgment | `reasoning-human`, `reasoning-fixture-ambiguity` | Attached Driver relays the answer; recommendation is not consent. |
 | Question changes before response | `revised_question_preserves_history_and_rejects_old_answer`; `declining_and_superseded_previews_never_authorize_amendment` | Immutable successor/request identity and exact preview approval. |
-| Guidance precedes a replacement worker | `queued_guidance_is_snapshotted_and_retains_its_hash`; `reasoning` | Existing snapshot/custom-protocol evidence only; actual next-invocation prompt plus model acknowledgment without a startup event still needs a dedicated test. |
-| Live reader/injection is unavailable | `reasoning-final-only`, `reasoning-missing-ack`; capability inspection | These test the old receipt rules, not the revised queued/not-received flow. No dedicated current test establishes non-wedging guidance delivery without live injection. |
+| Guidance precedes a replacement worker | `stock-guidance`; Rust snapshot/scoping tests | The actual later coder prompt includes queued guidance and its own manifest is acknowledged; the earlier reviewer did not receive it. |
+| Live reader/injection is unavailable | `stock-guidance`, `reasoning-final-only`, `reasoning-missing-ack` | Ordinary final results work without startup events; advisory guidance does not wedge current eligibility; model acknowledgment is still required. |
 | An old attempt's stop remains queued | `instructions_are_attempt_scoped_and_acknowledgment_is_required` | It cannot silently carry forward into a replacement attempt; typed controls without an explicit attempt are rejected. |
 | Two available review slots | `reasoning` | Distinct identities/checkouts, pinned candidate, observed overlap, global cap. |
 | One available review slot | `reasoning-serial` | Reviews serialize without holding a parent worker slot; explicit capacity wait/status and queue time are checked. |
@@ -35,34 +35,43 @@ scenarios use `bun omp/run-tests.ts <case>`; Rust authority tests live in
 | Oversized or hostile artifact | `reasoning-retrieval`; `retrieval_is_scoped_id_only_bounded_and_replay_safe`; packet/schema tests | ID-only typed blobs, manifest scope, count/byte/time limits, no arbitrary path API. No claim of external-harness confinement. |
 | Ready without required evidence | `stale_proposals_and_missing_validation_cannot_complete`; existing task/review/run gates | Exact delivered SHA, current specification, successful receipts and required independent reviews remain mandatory. |
 | Specification changes around running work | `reasoning-phase`, `reasoning-adopt`, `reasoning-adopt-verification`; `amendment_cannot_discard_a_live_validation_projection` | Quiescence and fresh evidence required; original verification, run clock, limits and commits are retained. |
-| Autonomous permitted success | `reasoning-happy-path` | One coder, no correction/escalation, passing exact-SHA validation, inert completed-run recovery. Fake capable adapter only. |
+| Autonomous permitted success | `reasoning-happy-path` | One coder, no correction/escalation, passing exact-SHA validation, inert completed-run recovery. Stock-shaped fake CLI only. |
 
-## Pending Stock-Harness Acceptance
+## Stock-Harness Acceptance
 
-Specification section 11.1 defines the revised pass conditions. No dedicated
-stock-contract coverage is claimed here; existing custom-protocol fixtures cannot
-be relabeled as passing them without corresponding implementation and assertions.
+Specification section 11.1 defines the pass conditions. These tests use revised
+implementation and assertions, not relabeled custom-protocol success.
 
-| Required Evidence | Status |
+| Required Evidence | Executable Evidence / Limit |
 | --- | --- |
-| Baseline runs without custom markers, startup events, or confinement protocol | Pending implementation and dedicated tests. |
-| Exact prompt/attempt/specification plus model acknowledgment, without invented runtime certification | Pending implementation and dedicated tests. |
-| Guidance appears in a later actual invocation prompt and is acknowledged there | Pending dedicated end-to-end prompt/delivery test. |
-| Unsupported live injection does not wedge an otherwise eligible current result | Pending implementation and dedicated test. |
-| Acceptance-changing instructions require approved amendment and fresh affected evidence | Existing amendment tests are relevant; stock-boundary combination pending. |
-| Owned-process cancellation preserves dirty work/logs and records interruption, not a verdict | Existing deadline tests are relevant; dedicated cancellation/reconciliation test pending. |
-| Active/unknown session cannot be resumed concurrently or overlap a replacement | Pending dedicated stock-session test. |
-| Missing/mismatched model acknowledgment has bounded ineligible-result recovery | Existing missing-ack tests use the old contract; revised recovery coverage pending. |
-| Unauthorized proposals fail without claiming harness confinement | Existing authority tests remain relevant; stock reasoning path pending. |
-| Initial scope/budget prompts work without a live reminder; timeout remains incomplete | Existing role/deadline tests remain relevant; combined stock-contract test pending. |
-| Routine scheduling avoids redundant model calls without skipping required gates | Pending dedicated call-count and completion-gate assertions. |
+| Baseline runs without custom markers, startup events, or confinement protocol | All revised reasoning fixtures; `reasoning-happy-path`, `reasoning-detached`, `reasoning-final-only`. |
+| Exact prompt/attempt/specification plus model acknowledgment, without invented runtime certification | `stock_prompt_launch_and_model_ack_are_distinct_from_legacy_startup`; happy-path and crash-delivery assertions. |
+| Guidance appears in a later actual invocation prompt and is acknowledged there | `stock-guidance` checks saved actual prompts, current-result eligibility, carry-forward event, and later acknowledgment. |
+| Unsupported live injection does not wedge an otherwise eligible current result | `stock-guidance`; `stock_guidance_does_not_block_current_delivery_and_carry_forward_is_explicit`. |
+| Acceptance-changing instructions require approved amendment and fresh affected evidence | `reasoning-phase`, `reasoning-adopt`, `reasoning-adopt-verification`; stale-preview and live-validation Rust tests. Guidance is advisory, not an amendment API. |
+| Owned-process cancellation preserves dirty work/logs and records interruption, not a verdict | `stock-cancel` checks partial file, exact cancellation receipt, interrupted result, and no replacement without explicit retry. |
+| Active/unknown session cannot overlap a replacement | `stock-unknown` removes a terminal receipt and checks repeated recovery cannot launch replacement. Runner uses fresh sessions only; session resume is not exposed. |
+| Missing/mismatched model acknowledgment has bounded ineligible-result recovery | `reasoning-missing-ack` rejects then reuses committed work on a second attempt; `stock-mismatched-ack` rejects wrong manifest; hard two-attempt ledger limit remains. |
+| Unauthorized proposals fail without claiming harness confinement | Existing authority schema/freshness/Driver tests now combined with ordinary CLI-shaped reasoning fixtures. No host-tool sandbox claim. |
+| Initial scope/budget prompts work without a live reminder; timeout remains incomplete | `reasoning-soft` checks prompt and absence of fake control receipt; `reasoning-timeout` checks late zero-exit remains timed out and cannot relaunch. |
+| Routine scheduling avoids redundant model calls without skipping required gates | `reasoning-happy-path` asserts no before-review or all-pass reconciliation checkpoint; `reasoning` retains finding reconciliation and exact-commit gates. |
 
-Role-prompt assertions and CLI-shaped fakes without custom protocol events belong
-in the service-free gate. Actual installed-harness compatibility requires separate
-integration evidence; any real model smoke run needs explicit authorization and
-is not part of the deterministic gate. The simple coder/required-review/validation
-baseline and controlled comparison are specified in section 12, not established
-by the old fixture timings.
+## Driver-Owned Squad Acceptance
+
+`stock-squad` verifies the exact supplied custom graph, absence of unrequested
+planning/UX/comparison roles, and graph preservation when repository defaults
+change before a completed-run resume. Existing `workflow` covers custom branches,
+combination, choice ownership, append-only batches and saved templates; parser
+and project-policy checks still reject insufficient reviews. Authority schema and
+amendment tests reject unauthorized changes; custom role labels grant no powers.
+These are complementary assertions, not proof every graph topology or every
+unfinished-run/default-change combination has a dedicated end-to-end test.
+
+Role-prompt assertions and CLI-shaped fakes belong in the service-free gate.
+Actual installed-harness compatibility requires separate integration evidence;
+any real model smoke run needs explicit authorization. A controlled comparison
+against the simple coder/required-review/validation baseline remains unmeasured;
+removing redundant model calls is not a claim of a measured production speedup.
 
 ## Additional Recovery And Authority Regressions
 
@@ -89,13 +98,11 @@ by the old fixture timings.
 
 ## Limits That Are Not Test Passes
 
-Stock Freehand/OMP do not implement the old repository adapter protocol for
-confined reasoning and startup receipts. The current supervised paths still fail
-closed on that protocol, but the approved target no longer requires it. Stock
-execution and revised prompt/launch/model-ack acceptance are pending Tesselate
-work, not external harness blockers. Fake protocol success does not establish
-stock-harness support. Live control receipts are meaningful only for an actual
-supported transport; no such transport is needed for next-invocation delivery.
+The new baseline requires no custom adapter protocol or runtime startup event.
+Ordinary fake CLI success does not establish actual installed-harness support.
+Historical startup fields/events remain for compatibility only. Same-user shell
+agents are not confined by prompts, hidden credential paths, or separate Git
+checkouts. An enforced-isolation requirement needs a real external boundary.
 
 Unknown process/receipt state remains blocked pending checked reconciliation;
 recovery never guesses success or signals a bare reused PID. Editorial amendments

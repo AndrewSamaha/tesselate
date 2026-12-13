@@ -93,6 +93,7 @@ enum OmpWorkerRole {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum OmpAttemptOutcome {
+    Interrupted,
     TimedOut,
     Unknown,
     Succeeded,
