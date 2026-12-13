@@ -498,11 +498,11 @@ impl Coordination for Application {
     fn supervision_snapshot(&self, ctx: &SessionContext, request: super::supervision::SnapshotRequest) -> CoreResult<Option<super::supervision::SupervisionState>> {
         self.sessions.context_guard(ctx)?;
         if !matches!(ctx.role(), Role::Supervisor | Role::Driver | Role::Cli) { return Err(CoreError::Forbidden); }
-        Ok(super::supervision::snapshot(&self.db, request.run_id)?.map(|(mut state, _)| {if ctx.role()!=Role::Supervisor {state.controller_record=None;}state}))
+        Ok(super::supervision::snapshot(&self.db, request.run_id)?.map(|(mut state, _)| {if ctx.role()!=Role::Supervisor {state.redact_controller_state();}state}))
     }
     fn supervision_command(&self, ctx: &SessionContext, request: super::supervision::CommandRequest, key: IdempotencyKey) -> CoreResult<Mutation<super::supervision::SupervisionState>> {
         let mut result=super::supervision::execute(&self.db, ctx, self.sessions.context_guard(ctx)?, request, key)?;
-        if ctx.role()!=Role::Supervisor {result.value.controller_record=None;}
+        if ctx.role()!=Role::Supervisor {result.value.redact_controller_state();}
         Ok(result)
     }
 

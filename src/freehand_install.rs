@@ -237,12 +237,14 @@ pub(in crate::cli) fn run(
             .map(|p| -> Result<Value, CliError> { Ok(serde_json::from_slice(&fs::read(p)?)?) })
             .transpose()?.unwrap_or_else(|| json!({}))
     } else { json!({}) };
-    let supervised = request_value["supervision"]["enabled"] == true || request_value["run_id"].as_str()
-        .filter(|id| Uuid::parse_str(id).is_ok()).is_some_and(|id| {
-            fs::read(state.join("omp-runs").join(id).join("record.json")).ok()
-                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                .is_some_and(|record| record["spec"]["supervision"]["enabled"] == true)
-        });
+    let authoritative_supervision = if let Some(id) = request_value["run_id"].as_str() {
+        let run = crate::core::RunId(crate::cli::parse_uuid("run_id", id)?);
+        let db = crate::persistence::Database::open(state.join("coordinator.sqlite3"))
+            .map_err(|e| CoreError::Internal(e.to_string()))?;
+        crate::coordination::supervision::snapshot(&db, run)?
+            .is_some_and(|(s, _)| !s.revisions.is_empty())
+    } else { false };
+    let supervised = authoritative_supervision || request_value["supervision"]["enabled"] == true;
     let mut cmd = Command::new("node");
     cmd.arg("--disable-warning=ExperimentalWarning")
         .arg(&paths[3])

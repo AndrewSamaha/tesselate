@@ -126,6 +126,24 @@ ordinary product preview. The existing approved verification command is retained
 The supervised repair path refuses resets/increases; separate policy authority
 is required, not a model recommendation or a new run ID.
 
+## Scoped Reproduction Alternatives
+
+If automation is genuinely infeasible, `feature amend` with `mode: "preview"`
+can present an `alternative` instead of a specification change. It names the
+correction `action_id`, complete scoped `finding_ids`, exact later `candidate`,
+`reproduction`, `infeasible_reason`, `before_observation`, `after_observation`,
+and recorded review/check `evidence_refs`. The controller returns the immutable
+request ID/hash and concrete approval/decline question.
+
+The attached Driver relays the person's exact `preview_id`, `preview_hash`,
+`approve`, and `human_source` through `feature resolve`. `feature amend` with
+`mode: "apply"` consumes that approved alternative; resume can reconcile an
+already approved alternative idempotently. Changing evidence requires renewed
+approval. A rejection never authorizes it. All covered groups resolve together,
+with explicit independent reviewer assessments still required. This operation
+cannot change acceptance, verification policy, budgets, graph or the original
+full validation command, and is not a generic policy-waiver mechanism.
+
 ## Human Questions
 
 Reasoning escalations persist the full question, concrete choices,
@@ -159,7 +177,10 @@ Liaison permissions do not include task/review/evidence mutations or completion.
   A startup receipt, final receipt and implementation evidence are distinct facts.
 - One execution pool plus SQLite attempt reservations bounds coding, review,
   advisory and reasoning. Parent orchestration holds no slot while reviews run.
-  Independent reviewers use distinct exact-SHA checkouts and identities. A
+  Capacity waits are named in status (`capacity_waits`, reason
+  `execution-capacity`), with cumulative `capacity_wait_ms` per worker. Queued work
+  is not reported as model activity. Independent reviewers use distinct exact-SHA
+  checkouts and identities. A
   durable incomplete review preserves unverified items and contributes no pass.
 - A separate runner owns its child process group and absolute deadline, including
   after controller death. Its private terminal receipt pins attempt and log hash.
@@ -167,11 +188,15 @@ Liaison permissions do not include task/review/evidence mutations or completion.
   signal an unverifiable PID or infer a successful exit from a final log.
 - Duplicate groups retain original finding/reviewer attribution. Correction
   briefs are reconstructed from durable current actions, not all historical
-  findings. Resolution requires a later candidate and fresh independent passes.
-  Behavioral fixes additionally require controller-recorded fail-before/pass-after
-  probes using the approved verification command. If that command cannot reproduce
-  the defect, resolution blocks for a real authorized verification alternative;
-  there is no automatic alternative/waiver editor.
+  findings. Resolution requires a later candidate and the project's required number of
+  explicit independent assessments for each resolved group. A may resolve while
+  unrelated B still rejects the current candidate; omission alone proves nothing.
+  Behavioral fixes require action/finding-specific fail-before/pass-after probes.
+  A newly committed regular test under `.tesselate-regressions/` can be recorded
+  using a `TESSELATE_REGRESSION` manifest with `action_id`, `path`, and its exact
+  `node <path>` or `bun <path>` command. The controller pins its payload/source,
+  runs that same test against rejected and revised implementations, and never
+  overwrites original source or weakens the full integration validation command.
 - Reasoning artifacts are immutable typed blobs admitted from controller-received
   advisory Markdown, not model-selected filesystem paths. Lookup enforces an
   8 KiB excerpt, eight reads, 64 KiB aggregate and a 30-second checkpoint clock,
@@ -181,8 +206,10 @@ Liaison permissions do not include task/review/evidence mutations or completion.
   exists. Oversized packets/specifications block without silently omitting facts.
 - Integration records an explicit delivered candidate. Readiness/completion still
   require that exact SHA, current-spec delivery, independent review and passing
-  controller validation. Validation has a process-group wall deadline and explicit
-  interrupted/failure retry. Worker check claims are not controller validation.
+  controller validation. Validation has a durable intent, independent deadline-owning
+  runner, exact terminal receipt, and explicit bounded interrupted/failure retry.
+  Amendments cannot discard live/ambiguous validation; an expired pre-spawn intent
+  cannot start a child. Worker check claims are not controller validation.
 
 ## Recovery Limits And Deferred Scope
 
@@ -196,10 +223,10 @@ not fabricated database facts.
 
 Retrieval budgets may be lowered per run with `supervision.retrieval_limits`
 (`max_count`, `max_bytes`, `max_seconds`), within ceilings of 8, 65536 and 30.
-They are pinned in each checkpoint and cannot refill on resume. No general
-policy-authorized verification-alternative editor, automatic
-editorial equivalence reuse, or generic unknown-process repair is provided. These
-are remaining repository rollout gaps, not installed-harness capability claims.
+They are pinned in each checkpoint and cannot refill on resume. No general policy/verification-command waiver, automatic editorial equivalence
+reuse, or generic unknown-process repair is provided. Scoped reproduction
+alternatives are described above; conservative revalidation and blocking unknown
+process state remain deliberate safety boundaries, not successful recoveries.
 External notification transports/dashboards are not added; durable status and
 milestone replay remain available without them. Provider metering is excluded,
 not deferred. Do not describe this delivery as full target support while these
@@ -228,3 +255,5 @@ crash tests cover reservation, decision application, terminal receipt before
 acknowledgment, acknowledgment, review submission, finding disposition, validation
 evidence and run completion, with a second recovery asserted inert. They are
 supporting evidence, not independent review or controller acceptance.
+
+See [the acceptance evidence map](reasoning-supervisor-acceptance.md) for scenario-by-scenario coverage and explicit capability limits.

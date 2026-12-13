@@ -275,6 +275,7 @@ impl Fixture {
             .submit_review(
                 &self.reviewer_contexts[reviewer_index],
                 SubmitReview {
+                    resolved_findings: vec![],
             unverified: vec![],
                     round_id: round,
                     passed: true,
@@ -473,6 +474,7 @@ fn self_review_and_missing_explicit_result_are_rejected() {
     let no_result = authors.submit_review(
         &fixture.reviewer_contexts[1],
         SubmitReview {
+                    resolved_findings: vec![],
             unverified: vec![],
             round_id: round.id,
             passed: false,
@@ -485,6 +487,7 @@ fn self_review_and_missing_explicit_result_are_rejected() {
     let self_review = authors.submit_review(
         &fixture.reviewer_contexts[0],
         SubmitReview {
+                    resolved_findings: vec![],
             unverified: vec![],
             round_id: round.id,
             passed: true,
@@ -537,6 +540,7 @@ fn completion_requires_minimum_reviewers_and_disposition_of_every_finding() {
         .submit_review(
             &fixture.reviewer_contexts[0],
             SubmitReview {
+                    resolved_findings: vec![],
             unverified: vec![],
                 round_id: round.id,
                 passed: false,
@@ -576,6 +580,7 @@ fn fixed_finding_requires_a_distinct_revision_round_and_pending_rounds_survive_r
         .submit_review(
             &fixture.reviewer_contexts[0],
             SubmitReview {
+                    resolved_findings: vec![],
             unverified: vec![],
                 round_id: round_one.id,
                 passed: false,
@@ -716,6 +721,7 @@ fn successful_completion_is_replayable_and_late_reviews_are_rejected() {
         reviews.submit_review(
             &fixture.reviewer_contexts[1],
             SubmitReview {
+                    resolved_findings: vec![],
             unverified: vec![],
                 round_id: round.id,
                 passed: true,
@@ -739,6 +745,7 @@ impl ReviewCompletionGate for RacingReviews {
         self.inner.submit_review(
             &self.ctx,
             SubmitReview {
+                    resolved_findings: vec![],
             unverified: vec![],
                 round_id: self.round_id,
                 passed: true,

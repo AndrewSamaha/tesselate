@@ -125,6 +125,8 @@ impl Fixture {
                             id: *attempt_id,
                             label: attempt_id.to_string(),
                             role: "coder".into(),
+                            task_id: None,
+                            recovery: None,
                             started_at: now,
                             deadline_at: now + chrono::Duration::seconds(30),
                             outcome: AttemptOutcome::Reserved,
@@ -621,11 +623,22 @@ fn phase_transition_requires_the_exact_human_approved_preview_and_preserves_limi
         f.db.load(EntityKind::Run, &f.run.0.to_string())
             .unwrap()
             .unwrap();
-    assert_eq!(before.0, after.0, "authorization cannot reset budgets or clock");
-    assert!(after.1>before.1,"authority change fences legacy in-flight mutations");
+    assert_eq!(
+        before.0, after.0,
+        "authorization cannot reset budgets or clock"
+    );
+    assert!(
+        after.1 > before.1,
+        "authority change fences legacy in-flight mutations"
+    );
 }
 impl Fixture {
     fn preview(&self, specification: Specification, adoption: bool) -> Preview {
+        if adoption {
+            self.command(Command::PinLegacySpecification {
+                specification: json!({"validation_command": specification.verification}),
+            });
+        }
         self.command(Command::Preview {id:Uuid::new_v4(),specification,classification:Amendment::ImplementationAuthorization,adoption,context:json!({"graph_hash":"immutable","reconciliation":"preserve all history; re-review affected tasks"})}).previews.last().unwrap().clone()
     }
 }
@@ -739,6 +752,8 @@ fn absolute_deadlines_capacity_and_terminal_timeout_survive_replay() {
         id: Uuid::new_v4(),
         label: "review-one".into(),
         role: "reviewer".into(),
+        task_id: None,
+        recovery: None,
         started_at: now,
         deadline_at: now + chrono::Duration::seconds(10),
         outcome: AttemptOutcome::Reserved,
@@ -931,10 +946,197 @@ fn an_unapplied_adoption_preview_does_not_activate_legacy_gates() {
     )
     .unwrap();
     let task = f.task();
-    assert!(dispatch_guard(&f.db, f.run).unwrap().is_some());
+    assert!(dispatch_guard(&f.db, f.run, Some(task)).unwrap().is_some());
     assert!(submission_guard(&f.db, f.run, task, f.ctx.actor_id(), None)
         .unwrap()
         .is_some());
     assert!(completion_guard(&f.db, f.run, &[]).unwrap().is_some());
     assert!(f.state().revisions.is_empty());
+}
+
+#[test]
+fn scoped_resolution_uses_the_registered_review_policy() {
+    let f = Fixture::new();
+    let (run, _): (Run, i64) =
+        f.db.load(EntityKind::Run, &f.run.0.to_string())
+            .unwrap()
+            .unwrap();
+    let (mut project, revision): (Value, i64) =
+        f.db.load(EntityKind::Project, &run.project_id.0.to_string())
+            .unwrap()
+            .unwrap();
+    assert!(
+        authority::required_reviewers(&f.db, run.project_id).is_err(),
+        "missing policy cannot imply permission"
+    );
+    project["config"] = json!({"review_policy":{"min_independent_reviewers":3}});
+    f.db.commit_mutation(MutationInput {
+        context: &f.ctx,
+        operation: "fixture.review-policy",
+        idempotency_key: &IdempotencyKey("three-reviewers".into()),
+        request: &(),
+        result: &(),
+        preconditions: vec![],
+        changes: vec![StateChange::update(
+            EntityKind::Project,
+            run.project_id.0.to_string(),
+            EntityScope::default(),
+            revision,
+            &project,
+        )
+        .unwrap()],
+        event: NewEvent::from_context(
+            &f.ctx,
+            "fixture",
+            EventScope {
+                project_id: Some(run.project_id),
+                run_id: Some(f.run),
+                task_id: None,
+            },
+            "fixture.review-policy",
+            json!({}),
+        ),
+    })
+    .unwrap();
+    assert_eq!(
+        authority::required_reviewers(&f.db, run.project_id).unwrap(),
+        3
+    );
+}
+
+#[test]
+fn amendment_cannot_discard_a_live_validation_projection() {
+    let f = Fixture::new();
+    f.initialize(Phase::Implementation);
+    let (run, _): (Run, i64) =
+        f.db.load(EntityKind::Run, &f.run.0.to_string())
+            .unwrap()
+            .unwrap();
+    let mut record = json!({"version":1,"run_id":f.run,"project_id":run.project_id,"validation_execution":{"id":"check-1","spawn_requested":true}});
+    f.command(Command::RecordProjection {
+        record: record.clone(),
+    });
+    let preview = || Command::Preview {
+        id: Uuid::new_v4(),
+        specification: spec(Phase::Implementation),
+        classification: Amendment::Editorial,
+        adoption: false,
+        context: json!({}),
+    };
+    let error = f.command_as(&f.driver, preview()).unwrap_err();
+    assert!(
+        matches!(error, CoreError::Invalid(ref reason) if reason.contains("validation execution"))
+    );
+    record["validation_execution"]["outcome"] = json!("succeeded");
+    record["validation_execution"]["terminal"] = json!({"id":"check-1","code":0});
+    f.command(Command::RecordProjection { record });
+    assert!(
+        f.command_as(&f.driver, preview()).is_ok(),
+        "verified terminal work can enter an explicit amendment preview"
+    );
+}
+
+#[test]
+fn composed_evidence_guards_preserve_every_revision_fence() {
+    let guard = StatePrecondition {
+        kind: EntityKind::Task,
+        id: "task".into(),
+        expected_revision: 2,
+    };
+    assert_eq!(
+        merge_guards(vec![guard.clone(), guard.clone()]).unwrap(),
+        vec![guard.clone()]
+    );
+    let changed = StatePrecondition {
+        expected_revision: 3,
+        ..guard.clone()
+    };
+    assert!(
+        matches!(
+            merge_guards(vec![guard, changed]),
+            Err(CoreError::Recoverable(_))
+        ),
+        "conflicting reads cannot be silently deduplicated"
+    );
+}
+
+#[test]
+fn public_status_keeps_attempt_facts_but_hides_private_recovery_context() {
+    let f = Fixture::new();
+    f.initialize(Phase::Implementation);
+    let mut state = f.command(Command::Preview {
+        id: Uuid::new_v4(),
+        specification: spec(Phase::Implementation),
+        classification: Amendment::Editorial,
+        adoption: false,
+        context: json!({}),
+    });
+    let now = Utc::now();
+    let attempt = ExecutionAttempt {
+        id: Uuid::new_v4(),
+        label: "reviewer".into(),
+        role: "reviewer".into(),
+        task_id: None,
+        recovery: Some(json!({"credential_file":"/private/worker.token"})),
+        started_at: now,
+        deadline_at: now + chrono::Duration::seconds(30),
+        outcome: AttemptOutcome::Reserved,
+        receipt: None,
+    };
+    let audit = audit_command(&Command::ReserveAttempt {
+        attempt: attempt.clone(),
+    })
+    .unwrap();
+    assert!(audit["attempt"].get("recovery").is_none());
+    assert_eq!(
+        audit["attempt"]["recovery_hash"],
+        json!(digest(&attempt.recovery).unwrap())
+    );
+    assert!(!serde_json::to_string(&audit).unwrap().contains("/private/"));
+    state.attempts.push(attempt.clone());
+    state.controller_record = Some(json!({"coder_credential_file":"/private/coder.token"}));
+    state.previews[0].retained["attempts"] = json!([attempt]);
+    state.redact_controller_state();
+    assert!(state.controller_record.is_none());
+    assert!(state.attempts[0].recovery.is_none());
+    assert_eq!(state.attempts[0].label, "reviewer");
+    assert_eq!(state.attempts[0].deadline_at, attempt.deadline_at);
+    assert!(state.previews[0].retained["attempts"][0]
+        .get("recovery")
+        .is_none());
+    assert!(!serde_json::to_string(&state).unwrap().contains("/private/"));
+}
+
+#[test]
+fn typed_controls_cannot_implicitly_carry_forward_to_future_attempts() {
+    let f = Fixture::new();
+    f.initialize(Phase::Implementation);
+    let task = f.task();
+    let version = f.state().version;
+    for control in [
+        Control::StopAndReport,
+        Control::NarrowScope,
+        Control::ReturnVerdict,
+    ] {
+        assert!(f
+            .command_as(
+                &f.ctx,
+                Command::Queue {
+                    task_id: task,
+                    attempt_id: None,
+                    control,
+                    body: "Future attempts must not inherit this control".into()
+                }
+            )
+            .is_err());
+    }
+    assert_eq!(f.state().version, version);
+    assert!(f.state().instructions.is_empty());
+    f.command(Command::Queue {
+        task_id: task,
+        attempt_id: None,
+        control: Control::Guidance,
+        body: "Preserve the accepted requirement".into(),
+    });
+    assert_eq!(f.state().instructions.len(), 1);
 }

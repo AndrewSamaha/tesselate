@@ -48,7 +48,7 @@ async function main(): Promise<void> {
     start: ["goal", "acceptance_criteria", "constraints", "base_branch", "validation_command", "graph", "template", "model",
       "accept_provisioning", "publish_branch", "supervision", "independent_work", "predecessor_run_id"],
     question:["run_id","checkpoint_id","question","human_source"],
-    amend:["batch","run_id","mode","specification","classification","preview_id","preview_hash"],
+    amend:["alternative","batch","run_id","mode","specification","classification","preview_id","preview_hash"],
     adopt:["batch","run_id","mode","specification","classification","preview_id","preview_hash"],
     resolve: ["preview_id", "preview_hash", "approve", "run_id", "checkpoint_id", "spec_revision", "evidence_version", "choice", "human_source"],
     status: ["run_id"], templates: ["reference"], resume: ["run_id", "model", "retry", "reason"],

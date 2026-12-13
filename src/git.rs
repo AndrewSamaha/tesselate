@@ -13,6 +13,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs,
@@ -38,12 +39,74 @@ pub struct GitWorkspaceManager {
     root: PathBuf,
 }
 
+struct WorkspaceCreationLock(fs::File);
+impl Drop for WorkspaceCreationLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            // A concurrently forked child may briefly retain this open description.
+            // Explicit unlock releases ownership when our mutation actually ends.
+            unsafe {
+                libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+    }
+}
+
 impl GitWorkspaceManager {
     /// `root` is a dedicated directory for F03-created worktrees. It is created if missing.
     pub fn new(db: Database, root: impl AsRef<Path>) -> CoreResult<Self> {
         fs::create_dir_all(root.as_ref()).map_err(io_error)?;
         let root = fs::canonicalize(root.as_ref()).map_err(io_error)?;
         Ok(Self { db, root })
+    }
+
+    fn lock_workspace_creation(
+        &self,
+        assignment: &str,
+        repository: RepositoryId,
+    ) -> CoreResult<WorkspaceCreationLock> {
+        #[cfg(unix)]
+        {
+            use std::os::{
+                fd::AsRawFd,
+                unix::fs::{OpenOptionsExt, PermissionsExt},
+            };
+            let directory = self.root.join(".creation-locks");
+            fs::create_dir_all(&directory).map_err(io_error)?;
+            let metadata = fs::symlink_metadata(&directory).map_err(io_error)?;
+            if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                return Err(CoreError::Invalid(
+                    "workspace lock directory must be a real directory".into(),
+                ));
+            }
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).map_err(io_error)?;
+            let name = format!(
+                "{:x}.lock",
+                Sha256::digest(format!("{assignment}:{}", repository.0))
+            );
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(directory.join(name))
+                .map_err(io_error)?;
+            // The descriptor owns the cross-process lock until reconciliation completes.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                return Err(CoreError::Recoverable("workspace creation is already being reconciled; retry after the current operation".into()));
+            }
+            Ok(WorkspaceCreationLock(file))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (assignment, repository);
+            Err(CoreError::Invalid(
+                "workspace mutation locking requires Unix".into(),
+            ))
+        }
     }
 
     /// Creates or reconciles the workspace for the task's current assignment and repository.
@@ -62,6 +125,8 @@ impl GitWorkspaceManager {
         }
         let (run, run_revision, assignment, assignment_revision) =
             self.authorized_assignment(ctx, request.task_id)?;
+        // SQLite intent ownership does not cover Git's partially created branch/path.
+        let _mutation_lock = self.lock_workspace_creation(&assignment.id, request.repository_id)?;
         let (repository, _) = self
             .db
             .load::<Repository>(EntityKind::Repository, &request.repository_id.0.to_string())
@@ -1240,12 +1305,18 @@ impl GitWorkspaceManager {
     }
 
     fn capture_ready(&self, path: &Path, observed: &ObservedGitState) -> CoreResult<bool> {
-        if observed.clean == Some(true) { return Ok(true); }
+        if observed.clean == Some(true) {
+            return Ok(true);
+        }
         let top = self.git_output(path, ["rev-parse", "--show-toplevel"])?;
-        if fs::canonicalize(String::from_utf8_lossy(&top.stdout).trim()).map_err(io_error)? != path {
+        if fs::canonicalize(String::from_utf8_lossy(&top.stdout).trim()).map_err(io_error)? != path
+        {
             return Ok(false);
         }
-        let status = self.git(path, ["status", "--porcelain=v1", "-z", "--untracked-files=all"])?;
+        let status = self.git(
+            path,
+            ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        )?;
         Ok(status.stdout.is_empty())
     }
 

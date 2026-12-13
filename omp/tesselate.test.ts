@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -129,7 +129,7 @@ const session=a[a.indexOf('--session-dir')+1];
 const slot=path.basename(session).match(/^session-candidate-([ab])-/)?.[1];
 const start=cp.execFileSync('git',['-C',cwd,'rev-parse','HEAD'],{encoding:'utf8'}).trim();
 const brief=prompt.split('\n').find(line=>line.startsWith('Agreed UX brief: '))?.slice('Agreed UX brief: '.length);
-fs.appendFileSync(path.join(process.env.FIXTURE_STATE,'worker-launches.jsonl'),JSON.stringify({role,cwd,slot,start,brief,readOnly:a.includes('--tools=read,grep,glob'),workerEnv:process.env.TESSELATE_WORKER,model:a[a.indexOf('--model')+1]})+'\n');
+fs.appendFileSync(path.join(process.env.FIXTURE_STATE,'worker-launches.jsonl'),JSON.stringify({role,cwd,slot,start,brief,readOnly:a.includes('--tools=read,grep,glob'),workerEnv:process.env.TESSELATE_WORKER,model:a[a.indexOf('--model')+1],correction:role==='coder'?prompt.split('Controller-approved current correction/clarification for this attempt (not evidence of completion): ')[1]?.split('\n')[0]:undefined})+'\n');
 const round = Number(prompt.match(/round (\d+)/)?.[1] ?? 1);
 const custom = process.env.FIXTURE_CUSTOM_WORKFLOW==='1';
 if(process.env.FIXTURE_SUPERVISION==='1') {
@@ -147,10 +147,10 @@ if(role==='supervisor') {
   const packet=JSON.parse(prompt.split('Current immutable specification and scoped evidence: ')[1].split('\n')[0]);
   if(process.env.FIXTURE_REASONING_RETRIEVAL==='1' && packet.evidence.artifact_manifest.length && !prompt.includes('Last bounded lookup')){console.log(JSON.stringify({retrieval_request:{artifact_id:packet.evidence.artifact_manifest[0].id,offset:0,length:8192}}));process.exit(0);}
   const findings=packet.evidence.reviews.flatMap(r=>r.findings);
-  const ask=process.env.FIXTURE_ESCALATE==='1' && packet.evidence.reason==='before-implementation' && !packet.evidence.prior_decisions.some(d=>d.human_answer);
+  const ask=(process.env.FIXTURE_ESCALATE==='1' && packet.evidence.reason==='before-implementation' || process.env.FIXTURE_FIXTURE_AMBIGUITY==='1' && packet.evidence.reason==='reviews-complete') && !packet.evidence.prior_decisions.some(d=>d.human_answer);
   const clarify=process.env.FIXTURE_CLARIFICATION==='1' && packet.evidence.reason==='before-implementation';
-  const decision=clarify?{action:'correct',goal:'Preserve the accepted README and implement only the acceptance artifact',required_checks:['Run the approved verification command; retain README unchanged']}:ask?{action:'escalate',question:{question:'Should selection behavior stay unchanged?',choices:['preserve','change'],recommendation:'preserve',rationale:'Product behavior must be decided by the human',blocked:'implementation'}}:packet.evidence.reason==='before-readiness'?{action:'ready'}:findings.length?{action:'correct',goal:'Include the accepted text without expanding scope',required_checks:['Verify the missing acceptance phrase before correction and its presence after correction']}:{action:'continue'};
-  process.stdout.write(JSON.stringify({checkpoint_id:packet.checkpoint_id,spec_revision:packet.spec_revision,evidence_version:packet.evidence_version,candidate:packet.candidate,decision,finding_groups:findings.length?[{requirement_id:'acceptance',finding_ids:findings.map(f=>f.id),classification:'implementation_defect',resolution:'correction-required',evidence_refs:[]}]:[],summary:'Scoped assessment of the supplied immutable specification.'})+'\n');
+  const decision=clarify?{action:'correct',goal:'Preserve the accepted README and implement only the acceptance artifact',required_checks:['Run the approved verification command; retain README unchanged']}:ask?{action:'escalate',question:{question:'Should selection behavior stay unchanged?',choices:['preserve','change'],recommendation:'preserve',rationale:'Product behavior must be decided by the human',blocked:'implementation'}}:packet.evidence.reason==='before-readiness'?{action:'ready'}:findings.length?{action:'correct',goal:process.env.FIXTURE_FIXTURE_REPAIR==='1'?'Repair the seed assertion to the accepted lowercase literal without changing behavior; requirement acceptance':'Include the accepted text without expanding scope',required_checks:['Verify the missing acceptance phrase before correction and its presence after correction']}:{action:'continue'};
+  process.stdout.write(JSON.stringify({checkpoint_id:packet.checkpoint_id,spec_revision:packet.spec_revision,evidence_version:packet.evidence_version,candidate:packet.candidate,decision,finding_groups:findings.length?(process.env.FIXTURE_MULTI_GROUP==='1'?findings.map(f=>({requirement_id:'acceptance',finding_ids:[f.id],classification:'implementation_defect',resolution:'correction-required',evidence_refs:[]})):[{requirement_id:'acceptance',finding_ids:findings.map(f=>f.id),classification:'implementation_defect',resolution:'correction-required',evidence_refs:[]}]):[],summary:'Scoped assessment of the supplied immutable specification.'})+'\n');
 } else if(role==='planner') {
   const proposal=prompt.match(/^Independent planner ([AB])/)[1];
   if(proposal==='B' && process.env.FIXTURE_BAD_PLANNER==='1') {
@@ -202,13 +202,33 @@ if(role==='supervisor') {
     throw Error('Implementer must see only the selected plan.');
   }
   const file = custom && prompt.includes('Your assignment (Notes implementer)') ? 'notes.txt' : 'feature.txt';
-  fs.writeFileSync(path.join(cwd,file),round===1?'implemented in task worktree\n':'feature.txt is committed (review correction)\n');
+  fs.writeFileSync(path.join(cwd,file),round===1?'implemented in task worktree\n':'feature.txt is committed (review correction)'+(round===2 && process.env.FIXTURE_MULTI_DEFECT==='1'?' BAD':'')+'\n');
   if(slot) fs.appendFileSync(path.join(cwd,'feature.txt'),'Candidate '+slot+'\n');
   if(slot==='a' && process.env.FIXTURE_REJECT_CANDIDATE_A==='1') {
     fs.appendFileSync(path.join(cwd,'README.md'),'Out-of-scope candidate change\n');
     cp.execFileSync('git',['-C',cwd,'add','README.md']);
   }
   if(round>=3 && process.env.FIXTURE_SUPERVISION==='1'){fs.writeFileSync(path.join(cwd,'regression.test.cjs'),"require('node:assert/strict').match(require('node:fs').readFileSync('feature.txt','utf8'),/feature.txt is committed/);\n");cp.execFileSync('git',['-C',cwd,'add','regression.test.cjs']);}
+  if(process.env.FIXTURE_NEW_REGRESSION==='1' && round>1) {
+    const brief=JSON.parse(prompt.split('Controller-approved current correction/clarification for this attempt (not evidence of completion): ')[1].split('\n')[0]);
+    fs.mkdirSync(path.join(cwd,'.tesselate-regressions'),{recursive:true});
+    for(const correction of brief.corrections) {
+      const pathName='.tesselate-regressions/'+correction.action_id.slice(0,12)+'.cjs';
+      const existing=cp.spawnSync('git',['-C',cwd,'cat-file','-e','HEAD:'+pathName]).status===0;
+      if(!existing){const isB=round===3 && !correction.finding_groups.some(g=>g.finding_ids.some(id=>(process.env.FIXTURE_HOLD_A==='1' ? (brief.corrections[0].finding_groups.flatMap(x=>x.finding_ids).includes(id)):false)));
+        const source=isB?"require('node:assert/strict').doesNotMatch(require('node:fs').readFileSync('feature.txt','utf8'),/BAD/);\n":"require('node:assert/strict').match(require('node:fs').readFileSync('feature.txt','utf8'),/feature.txt is committed/);\n";
+        fs.writeFileSync(path.join(cwd,pathName),source);cp.execFileSync('git',['-C',cwd,'add',pathName]);
+        console.log('TESSELATE_REGRESSION '+JSON.stringify({action_id:correction.action_id,path:pathName,command:'node '+pathName}));
+      }
+    }
+  }
+  if(process.env.FIXTURE_FIXTURE_REPAIR==='1' || process.env.FIXTURE_HAPPY_PATH==='1') {
+    fs.writeFileSync(path.join(cwd,file),'feature.txt is committed (review correction)\n');
+    if(round>1) {
+      fs.writeFileSync(path.join(cwd,'verify-feature.cjs'),"require('node:assert/strict').match(require('node:fs').readFileSync('feature.txt','utf8'),/feature.txt is committed/);\n");
+      cp.execFileSync('git',['-C',cwd,'add','verify-feature.cjs']);
+    }
+  }
   cp.execFileSync('git',['-C',cwd,'add',file]);
   if(process.env.FIXTURE_TRACK_IGNORED==='1') {
     fs.writeFileSync(path.join(cwd,'.env'),'worker-dummy-not-the-source-secret\n');
@@ -231,6 +251,15 @@ if(role==='supervisor') {
   const review = (!custom || process.env.FIXTURE_SUPERVISION_CORRECTION==='1') && slot!=='b' && round===1 && (prompt.startsWith('Independent reviewer 1') || process.env.FIXTURE_SUPERVISION==='1')
     ? {passed:false,summary:'Missing explicit acceptance text',findings:[{severity:'medium',location:'feature.txt:1',evidence:'Expected acceptance phrase absent',proposed_correction:'Include acceptance phrase'}]}
     : {passed:true,summary:'Reviewed committed change independently',findings:[]};
+  if(process.env.FIXTURE_FIXTURE_REPAIR==='1' && round===1) {
+    review.summary='Seed assertion contradicts the accepted literal';
+    for(const finding of review.findings) Object.assign(finding,{location:'verify-feature.cjs:1',evidence:'The accepted requirement uses lowercase feature.txt is committed; the seed asserts uppercase while the implementation already preserves the required literal',proposed_correction:'Correct only the seed literal and preserve the accepted implementation and coverage'});
+  }
+  if(process.env.FIXTURE_SUPERVISION==='1' && prompt.includes('Prior unresolved groups for explicit reconciliation: ')) {
+    const groups=JSON.parse(prompt.split('Prior unresolved groups for explicit reconciliation: ')[1].split('. Assess each prior finding')[0]);
+    if(!(process.env.FIXTURE_HOLD_A==='1' && round===2)) review.resolved_findings=groups.flatMap(g=>g.finding_ids.map(finding_id=>({finding_id,reason:'Independently checked corrected code and scoped regression on this SHA'})));
+  }
+  if(process.env.FIXTURE_MULTI_DEFECT==='1' && round===2){review.passed=false;review.summary='New uncovered defect B';review.findings=[{severity:'medium',location:'feature.txt:1',evidence:'BAD marker is forbidden',proposed_correction:'Remove BAD without regressing acceptance phrase'}];}
   process.stdout.write('Working...\n');
   process.stdout.write(JSON.stringify(review,null,round===1?2:undefined)+'\n');
   if(process.env.FIXTURE_TRAILING_REVIEW==='1') process.stdout.write('Unexpected trailing output\n');
@@ -382,6 +411,7 @@ export async function runSmoke(trackIgnored = false, trailingReview = false, ret
     assert.ok(existsSync(join(state_dir, "omp-runs", "intents")), interrupted.content[0].text);
     assert.equal(readdirSync(join(state_dir, "omp-runs", "intents")).length, 1);
     delete process.env.FIXTURE_FAIL_AFTER_RUN_CREATE;
+    assert.match(interrupted.content[0].text, /exited 79/, "the simulated post-commit crash, not an unrelated error, must pause setup");
     const interruptedRun = JSON.parse(readFileSync(join(state_dir, "fixture-db.json"), "utf8")).run.id;
     const workerLog = join(state_dir, "worker-launches.jsonl");
     const readLaunches = () => readFileSync(workerLog, "utf8").trim().split("\n").map(line => JSON.parse(line));
@@ -904,11 +934,12 @@ export async function runWorkflowSmoke(binary: string): Promise<void> {
   }
 }
 
-export async function runReasoningSmoke(binary: string, capacity = 2, missingAck = false, detached = false, escalate = false, transition?: "phase" | "adopt" | "timeout" | "final-only" | "retrieval" | "soft" | "crash-ack" | "crash-apply" | "crash-review" | "crash-reserve" | "crash-final-ack" | "crash-disposition" | "crash-validation" | "crash-complete" | "clarification" | "adopt-decline"): Promise<void> {
+export async function runReasoningSmoke(binary: string, capacity = 2, missingAck = false, detached = false, escalate = false, transition?: "phase" | "adopt" | "timeout" | "final-only" | "retrieval" | "soft" | "crash-ack" | "crash-apply" | "crash-review" | "crash-reserve" | "crash-final-ack" | "crash-disposition" | "crash-validation" | "crash-complete" | "clarification" | "adopt-decline" | "adopt-verification" | "global-stop" | "crash-reservation-commit" | "crash-terminal-projection" | "new-regression" | "cross-round" | "two-corrections" | "alternative" | "crash-validation-live" | "crash-terminal-failure" | "review-policy" | "alternative-groups" | "crash-validation-reservation" | "launcher-recovery" | "public-status" | "fixture-repair" | "fixture-ambiguity" | "happy-path"): Promise<void> {
   binary = resolve(binary);
   const root = realpathSync(mkdtempSync(join(tmpdir(), "tesselate-reasoning-")));
   const repo = join(root, "sample"), state_dir = join(root, "state"), bin = join(root, "bin");
-  const env = { TESSELATE_WORKER:"0", PATH: `${bin}:${process.env.PATH}`, TESSELATE_WORKSPACE_ROOT: root, FIXTURE_STATE: state_dir, FIXTURE_CUSTOM_WORKFLOW: "1", FIXTURE_SUPERVISION: "1", FIXTURE_SUPERVISION_CORRECTION: "1", FIXTURE_MISSING_ACK: missingAck ? "1" : "0", FIXTURE_CLARIFICATION:transition==="clarification"?"1":"0", FIXTURE_SOFT:transition==="soft"?"1":"0", FIXTURE_REASONING_RETRIEVAL:transition==="retrieval"?"1":"0", FIXTURE_FINAL_ONLY:transition==="final-only"?"1":"0", FIXTURE_TIMEOUT:transition==="timeout"?"1":"0", FIXTURE_ESCALATE: escalate ? "1" : "0", ...(detached ? { FREEHAND_HOME: join(root, "freehand-home") } : {}) };
+  const reviewerMinimum = transition === "review-policy" ? 3 : 2;
+  const env = { FIXTURE_HAPPY_PATH: transition === "happy-path" ? "1" : "0", FIXTURE_FIXTURE_REPAIR: ["fixture-repair","fixture-ambiguity"].includes(transition!) ? "1" : "0", FIXTURE_FIXTURE_AMBIGUITY: transition === "fixture-ambiguity" ? "1" : "0", FIXTURE_MULTI_GROUP: transition === "alternative-groups" ? "1" : "0", TESSELATE_WORKER:"0", PATH: `${bin}:${process.env.PATH}`, TESSELATE_WORKSPACE_ROOT: root, FIXTURE_STATE: state_dir, FIXTURE_CUSTOM_WORKFLOW: "1", FIXTURE_SUPERVISION: "1", FIXTURE_SUPERVISION_CORRECTION: transition === "happy-path" ? "0" : "1", FIXTURE_MISSING_ACK: missingAck ? "1" : "0", FIXTURE_VALIDATION_STALL:transition==="crash-validation-live"?"1":"0", FIXTURE_RETRY_REVIEW:transition==="crash-terminal-failure"?"1":"0", FIXTURE_NEW_REGRESSION:["new-regression","cross-round","two-corrections"].includes(transition!)?"1":"0", FIXTURE_MULTI_DEFECT:["cross-round","two-corrections"].includes(transition!)?"1":"0", FIXTURE_HOLD_A:transition==="two-corrections"?"1":"0", FIXTURE_CLARIFICATION:transition==="clarification"?"1":"0", FIXTURE_SOFT:transition==="soft"?"1":"0", FIXTURE_REASONING_RETRIEVAL:transition==="retrieval"?"1":"0", FIXTURE_FINAL_ONLY:transition==="final-only"?"1":"0", FIXTURE_TIMEOUT:transition==="timeout"?"1":"0", FIXTURE_ESCALATE: escalate ? "1" : "0", ...(detached ? { FREEHAND_HOME: join(root, "freehand-home") } : {}) };
   const previous = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
   Object.assign(process.env, env);
   try {
@@ -916,7 +947,18 @@ export async function runReasoningSmoke(binary: string, capacity = 2, missingAck
     writeFileSync(join(bin, "omp"), fakeOmp, { mode: 0o755 });
     execFileSync("git", ["init", "-q", "-b", "main", repo]);
     writeFileSync(join(repo, "README.md"), "Original\n");
-    writeFileSync(join(repo,"verify-feature.cjs"),"require('node:assert/strict').match(require('node:fs').readFileSync('feature.txt','utf8'),/feature.txt is committed/);\n");
+    writeFileSync(join(repo,"verify-feature.cjs"),["new-regression","cross-round","two-corrections","alternative","alternative-groups"].includes(transition!)?"require('node:fs').readFileSync('feature.txt','utf8');\n":"require('node:assert/strict').match(require('node:fs').readFileSync('feature.txt','utf8'),/feature.txt is committed/);\n");
+    if (["fixture-repair","fixture-ambiguity"].includes(transition!)) writeFileSync(join(repo,"verify-feature.cjs"),"require('node:assert/strict').match(require('node:fs').readFileSync('feature.txt','utf8'),/FEATURE.TXT IS COMMITTED/);\n");
+    if(["crash-validation-live","crash-validation-reservation"].includes(transition!)) {
+      writeFileSync(join(repo,"verify-feature.cjs"),readFileSync(join(repo,"verify-feature.cjs"),"utf8")+`
+if(require('node:path').basename(process.cwd())==='integration') {
+ const fs=require('node:fs'),path=require('node:path'),events=path.join(process.env.FIXTURE_STATE,'validation-events.jsonl');
+ fs.appendFileSync(events,JSON.stringify({kind:'start',pid:process.pid,at:Date.now()})+'\\n');
+ process.on('SIGTERM',()=>fs.appendFileSync(events,JSON.stringify({kind:'term',pid:process.pid,at:Date.now()})+'\\n'));
+ if(process.env.FIXTURE_VALIDATION_STALL==='1') setInterval(()=>{},1000);
+}
+`);
+    }
     writeFileSync(join(repo, ".gitignore"), ".workmux-local/\n");
     git(repo, "add", "."); git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Base");
     const cli = (...args: string[]) => execFileSync(binary, ["--state-dir", state_dir, ...args], { encoding: "utf8" });
@@ -933,7 +975,7 @@ max_concurrent_assignments = ${capacity}
 max_task_retries = 2
 max_review_rounds = 3
 [review]
-min_independent_reviewers = 2
+min_independent_reviewers = ${reviewerMinimum}
 `);
     cli("--credential-file", credential_file, "project", "register", "--config", projectConfig, "--idempotency-key", "fixture-project");
     const ensured = JSON.parse(cli("--credential-file", credential_file, "project", "ensure", "--repo", repo));
@@ -945,20 +987,84 @@ min_independent_reviewers = 2
       { id: "review-one", kind: "review", role: "Behavior reviewer", brief: "Check behavior", subject: "build" },
       { id: "review-two", kind: "review", role: "Contract reviewer", brief: "Check acceptance", subject: "build" },
     ], output: "build" };
+    if (transition === "launcher-recovery") delete (graph as {output?:string}).output;
+    if (reviewerMinimum === 3) graph.nodes.push({ id: "review-three", kind: "review", role: "Recovery reviewer", brief: "Check recovery", subject: "build" });
     if(transition==="retrieval") graph.nodes.splice(1,0,{id:"check",kind:"advisory",role:"Compatibility scout",brief:"Inspect current behavior"});
-    const spec = { goal: "Write feature.txt", acceptance_criteria: "feature.txt is committed", constraints: "No shared services", base_branch: "main", validation_command: "node verify-feature.cjs", supervision: { enabled: true, max_checkpoint_seconds: 20, max_review_seconds: 20, max_worker_seconds: 20 } };
+    const spec = { goal: "Write feature.txt", acceptance_criteria: "feature.txt is committed", constraints: "No shared services", base_branch: "main", validation_command: "node verify-feature.cjs", supervision: { enabled: true, max_checkpoint_seconds: 20, max_review_seconds: 20, max_worker_seconds: ["crash-validation-live","crash-validation-reservation"].includes(transition!)?3:20 } };
     const ui = { input: async () => { throw Error("Unexpected input"); }, select: async (_: string, choices: string[]) => choices.includes("main") ? "main" : choices[0], confirm: async () => true, notify: () => {} };
-    if(transition?.startsWith("crash-")) {
-      const point={"crash-ack":"after-terminal-receipt:coder","crash-review":"after-review-submission","crash-reserve":"after-attempt-reservation:coder","crash-final-ack":"after-acknowledgment:coder","crash-disposition":"after-finding-disposition","crash-validation":"after-validation-evidence","crash-complete":"after-run-completion"}[transition] ?? "after-decision-apply";
+    if(transition?.startsWith("crash-") || transition==="global-stop") {
+      const point={"crash-validation-reservation":"after-validation-reservation:validation","crash-validation-live":"during-validation:validation","crash-terminal-failure":"after-terminal-projection:reviewer","global-stop":"after-attempt-reservation:coder","crash-reservation-commit":"after-reservation-commit:coder","crash-terminal-projection":"after-terminal-projection:coder","crash-ack":"after-terminal-receipt:coder","crash-review":"after-review-submission","crash-reserve":"after-attempt-reservation:coder","crash-final-ack":"after-acknowledgment:coder","crash-disposition":"after-finding-disposition","crash-validation":"after-validation-evidence","crash-complete":"after-run-completion"}[transition] ?? "after-decision-apply";
       const options=join(root,"crash-options.json"),script=join(root,"controller.ts");
       writeFileSync(options,JSON.stringify({config,repo,spec,graph}),{mode:0o600});
       writeFileSync(script,`import {readFileSync,readdirSync} from "node:fs";import {join} from "node:path";
 const ext=await import(${JSON.stringify(pathToFileURL(join(root,"tesselate.ts")).href)});const {config,repo,spec,graph}=JSON.parse(readFileSync(${JSON.stringify(options)},"utf8"));
 const ui={input:async()=>{throw Error("Unexpected input")},select:async(_,choices)=>choices.includes("main")?"main":choices[0],confirm:async()=>true,notify:()=>{}};
-if(process.argv[2]==="start"){ext.setFaultInjectorForTests(point=>{if(point===${JSON.stringify(point)})process.exit(93)});await ext.startFeature(config,repo,spec,ui,undefined,{graph});}
+if(process.argv[2]==="start"){ext.setFaultInjectorForTests(point=>{if(point===${JSON.stringify(point)}){
+if(point==="during-validation:validation"){const deadline=Date.now()+2000;while(Date.now()<deadline){try{if(readFileSync(join(config.state_dir,"validation-events.jsonl"),"utf8").includes('start'))break;}catch{}Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,10);}}
+process.exit(93)}});await ext.startFeature(config,repo,spec,ui,undefined,{graph});}
 else{const id=readdirSync(join(config.state_dir,"omp-runs")).find(ext.isRunId);await ext.resumeFeature(config,repo,ui,id);}
 `);
       assert.throws(()=>execFileSync("bun",[script,"start"],{env:process.env}),error=>error.status===93);
+      if (transition === "crash-validation-reservation") {
+        const id = readdirSync(join(state_dir,"omp-runs")).find(ext.isRunId)!;
+        const record = ext.workflowRecord(config,repo,id), execution = record.validation_execution;
+        assert.ok(execution && !execution.spawn_requested && !execution.terminal);
+        await new Promise(resolve=>setTimeout(resolve,Math.max(0,Date.parse(execution.deadline)-Date.now()+50)));
+        await assert.rejects(ext.resumeRecord(config,record,ui), /retry=true/);
+        const recovered = ext.workflowRecord(config,repo,id);
+        assert.equal(recovered.validation_execution.id, execution.id);
+        assert.equal(recovered.validation_execution.deadline, execution.deadline);
+        assert.equal(recovered.validation_execution.outcome,"timed_out");
+        assert.equal(recovered.validation_attempts,1);
+        assert.ok(!existsSync(join(state_dir,"validation-events.jsonl")),"expired reservation launches no validation child");
+        await assert.rejects(ext.resumeRecord(config,recovered,ui), /retry=true/);
+        assert.equal(ext.workflowRecord(config,repo,id).validation_attempts,1);
+        return;
+      }
+      if(transition==="crash-validation-live") {
+        const id=readdirSync(join(state_dir,"omp-runs")).find(ext.isRunId)!;
+        const record=ext.workflowRecord(config,repo,id),execution=record.validation_execution;
+        assert.ok(execution?.spawn_requested);assert.ok(!execution.terminal);
+        const originalDeadline=execution.deadline;
+        const started=JSON.parse(readFileSync(join(state_dir,"validation-events.jsonl"),"utf8").trim().split("\n")[0]);
+        const issued=JSON.parse(cli("--credential-file",credential_file,"credential","issue","--role","driver","--actor-name","validation-human","--idempotency-key","validation-human"));
+        config.driver_credential_file=issued.credential_file;await ext.attachDriver(config,record,"Fixture human requests bounded validation retry");
+        // Recovery starts while validation is still alive. It must wait for its exact terminal receipt.
+        await assert.rejects(ext.resumeRecord(config,record,ui,undefined,true,"Fixture human approves retry only after original execution terminates"),/hard two-attempt|Hard two-attempt|deadline|Validation failed/i);
+        const terminal=JSON.parse(readFileSync(execution.receipt,"utf8"));
+        assert.equal(terminal.id,execution.id);assert.equal(terminal.timed_out,true);
+        assert.ok(Date.parse(terminal.finished_at)<=Date.parse(originalDeadline)+2000,"runner enforces original deadline after controller death");
+        assert.throws(()=>process.kill(started.pid,0),"original validation no longer exists");
+        const fresh=ext.workflowRecord(config,repo,id);
+        const history=fresh.validation_history ?? [];
+        assert.equal(history[0].id,execution.id);assert.equal(history[0].deadline,originalDeadline);
+        assert.equal(fresh.validation_attempts,2,"only the explicit bounded retry may start");
+        const events=readFileSync(join(state_dir,"validation-events.jsonl"),"utf8").trim().split("\n").map(JSON.parse).filter(e=>e.kind==="start");
+        assert.equal(events.length,2);assert.ok(events[1].at>=Date.parse(terminal.finished_at),"no overlapping validation retry");
+        await assert.rejects(ext.resumeRecord(config,fresh,ui,undefined,true,"Fixture human checks hard retry bound"),/two-attempt|checkpoint|stopped|exhausted/i);
+        assert.equal(readFileSync(join(state_dir,"validation-events.jsonl"),"utf8").trim().split("\n").map(JSON.parse).filter(e=>e.kind==="start").length,2);
+        return;
+      }
+      if (transition === "global-stop") {
+        const id=readdirSync(join(state_dir,"omp-runs")).find(ext.isRunId)!;
+        const record=ext.workflowRecord(config,repo,id),lane=Object.values(record.graph.lanes)[0];
+        const snapshot=()=>JSON.parse(cli("--credential-file",credential_file,"call","tesselate.v1.supervision.snapshot","--params",JSON.stringify({run_id:id})));
+        const command=(command)=>JSON.parse(cli("--credential-file",credential_file,"call","tesselate.v1.supervision.command","--params",JSON.stringify({run_id:id,expected_version:snapshot().version,command}),"--idempotency-key",randomUUID())).value;
+        let state=command({kind:"open",key:"global-stop",reason:"workflow-failure",task_id:null,candidate:null,packet:{}});
+        let c=state.checkpoints.at(-1);command({kind:"start",checkpoint_id:c.id});
+        command({kind:"propose",proposal:{checkpoint_id:c.id,spec_revision:c.spec_revision,evidence_version:c.evidence_version,candidate:null,decision:{action:"stop"},finding_groups:[],summary:"Global stop fixture"}});
+        command({kind:"apply",checkpoint_id:c.id});
+        const launches=readFileSync(join(state_dir,"worker-launches.jsonl"),"utf8");
+        const attempt=Object.values(record.workers).find(w=>w.role==="coder").attempt;
+        assert.throws(()=>command({kind:"deliver",attempt_id:attempt.id,task_id:lane.task_id,actor:lane.coder_actor_id,candidate:null}),/stopped.*checkpoint/);
+        assert.throws(()=>command({kind:"reserve_attempt",attempt:{id:randomUUID(),label:"replacement",role:"coder",task_id:lane.task_id,started_at:new Date().toISOString(),deadline_at:new Date(Date.now()+10000).toISOString(),outcome:"reserved",receipt:null}}),/stopped.*checkpoint/);
+        for(const [operation,credential,params] of [["tasks.claim",lane.coder_credential_file,{task_id:lane.task_id}],["tasks.assign",credential_file,{task_id:lane.task_id,assignee:lane.coder_actor_id}]]) {
+          assert.throws(()=>cli("--credential-file",credential,"call",`tesselate.v1.${operation}`,"--params",JSON.stringify(params),"--idempotency-key",randomUUID()),/stopped.*checkpoint/);
+        }
+        assert.throws(()=>execFileSync("bun",[script,"resume"],{env:process.env}),/stopped.*checkpoint/);
+        assert.equal(readFileSync(join(state_dir,"worker-launches.jsonl"),"utf8"),launches,"fresh controller launches no work after global Stop");
+        return;
+      }
       if(transition==="crash-ack") {
         const crashed=readdirSync(join(state_dir,"omp-runs")).find(ext.isRunId)!;
         unlinkSync(join(state_dir,"omp-runs",crashed,"record.json"));
@@ -971,7 +1077,8 @@ else{const id=readdirSync(join(config.state_dir,"omp-runs")).find(ext.isRunId);a
       execFileSync("bun",[script,"resume"],{env:process.env});
       assert.equal(readFileSync(join(state_dir,"worker-launches.jsonl"),"utf8"),launches,"second recovery is inert");
       const state=JSON.parse(cli("--credential-file",credential_file,"call","tesselate.v1.supervision.snapshot","--params",JSON.stringify({run_id:id})));
-      assert.equal(new Set(state.actions.map(a=>a.id)).size,state.actions.length);assert.ok(state.deliveries.every(d=>d.startup_acknowledged && d.acknowledged));
+      assert.equal(new Set(state.actions.map(a=>a.id)).size,state.actions.length);assert.ok(state.deliveries.filter(d=>state.attempts.some(a=>a.id===d.attempt_id && a.outcome==="succeeded")).every(d=>d.startup_acknowledged && d.acknowledged));
+      if(transition==="crash-terminal-failure") assert.ok(state.attempts.some(a=>a.outcome==="failed"),"failed attempt is terminal without inventing its final acknowledgment");
       return;
     }
     if(transition==="soft") {
@@ -1000,8 +1107,8 @@ else{const id=readdirSync(join(config.state_dir,"omp-runs")).find(ext.isRunId);a
       }
       return;
     }
-    if (transition === "phase" || transition === "adopt" || transition==="adopt-decline") {
-      const originalGraph = transition === "phase" ? {format:1,nodes:[graph.nodes[0]]} : {...graph,output:undefined};
+    if (transition === "phase" || transition === "adopt" || transition==="adopt-decline" || transition==="adopt-verification") {
+      const originalGraph = transition === "adopt-verification" ? {format:1,nodes:[graph.nodes[0]]} : transition === "phase" ? {format:1,nodes:[graph.nodes[0]]} : {...graph,output:undefined};
       const initialSpec = transition === "phase" ? {...spec,constraints:"Read-only planning; do not edit or commit",supervision:{...spec.supervision,phase:"planning"}} : {...spec,supervision:undefined};
       let initial = await ext.startFeature(config,repo,initialSpec,ui,undefined,{graph:originalGraph});
       const beforeRun = JSON.parse(cli("--credential-file",credential_file,"call","tesselate.v1.runs.list","--params",JSON.stringify({project_id:initial.project_id,page:{limit:500,after:null}}))).items.find(r=>r.id===initial.run_id);
@@ -1009,6 +1116,18 @@ else{const id=readdirSync(join(config.state_dir,"omp-runs")).find(ext.isRunId);a
       config.driver_credential_file=issued.credential_file;await ext.attachDriver(config,initial,"Fixture human requests exact transition");
       const specification={goal:spec.goal,phase:"implementation",requirements:[{id:"acceptance",acceptance:spec.acceptance_criteria}],constraints:spec.constraints,verification:spec.validation_command,scope:"Implement this exact approved graph without broadening behavior",references:[`git:${initial.repository_id}:${initial.base}`]};
       const batch = transition === "phase" ? {format:1,nodes:graph.nodes.slice(1),output:"build"} : undefined;
+      if (transition === "adopt-verification") {
+        // The legacy approved command fails on this preserved candidate (feature.txt does not exist).
+        assert.throws(()=>execFileSync("node",["verify-feature.cjs"],{cwd:initial.integration_dir}));
+        await assert.rejects(ext.specificationChange(config,initial,{mode:"preview",specification:{...specification,verification:"true"},classification:"implementation_authorization"},true),/legacy verification command/);
+        const state=JSON.parse(cli("--credential-file",credential_file,"call","tesselate.v1.supervision.snapshot","--params",JSON.stringify({run_id:initial.run_id})));
+        assert.equal(state.revisions.length,0);assert.equal(state.previews.length,0);
+        assert.equal(state.legacy_specification.validation_command,"node verify-feature.cjs");
+        assert.equal(initial.spec.supervision,undefined);assert.equal(git(initial.integration_dir,"rev-parse","HEAD"),initial.base);
+        const after=JSON.parse(cli("--credential-file",credential_file,"call","tesselate.v1.runs.list","--params",JSON.stringify({project_id:initial.project_id,page:{limit:500,after:null}}))).items.find(r=>r.id===initial.run_id);
+        assert.deepEqual({...after,driver:undefined},{...beforeRun,driver:undefined},"rejected adoption has no migration effects");
+        return;
+      }
       const pending=await ext.specificationChange(config,initial,{mode:"preview",specification,classification:"implementation_authorization",batch},transition!=="phase");
       if(transition==="adopt-decline") {
         await ext.resolveSpecificationPreview(config,initial,{preview_id:pending.preview.id,preview_hash:pending.preview.hash,approve:false,human_source:"Fixture human explicitly declines adoption"});
@@ -1028,6 +1147,41 @@ else{const id=readdirSync(join(config.state_dir,"omp-runs")).find(ext.isRunId);a
       assert.equal(state.previews[0].applied_revision,transition==="phase"?2:1);assert.equal(state.revisions.at(-1).authorization,pending.preview.id);
       return;
     }
+    if(["alternative","alternative-groups"].includes(transition!)) {
+      await assert.rejects(ext.startFeature(config,repo,spec,ui,undefined,{graph}),e=>e instanceof ext.AwaitingInput);
+      const id=readdirSync(join(state_dir,"omp-runs")).find(ext.isRunId)!;
+      let record=ext.workflowRecord(config,repo,id);
+      const state=JSON.parse(cli("--credential-file",credential_file,"call","tesselate.v1.supervision.snapshot","--params",JSON.stringify({run_id:id})));
+      const action=state.actions.find(a=>a.decision.decision.action==="correct" && a.decision.finding_groups.length);
+      const lane=Object.values(record.graph.lanes)[0];
+      const reviews=JSON.parse(cli("--credential-file",credential_file,"call","tesselate.v1.reviews.list","--params",JSON.stringify({task_id:lane.task_id,page:{limit:500,after:null}}))).items;
+      const issued=JSON.parse(cli("--credential-file",credential_file,"credential","issue","--role","driver","--actor-name","reproduction-human","--idempotency-key","reproduction-human"));config.driver_credential_file=issued.credential_file;await ext.attachDriver(config,record,"Fixture human supplies a reproduction alternative");
+      const alternative={action_id:action.id,finding_ids:action.decision.finding_groups.flatMap(g=>g.finding_ids).sort(),candidate:{repository_id:record.repository_id,commit_id:lane.last_head},reproduction:"Fixture manual observation of the exact acceptance phrase before/after",infeasible_reason:"Fixture simulates an observation unavailable to this automated environment; not a policy waiver",before_observation:"Exact rejected SHA lacks the acceptance phrase",after_observation:"Exact later SHA contains the phrase; independent reviewer observations attached",evidence_refs:reviews.map(r=>r.id)};
+      const pending=await ext.specificationChange(config,record,{mode:"preview",alternative});
+      await assert.rejects(ext.resolveSpecificationPreview(config,record,{preview_id:pending.preview.id,preview_hash:"changed",approve:true,human_source:"Wrong identity"}),/stale/);
+      await ext.resolveSpecificationPreview(config,record,{preview_id:pending.preview.id,preview_hash:pending.preview.hash,approve:false,human_source:"Fixture human declines first alternative"});
+      await assert.rejects(ext.specificationChange(config,record,{mode:"apply",preview_id:pending.preview.id,preview_hash:pending.preview.hash}),/fail-before|alternative/);
+      const current=await ext.specificationChange(config,record,{mode:"preview",alternative});
+      await ext.resolveSpecificationPreview(config,record,{preview_id:current.preview.id,preview_hash:current.preview.hash,approve:true,human_source:"Fixture human explicitly approves these exact attributed observations as the infeasible-automation alternative only"});
+      if (transition !== "alternative-groups") await ext.specificationChange(config,record,{mode:"apply",preview_id:current.preview.id,preview_hash:current.preview.hash});
+      record=await ext.resumeRecord(config,record,ui);
+      assert.equal(record.phase,"done");assert.equal(record.spec.validation_command,"node verify-feature.cjs");assert.equal(record.validation_passed,true);
+      if (transition === "alternative-groups") {
+        const finalState = JSON.parse(cli("--credential-file", credential_file, "call", "tesselate.v1.supervision.snapshot", "--params", JSON.stringify({run_id:id})));
+        assert.equal(action.decision.finding_groups.length, 2);
+        assert.equal(finalState.resolutions.length, 1, "one approved alternative resolves all covered groups atomically");
+        assert.deepEqual(finalState.resolutions[0].finding_ids, alternative.finding_ids);
+      }
+      return;
+    }
+    let capacityWaitObserved = false;
+    if (capacity === 1 && !transition) ext.setFaultInjectorForTests((point: string) => {
+      if (point !== "capacity-wait") return;
+      const id = readdirSync(join(state_dir,"omp-runs")).find(ext.isRunId)!;
+      const waiting = ext.workflowRecord(config,repo,id).capacity_waits;
+      assert.ok(Object.values(waiting).some((entry: {reason: string})=>entry.reason === "execution-capacity"));
+      capacityWaitObserved = true;
+    });
     if (missingAck) {
       await assert.rejects(ext.startFeature(config, repo, spec, ui, undefined, { graph }), /not acknowledged/);
       return;
@@ -1057,9 +1211,45 @@ process.stdout.write(JSON.stringify({type:'result',status:'done',summary:lines.f
         const ids = existsSync(join(state_dir, "omp-runs")) ? readdirSync(join(state_dir, "omp-runs")).filter(ext.isRunId) : [];
         if (ids.length) {
           const path = join(state_dir, "omp-runs", ids[0], "record.json");
-          if (existsSync(path)) { record = JSON.parse(readFileSync(path, "utf8")); if (record.phase === "done" || record.error) break; }
+          if (existsSync(path)) { record = JSON.parse(readFileSync(path, "utf8")); if (record.phase === "done" || record.error || (transition === "launcher-recovery" && record.graph?.waiting?.kind === "batch")) break; }
         }
         await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      if (transition === "launcher-recovery") {
+        const waitForExit = async (pid: number) => {
+          const until = Date.now() + 5000;
+          while (Date.now() < until) {
+            try { process.kill(pid,0); } catch (error) { if (error.code === "ESRCH") return; throw error; }
+            await new Promise(resolve=>setTimeout(resolve,50));
+          }
+          throw new Error(`Fixture controller ${pid} did not release its process/lock`);
+        };
+        await waitForExit(receipt.pid);
+        assert.equal(record?.graph?.waiting?.kind, "batch", readFileSync(receipt.log,"utf8"));
+        const recordPath = join(state_dir,"omp-runs",record.run_id,"record.json");
+        unlinkSync(recordPath);
+        const continueRequest = join(root,"continue.json");
+        writeFileSync(continueRequest,JSON.stringify({repo,run_id:record.run_id,batch:{format:1,nodes:[],output:"build"}}),{mode:0o600});
+        const continued = JSON.parse(cli("feature","continue","--request",continueRequest));
+        assert.equal(continued.status,"launched","missing projection cannot select a foreground controller");
+        const until=Date.now()+30_000;
+        while(Date.now()<until) {
+          if(existsSync(recordPath)) {record=JSON.parse(readFileSync(recordPath,"utf8"));if(record.phase==="done" || record.error)break;}
+          await new Promise(resolve=>setTimeout(resolve,100));
+        }
+        assert.equal(record.phase,"done",readFileSync(continued.log,"utf8"));
+        await waitForExit(continued.pid);
+        const stale={...record,spec:{...record.spec,supervision:undefined}};
+        writeFileSync(recordPath,JSON.stringify(stale),{mode:0o600});
+        const resumeRequest=join(root,"resume.json");
+        writeFileSync(resumeRequest,JSON.stringify({repo,run_id:record.run_id}),{mode:0o600});
+        const resumed=JSON.parse(cli("feature","resume","--request",resumeRequest));
+        assert.equal(resumed.status,"launched","stale projection cannot suppress authoritative detached resume");
+        const deadline=Date.now()+10_000;
+        while(Date.now()<deadline && !readFileSync(resumed.log,"utf8").includes('"finished"')) await new Promise(resolve=>setTimeout(resolve,100));
+        assert.ok(readFileSync(resumed.log,"utf8").includes('"finished"'),readFileSync(resumed.log,"utf8"));
+        await waitForExit(resumed.pid);
+        record=ext.workflowRecord(config,repo,record.run_id);
       }
       assert.equal(record?.phase, "done", readFileSync(receipt.log, "utf8"));
       const statusRequest = join(root, "status.json");
@@ -1067,7 +1257,7 @@ process.stdout.write(JSON.stringify({type:'result',status:'done',summary:lines.f
       const status = JSON.parse(cli("feature", "status", "--request", statusRequest));
       assert.equal(status.state, "finished");
       assert.equal(status.supervision.live_delivery, "unavailable");
-    } else if (escalate) {
+    } else if (escalate || transition === "fixture-ambiguity") {
       await assert.rejects(ext.startFeature(config, repo, spec, ui, undefined, { graph }), error => error instanceof ext.AwaitingInput);
       const id = readdirSync(join(state_dir, "omp-runs")).find(ext.isRunId)!;
       record = ext.workflowRecord(config, repo, id);
@@ -1084,10 +1274,77 @@ process.stdout.write(JSON.stringify({type:'result',status:'done',summary:lines.f
       await assert.rejects(ext.resolveSupervisor(config, record, { ...response, spec_revision: response.spec_revision + 1 }), /stale/);
       await ext.resolveSupervisor(config, record, response);
       record = await ext.resumeRecord(config, record, ui);
+    } else if (["cross-round","two-corrections"].includes(transition!)) {
+      const options=join(root,"round-options.json"),script=join(root,"round-controller.ts");
+      writeFileSync(options,JSON.stringify({config,repo,spec,graph}),{mode:0o600});
+      writeFileSync(script,`import {readFileSync,readdirSync} from "node:fs";import {join} from "node:path";
+const ext=await import(${JSON.stringify(pathToFileURL(join(root,"tesselate.ts")).href)});const {config,repo,spec,graph}=JSON.parse(readFileSync(${JSON.stringify(options)},"utf8"));
+const ui={input:async()=>{throw Error("Unexpected input")},select:async(_,choices)=>choices.includes("main")?"main":choices[0],confirm:async()=>true,notify:()=>{}};
+let dispositions=0;if(process.argv[2]==="start"){ext.setFaultInjectorForTests(point=>{if(point==="after-finding-disposition" && ++dispositions===2)process.exit(93)});await ext.startFeature(config,repo,spec,ui,undefined,{graph});}
+else{const id=readdirSync(join(config.state_dir,"omp-runs")).find(ext.isRunId);await ext.resumeFeature(config,repo,ui,id);}`);
+      assert.throws(()=>execFileSync("bun",[script,"start"],{env:process.env}),e=>e.status===93);
+      execFileSync("bun",[script,"resume"],{env:process.env});
+      const id=readdirSync(join(state_dir,"omp-runs")).find(ext.isRunId)!;record=ext.workflowRecord(config,repo,id);
+      const launches=readFileSync(join(state_dir,"worker-launches.jsonl"),"utf8");execFileSync("bun",[script,"resume"],{env:process.env});assert.equal(readFileSync(join(state_dir,"worker-launches.jsonl"),"utf8"),launches);
     } else record = await ext.startFeature(config, repo, spec, ui, undefined, { graph });
     assert.equal(record.phase, "done"); assert.equal(record.validation_passed, true);
     const state = JSON.parse(cli("--credential-file", credential_file, "call", "tesselate.v1.supervision.snapshot", "--params", JSON.stringify({ run_id: record.run_id })));
     assert.equal(state.revisions.length, 1);
+    if (transition === "happy-path") {
+      assert.ok(!state.checkpoints.some(c=>c.answer || c.status==="needs-human"));
+      assert.ok(!state.actions.some(a=>a.decision.decision.action==="correct"));
+      assert.equal(state.checkpoints.filter(c=>c.reason==="reviews-complete").length,1);
+      assert.ok(state.deliveries.every(d=>d.startup_acknowledged && d.acknowledged));
+      assert.ok(state.evidence.some(e=>e.purpose==="validation" && e.exit_code===0 && e.candidate.commit_id===record.last_head));
+      const launches=readFileSync(join(state_dir,"worker-launches.jsonl"),"utf8");
+      assert.equal(launches.trim().split("\n").map(JSON.parse).filter(w=>w.role==="coder").length,1);
+      await ext.resumeRecord(config,record,ui);
+      assert.equal(readFileSync(join(state_dir,"worker-launches.jsonl"),"utf8"),launches);
+      return;
+    }
+    if (["fixture-repair","fixture-ambiguity"].includes(transition!)) {
+      const correction = state.actions.find(a=>a.decision.decision.action==="correct" && a.decision.finding_groups.length);
+      assert.match(correction.decision.decision.goal,/seed assertion/);
+      assert.equal(state.revisions[0].content.requirements[0].acceptance,"feature.txt is committed");
+      assert.equal(git(repo,"show",`${correction.candidate.commit_id}:feature.txt`),git(repo,"show",`${record.last_head}:feature.txt`),"fixture repair does not rewrite accepted behavior");
+      assert.equal(state.checkpoints.some(c=>c.answer),transition === "fixture-ambiguity","ambiguous intent requires a real version-bound answer");
+    }
+    if (transition === "public-status") {
+      const observer = JSON.parse(cli("--credential-file",credential_file,"credential","issue","--role","cli","--actor-name","status-observer","--idempotency-key","status-observer"));
+      const view = JSON.parse(cli("--credential-file",observer.credential_file,"call","tesselate.v1.supervision.snapshot","--params",JSON.stringify({run_id:record.run_id})));
+      assert.equal(view.controller_record, undefined);
+      assert.ok(state.attempts.some(a=>a.recovery?.credential_file),"private recovery data actually exists");
+      assert.ok(view.attempts.every(a=>a.recovery==null),"public snapshots cannot leak recovery credential references");
+      assert.ok(!JSON.stringify(view).includes("coder_credential_file"));
+      const timeline = JSON.parse(cli("--credential-file",observer.credential_file,"call","tesselate.v1.timeline.read","--params",JSON.stringify({scope:{run_id:record.run_id},page:{limit:500,after:null}})));
+      const reservations = timeline.items.filter(e=>e.payload?.command?.kind === "reserve_attempt");
+      assert.ok(reservations.length > 0);
+      assert.ok(reservations.every(e=>!e.payload.command.attempt.recovery && e.payload.command.attempt.recovery_hash));
+      assert.ok(!JSON.stringify(timeline).includes('"credential_file"'));
+    }
+    if (["new-regression","cross-round","two-corrections"].includes(transition!)) {
+      const actions=state.actions.filter(a=>a.decision.decision.action==="correct" && a.decision.finding_groups.length);
+      assert.equal(state.resolutions.length,transition==="new-regression"?1:2);
+      for(const action of actions) {
+        const ids=action.decision.finding_groups.flatMap(g=>g.finding_ids);
+        const evidence=state.evidence.filter(e=>e.regression_plan && ids.every(id=>e.finding_ids.includes(id)));
+        assert.ok(evidence.some(e=>e.purpose==="regression_before" && e.exit_code!==0));assert.ok(evidence.some(e=>e.purpose==="regression_after" && e.exit_code===0));
+      }
+      assert.ok(state.evidence.some(e=>!e.regression_plan && e.purpose==="regression_before" && e.exit_code===0),"original suite passes before newly authored regression exists");
+      if(transition==="cross-round") {
+        const coders=readFileSync(join(state_dir,"worker-launches.jsonl"),"utf8").trim().split("\n").map(JSON.parse).filter(w=>w.role==="coder");
+        assert.equal(coders.length,3);const brief=JSON.parse(coders[2].correction);
+        assert.deepEqual(brief.corrections.map(c=>c.action_id),[actions[1].id],"third coder gets B only; A retains queryable resolution and attribution");
+        const reviews=JSON.parse(cli("--credential-file",credential_file,"call","tesselate.v1.reviews.list","--params",JSON.stringify({task_id:Object.values(record.graph.lanes)[0].task_id,page:{limit:500,after:null}}))).items;
+        const aIds=actions[0].decision.finding_groups.flatMap(g=>g.finding_ids);
+        assert.equal(reviews.filter(r=>r.findings.some(f=>aIds.includes(f.id))).length,2);
+        assert.equal(reviews.filter(r=>!r.passed && aIds.every(id=>r.resolved_findings.some(a=>a.finding_id===id))).length,2,"A resolved explicitly while unrelated B remains blocking");
+      }
+      const launches=readFileSync(join(state_dir,"worker-launches.jsonl"),"utf8");await ext.resumeRecord(config,record,ui);
+      assert.equal(readFileSync(join(state_dir,"worker-launches.jsonl"),"utf8"),launches,"completed correction recovery is idempotent");
+      return;
+    }
+
     if(transition==="retrieval") {
       assert.ok(state.retrievals.some(r=>r.excerpt?.includes("Accepted artifact")));
       assert.equal(state.artifacts.length,2);
@@ -1101,7 +1358,7 @@ process.stdout.write(JSON.stringify({type:'result',status:'done',summary:lines.f
     assert.equal(state.resolutions.length,1);
     const reconciliations = state.checkpoints.filter((c: { reason: string }) => c.reason === "reviews-complete");
     assert.equal(reconciliations[0].proposal.finding_groups.length, 1);
-    assert.equal(reconciliations[0].proposal.finding_groups[0].finding_ids.length, 2, "duplicate findings retain both reviewer IDs");
+    assert.equal(reconciliations[0].proposal.finding_groups[0].finding_ids.length, reviewerMinimum, "duplicate findings retain every required reviewer ID");
     assert.equal(reconciliations[1].proposal.finding_groups.length, 0, "resolved history is not repeated as fresh correction");
     const events = readFileSync(join(state_dir, "execution-events.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
     const firstReviewers = events.filter(e => e.role === "reviewer" && e.kind === "start").slice(0, 2);
@@ -1112,6 +1369,12 @@ process.stdout.write(JSON.stringify({type:'result',status:'done',summary:lines.f
     let active = 0;
     for (const event of events) { active += event.kind === "start" ? 1 : -1; assert.ok(active <= capacity, `execution cap ${capacity} held`); }
     assert.equal(active, 0);
+    if (capacity === 1 && !transition) {
+      assert.ok(capacityWaitObserved, "a queued reviewer has an explicit capacity-wait state");
+      assert.ok(Object.values(record.workers).some((worker: {capacity_wait_ms?: number})=>(worker.capacity_wait_ms ?? 0)>0));
+      const status = await ext.workflowStatus(config,repo,record.run_id);
+      assert.deepEqual(status.capacity_waits, {}, "completed jobs leave no phantom queued work");
+    }
     const head = git(record.integration_dir, "rev-parse", "HEAD"); assert.equal(head, record.last_head);
     assert.equal(git(repo, "show", `${head}:feature.txt`), "feature.txt is committed (review correction)");
     assert.ok(ensured.project_id);

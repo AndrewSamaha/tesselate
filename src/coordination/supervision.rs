@@ -165,6 +165,8 @@ pub struct Checkpoint {
 #[serde(deny_unknown_fields)]
 pub struct CheckEvidence {
     #[serde(default)]
+    pub regression_plan: Option<String>,
+    #[serde(default)]
     pub purpose: CheckPurpose,
     #[serde(default)]
     pub finding_ids: Vec<FindingId>,
@@ -189,6 +191,8 @@ pub enum CheckPurpose {
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct FindingResolution {
+    #[serde(default)]
+    pub finding_ids: Vec<FindingId>,
     pub action_id: String,
     pub candidate: CommitRef,
     pub evidence_ids: Vec<String>,
@@ -240,12 +244,18 @@ pub struct Milestone {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SupervisionState {
     pub run_id: RunId,
+    #[serde(default)]
+    pub legacy_specification: Option<Value>,
     pub version: u32,
     pub revisions: Vec<SpecRevision>,
     pub checkpoints: Vec<Checkpoint>,
     pub instructions: Vec<Instruction>,
     pub deliveries: Vec<Delivery>,
     pub evidence: Vec<CheckEvidence>,
+    #[serde(default)]
+    pub regression_plans: Vec<RegressionPlan>,
+    #[serde(default)]
+    pub verification_alternatives: Vec<VerificationAlternative>,
     #[serde(default)]
     pub previews: Vec<Preview>,
     #[serde(default)]
@@ -266,6 +276,26 @@ pub struct SupervisionState {
     pub controller_record: Option<Value>,
 }
 impl SupervisionState {
+    pub(crate) fn redact_controller_state(&mut self) {
+        self.controller_record = None;
+        for attempt in &mut self.attempts {
+            attempt.recovery = None;
+        }
+        for preview in &mut self.previews {
+            for attempt in preview
+                .retained
+                .get_mut("attempts")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(fields) = attempt.as_object_mut() {
+                    fields.remove("recovery");
+                }
+            }
+        }
+    }
+
     pub fn current(&self) -> &SpecRevision {
         self.revisions.last().expect("initialized specification")
     }
@@ -285,6 +315,21 @@ pub struct CommandRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
+    PreviewAlternative {
+        alternative: AlternativeRequest,
+    },
+    ResolveAlternative {
+        preview_id: Uuid,
+        preview_hash: String,
+        approve: bool,
+        human_source: String,
+    },
+    RegisterRegression {
+        plan: RegressionPlan,
+    },
+    PinLegacySpecification {
+        specification: Value,
+    },
     RecordProjection {
         record: Value,
     },
@@ -619,6 +664,8 @@ fn evidence_version(
             })
             .collect::<Vec<_>>(),
         &state.delivered_candidate,
+        &state.regression_plans,
+        &state.verification_alternatives,
         state
             .previews
             .iter()
@@ -644,11 +691,15 @@ pub fn execute(
     const OP: &str = "supervision.command";
     let resolving = matches!(
         request.command,
-        Command::Resolve { .. } | Command::ResolvePreview { .. }
+        Command::Resolve { .. }
+            | Command::ResolvePreview { .. }
+            | Command::ResolveAlternative { .. }
     );
     let presenting = matches!(
         request.command,
-        Command::Preview { .. } | Command::ReviseQuestion { .. }
+        Command::Preview { .. }
+            | Command::ReviseQuestion { .. }
+            | Command::PreviewAlternative { .. }
     );
     if (!resolving && !(presenting && ctx.role() == Role::Driver) && ctx.role() != Role::Supervisor)
         || (resolving && ctx.role() != Role::Driver)
@@ -763,11 +814,14 @@ pub fn execute(
     let mut state = old.map(|(state, _)| state).unwrap_or(SupervisionState {
         run_id: run.id,
         version: 0,
+        legacy_specification: None,
         revisions: vec![],
         checkpoints: vec![],
         instructions: vec![],
         deliveries: vec![],
         evidence: vec![],
+        regression_plans: vec![],
+        verification_alternatives: vec![],
         previews: vec![],
         actions: vec![],
         attempts: vec![],
@@ -814,6 +868,7 @@ pub fn execute(
         && !matches!(
             request.command,
             Command::Initialize { .. }
+                | Command::PinLegacySpecification { .. }
                 | Command::Preview { .. }
                 | Command::ResolvePreview { .. }
                 | Command::ApplyPreview { .. }
@@ -964,13 +1019,19 @@ pub fn execute(
             checkpoint_mut(&mut state, *checkpoint_id)?.status = CheckpointStatus::Superseded;
             state.checkpoints.push(next);
         }
+        Command::RegisterRegression { plan } => {
+            authority::register_regression(db, &run, &mut state, plan)?;
+        }
         Command::ResolveFindings { resolution } => {
-            authority::resolve_findings(db, &run, &mut state, resolution)?;
+            authority::resolve_findings(db, &run, &mut state, resolution, &mut guards)?;
         }
         Command::AdmitArtifact { .. } | Command::Retrieve { .. } => {
             retrieval::apply(&mut state, &request.command)?
         }
-        Command::Preview { .. }
+        Command::PreviewAlternative { .. }
+        | Command::ResolveAlternative { .. }
+        | Command::PinLegacySpecification { .. }
+        | Command::Preview { .. }
         | Command::ResolvePreview { .. }
         | Command::ApplyPreview { .. }
         | Command::ReserveAttempt { .. }
@@ -1414,6 +1475,9 @@ pub fn execute(
             body,
         } => {
             require_task(db, run.id, *task_id)?;
+            if !matches!(control, Control::Guidance) && attempt_id.is_none() {
+                return Err(invalid("typed controls require an explicit attempt; use an explicit carry-forward for a replacement"));
+            }
             bounded(body, 4000, "instruction")?;
             let instruction = Instruction {
                 id: Uuid::new_v4(),
@@ -1487,21 +1551,7 @@ pub fn execute(
                 .ok_or_else(|| {
                     invalid("dispatch requires an exact task/candidate action intent")
                 })?;
-            if state.checkpoints.iter().any(|c| {
-                c.task_id == Some(*task_id)
-                    && c.spec_revision == state.current().revision
-                    && (!matches!(
-                        c.status,
-                        CheckpointStatus::Applied | CheckpointStatus::Superseded
-                    ) || c
-                        .proposal
-                        .as_ref()
-                        .is_some_and(|p| matches!(p.decision, Action::Stop {})))
-            }) {
-                return Err(invalid(
-                    "unresolved or stopped task checkpoint blocks dispatch",
-                ));
-            }
+            dispatch_state_guard(&state, Some(*task_id), true)?;
             let task_revision = require_task(db, run.id, *task_id)?;
             let allowance = if actor_record.role == Role::Coder {
                 2
@@ -1612,7 +1662,17 @@ pub fn execute(
             validate_commit(&evidence.candidate)?;
             bounded(&evidence.id, 200, "evidence ID")?;
             if evidence.spec_revision != state.current().revision
-                || evidence.command != state.current().content.verification
+                || (if let Some(id) = &evidence.regression_plan {
+                    !state.regression_plans.iter().any(|p| {
+                        &p.id == id
+                            && p.command == evidence.command
+                            && p.finding_ids
+                                .iter()
+                                .all(|id| evidence.finding_ids.contains(id))
+                    }) || evidence.purpose == CheckPurpose::Validation
+                } else {
+                    evidence.command != state.current().content.verification
+                })
                 || evidence.dirty
                 || evidence.finished_at < evidence.started_at
                 || evidence.log.is_empty()
@@ -1701,7 +1761,7 @@ pub fn execute(
         operation: OP,
         idempotency_key: &key,
         request: &identity,
-        preconditions: guards,
+        preconditions: merge_guards(guards)?,
         result: &state,
         changes: {
             extra_changes.push(change);
@@ -1717,7 +1777,7 @@ pub fn execute(
                     task_id: None,
                 },
                 "supervision.changed",
-                json!({"version": state.version, "command": request.command}),
+                json!({"version": state.version, "command": audit_command(&request.command)?}),
             );
             event.event_id = mutation_event;
             event
@@ -1725,6 +1785,36 @@ pub fn execute(
     })
     .map_err(storage)
 }
+fn audit_command(command: &Command) -> CoreResult<Value> {
+    let mut public = serde_json::to_value(command).map_err(serialization)?;
+    if matches!(command, Command::ReserveAttempt { .. }) {
+        if let Some(attempt) = public.get_mut("attempt").and_then(Value::as_object_mut) {
+            if let Some(recovery) = attempt.remove("recovery") {
+                attempt.insert("recovery_hash".into(), json!(digest(&recovery)?));
+            }
+        }
+    }
+    Ok(public)
+}
+
+fn merge_guards(guards: Vec<StatePrecondition>) -> CoreResult<Vec<StatePrecondition>> {
+    let mut revisions = std::collections::HashMap::new();
+    let mut merged = Vec::new();
+    for guard in guards {
+        match revisions.insert((guard.kind, guard.id.clone()), guard.expected_revision) {
+            Some(prior) if prior != guard.expected_revision => {
+                return Err(CoreError::Recoverable(
+                    "evidence changed while collecting transaction preconditions; reload and retry"
+                        .into(),
+                ))
+            }
+            Some(_) => {}
+            None => merged.push(guard),
+        }
+    }
+    Ok(merged)
+}
+
 fn validate_commit(commit: &CommitRef) -> CoreResult<()> {
     if commit.commit_id.len() != 40 || !commit.commit_id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(invalid("candidate must be a full Git SHA"));
@@ -1732,8 +1822,37 @@ fn validate_commit(commit: &CommitRef) -> CoreResult<()> {
     Ok(())
 }
 
+// A global decision covers every task; a task decision must not block unrelated work.
+fn dispatch_state_guard(
+    state: &SupervisionState,
+    task: Option<TaskId>,
+    pending: bool,
+) -> CoreResult<()> {
+    if state.revisions.is_empty() {
+        return Ok(());
+    }
+    if state.checkpoints.iter().any(|c| {
+        c.spec_revision == state.current().revision
+            && (c.task_id.is_none() || task.is_some_and(|t| c.task_id == Some(t)))
+            && c.status != CheckpointStatus::Superseded
+            && (c
+                .proposal
+                .as_ref()
+                .is_some_and(|p| matches!(p.decision, Action::Stop {}))
+                || c.status == CheckpointStatus::NeedsHuman
+                || (pending && !matches!(c.status, CheckpointStatus::Applied)))
+    }) {
+        return Err(invalid("unresolved or stopped run/task checkpoint blocks dispatch; explicit checked recovery required"));
+    }
+    Ok(())
+}
+
 /// Planning authorization is checked before a coder can claim or be assigned work.
-pub fn dispatch_guard(db: &Database, run: RunId) -> CoreResult<Option<StatePrecondition>> {
+pub fn dispatch_guard(
+    db: &Database,
+    run: RunId,
+    task: Option<TaskId>,
+) -> CoreResult<Option<StatePrecondition>> {
     let Some((state, revision)) = snapshot(db, run)? else {
         return Ok(None);
     };
@@ -1745,6 +1864,7 @@ pub fn dispatch_guard(db: &Database, run: RunId) -> CoreResult<Option<StatePreco
         }));
     }
 
+    dispatch_state_guard(&state, task, true)?;
     if state
         .revisions
         .last()
@@ -1811,6 +1931,14 @@ pub fn submission_guard(
         expected_revision: revision,
     }))
 }
+fn run_project(db: &Database, run: RunId) -> CoreResult<ProjectId> {
+    let (run, _): (Run, i64) = db
+        .load(EntityKind::Run, &run.0.to_string())
+        .map_err(storage)?
+        .ok_or(CoreError::NotFound)?;
+    Ok(run.project_id)
+}
+
 pub fn completion_guard(
     db: &Database,
     run: RunId,
@@ -1885,6 +2013,7 @@ pub fn completion_guard(
     if tasks.items.len() >= 500 {
         return Err(invalid("completion task capacity exhausted"));
     }
+    let required_reviewers = authority::required_reviewers(db, run_project(db, run)?)?;
     for value in tasks.items {
         let task: Task = serde_json::from_value(value.get("task").unwrap_or(&value).clone())
             .map_err(serialization)?;
@@ -1911,7 +2040,7 @@ pub fn completion_guard(
             .filter(|d| d.role == Role::Reviewer && d.candidate.as_ref() == Some(head))
             .map(|d| d.actor)
             .collect();
-        if !eligible.iter().any(|d| d.role == Role::Coder) || reviewers.len() < 2 {
+        if !eligible.iter().any(|d| d.role == Role::Coder) || reviewers.len() < required_reviewers {
             return Err(invalid("current specification lacks acknowledged coder/reviewer evidence for every delivered task"));
         }
     }
@@ -1919,7 +2048,13 @@ pub fn completion_guard(
         a.spec_revision == current
             && !a.decision.finding_groups.is_empty()
             && matches!(a.decision.decision, Action::Correct { .. })
-            && !state.resolutions.iter().any(|r| r.action_id == a.id)
+            && a.decision.finding_groups.iter().any(|g| {
+                !state.resolutions.iter().any(|r| {
+                    r.action_id == a.id
+                        && (r.finding_ids.is_empty()
+                            || g.finding_ids.iter().all(|id| r.finding_ids.contains(id)))
+                })
+            })
     }) {
         return Err(invalid(
             "correction requires evidence-backed resolution, not merely dispatch",

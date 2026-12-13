@@ -782,7 +782,7 @@ impl TaskEngine {
         require_role(ctx, Role::Coder)?;
         let (mut run, run_revision) = self.load_task_run(request.task_id)?;
         self.ensure_run_active(ctx, &mut run, run_revision)?;
-        super::supervision::dispatch_guard(&self.db, run.id)?;
+        super::supervision::dispatch_guard(&self.db, run.id, Some(request.task_id))?;
         let (mut record, task_revision) = self.load_task(request.task_id)?;
         if record.task.status == TaskStatus::Assigned && record.task.owner == Some(ctx.actor_id()) {
             self.ensure_transition(
@@ -845,7 +845,7 @@ impl TaskEngine {
     ) -> CoreResult<Mutation<Task>> {
         let (mut run, run_revision) = self.load_task_run(task_id)?;
         self.ensure_run_active(ctx, &mut run, run_revision)?;
-        super::supervision::dispatch_guard(&self.db, run.id)?;
+        super::supervision::dispatch_guard(&self.db, run.id, Some(task_id))?;
         let (record, task_revision) = self.load_task(task_id)?;
         if record.waiting_on_dependencies {
             return Err(CoreError::Recoverable(
@@ -2025,7 +2025,7 @@ impl TaskEngine {
     ) -> CoreResult<Mutation<Task>> {
         let mut preconditions = preconditions;
         if matches!(operation, "tasks.assign" | "tasks.claim") {
-            if let Some(guard) = super::supervision::dispatch_guard(&self.db, task.run_id)? {preconditions.push(guard);}
+            if let Some(guard) = super::supervision::dispatch_guard(&self.db, task.run_id, Some(task.id))? {preconditions.push(guard);}
         }
         if operation == "tasks.submit" {
             if let Some(guard) = super::supervision::submission_guard(&self.db, task.run_id, task.id, ctx.actor_id(), None)? { preconditions.push(guard); }

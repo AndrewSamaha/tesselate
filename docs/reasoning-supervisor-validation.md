@@ -38,7 +38,7 @@ The final delivery report records the final gate exit and delivered SHA. A local
 pass is supporting evidence, not independent review or controller acceptance.
 Tesselate must run `bun omp/validate.ts` on the delivered integration SHA.
 
-## Capability And Coverage Limits
+## Capability And Coverage Limits At Round 1
 
 - Offline `freehand --help` was inspected. It documents JSON execution/resume,
   not startup acknowledgment, live injection or restricted artifact retrieval.
@@ -58,3 +58,32 @@ Tesselate must run `bun omp/validate.ts` on the delivered integration SHA.
   rather than automatically reusing evidence. External notification transports
   and aggregate dashboards are not added; durable questions/milestones/status
   remain available. Provider metering is excluded, not deferred.
+
+
+## Direct Recovery Follow-Up
+
+The stopped round-two worker checkout and its uncommitted patch were preserved.
+The human explicitly requested direct fixing without Tesselate orchestration.
+Follow-up work therefore uses ordinary Git edits and local test commands; the
+stopped run has not been resumed. Test fixtures exercise isolated coordinator/Git
+instances with fake harnesses, not a live model workflow.
+
+The retained corrections plus direct fixes address run-wide Stop dispatch,
+legacy verification preservation, validation execution recovery, newly authored
+regression payloads, per-group cross-round resolution, immutable reservation and
+terminal replay, and authoritative public detached launch decisions. Additional
+regressions cover stricter project review policy, public recovery-data redaction,
+MCP review-field parity, amendment/validation races, expired pre-spawn intents,
+and cross-manager/fork-safe workspace creation.
+
+Initial direct validation exposed a wrong final-ack assertion for a failed
+attempt and a broken legacy fake CLI UUID function. These were corrected rather
+than deleting the affected checks. Parallel Rust tests also exposed workspace
+creation and inherited-descriptor lock races; both now have regression coverage.
+Failed/interrupted runs are not acceptance evidence.
+
+`bun omp/validate.ts` remains the full gate. The current acceptance map is
+[reasoning-supervisor-acceptance.md](reasoning-supervisor-acceptance.md). Final
+executed counts/results are reported in the delivery message; this document does
+not invent a pass for a still-running gate or reuse the round-one SHA as approval
+of subsequent changes. The original reviewers have not reviewed the direct fixes.

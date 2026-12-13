@@ -872,7 +872,7 @@ fn params_schema(tool: &str) -> Value {
             &["task_id", "commit_refs", "previous_finding_ids"],
         ),
         "tesselate.v1.reviews.submit" => object_schema(
-            json!({"round_id":id_schema(),"passed":{"type":"boolean"},"summary":string_schema(),"findings":array_schema(findings)}),
+            json!({"round_id":id_schema(),"passed":{"type":"boolean"},"summary":string_schema(),"findings":array_schema(findings),"unverified":array_schema(string_schema()),"resolved_findings":array_schema(object_schema(json!({"finding_id":id_schema(),"reason":string_schema()}), &["finding_id","reason"]))}),
             &["round_id", "passed", "summary", "findings"],
         ),
         "tesselate.v1.reviews.list" | "tesselate.v1.reviews.rounds.list" => object_schema(
@@ -960,6 +960,19 @@ fn validate_params(params: &Value, schema: &Value) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_schema_accepts_scoped_assessments_and_incomplete_evidence() {
+        let params = json!({"round_id":uuid::Uuid::new_v4(),"passed":false,"summary":"Check incomplete", "findings":[],"unverified":["One check unavailable"],"resolved_findings":[{"finding_id":uuid::Uuid::new_v4(),"reason":"Verified against the candidate"}]});
+        let schema = params_schema("tesselate.v1.reviews.submit");
+        validate_params(&params, &schema).unwrap();
+        let decoded: SubmitReview = serde_json::from_value(params.clone()).unwrap();
+        assert_eq!(decoded.resolved_findings.len(), 1);
+        assert_eq!(decoded.unverified.len(), 1);
+        let mut invalid = params;
+        invalid["resolved_findings"][0]["approve_policy"] = json!(true);
+        assert!(validate_params(&invalid, &schema).is_err());
+    }
 
     #[test]
     fn tool_definitions_match_the_versioned_contract_and_mark_mutations() {

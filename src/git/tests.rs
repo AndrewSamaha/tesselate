@@ -274,7 +274,11 @@ fn fixture(repo_count: usize) -> Fixture {
         git(&path, ["config", "user.name", "Test Author"]);
         git(&path, ["config", "user.email", "test@example.invalid"]);
         fs::write(path.join("README.md"), format!("repo {n}\n")).unwrap();
-        fs::write(path.join(".gitignore"), "ignored.txt\ntarget/\n.workmux-local/\n").unwrap();
+        fs::write(
+            path.join(".gitignore"),
+            "ignored.txt\ntarget/\n.workmux-local/\n",
+        )
+        .unwrap();
         git(&path, ["add", "README.md", ".gitignore"]);
         git(&path, ["commit", "-m", "initial"]);
         let base = output(&path, ["rev-parse", "HEAD"]);
@@ -929,7 +933,10 @@ fn multiple_repositories_are_idempotent_capture_commits_and_refuse_dirty_cleanup
     assert!(matches!(
         f.manager.capture_commit_refs(
             &f.coder,
-            CaptureWorkspaceCommits { workspace_id: workspace.id, expected_head: inspection.head.commit_id.clone() },
+            CaptureWorkspaceCommits {
+                workspace_id: workspace.id,
+                expected_head: inspection.head.commit_id.clone()
+            },
             IdempotencyKey("capture-untracked".into())
         ),
         Err(CoreError::Recoverable(_))
@@ -948,34 +955,55 @@ fn multiple_repositories_are_idempotent_capture_commits_and_refuse_dirty_cleanup
     ));
     assert!(worktree.exists());
     fs::remove_file(worktree.join("dirty.txt")).unwrap();
-    let ignored_only = f.manager.inspect_workspace(
-        &f.coder,
-        InspectWorkspace { workspace_id: workspace.id },
-    ).unwrap();
+    let ignored_only = f
+        .manager
+        .inspect_workspace(
+            &f.coder,
+            InspectWorkspace {
+                workspace_id: workspace.id,
+            },
+        )
+        .unwrap();
     assert!(ignored_only.capture_ready);
     assert!(!ignored_only.clean);
     assert!(ignored_only.changed_paths.contains(&"ignored.txt".into()));
     assert_eq!(
-        f.manager.capture_commit_refs(
-            &f.coder,
-            CaptureWorkspaceCommits { workspace_id: workspace.id, expected_head: inspection.head.commit_id.clone() },
-            IdempotencyKey("capture-with-ignored".into())
-        ).unwrap().value.len(),
+        f.manager
+            .capture_commit_refs(
+                &f.coder,
+                CaptureWorkspaceCommits {
+                    workspace_id: workspace.id,
+                    expected_head: inspection.head.commit_id.clone()
+                },
+                IdempotencyKey("capture-with-ignored".into())
+            )
+            .unwrap()
+            .value
+            .len(),
         1
     );
     assert!(matches!(
         f.manager.cleanup_workspace(
             &f.supervisor,
-            CleanupWorkspace { workspace_id: workspace.id },
+            CleanupWorkspace {
+                workspace_id: workspace.id
+            },
             IdempotencyKey("ignored-cleanup".into())
         ),
         Err(CoreError::Recoverable(_))
     ));
     fs::write(worktree.join("change.txt"), "tracked but not committed").unwrap();
-    assert!(!f.manager.inspect_workspace(
-        &f.coder,
-        InspectWorkspace { workspace_id: workspace.id }
-    ).unwrap().capture_ready);
+    assert!(
+        !f.manager
+            .inspect_workspace(
+                &f.coder,
+                InspectWorkspace {
+                    workspace_id: workspace.id
+                }
+            )
+            .unwrap()
+            .capture_ready
+    );
     fs::write(worktree.join("change.txt"), "captured change\n").unwrap();
     fs::remove_dir_all(worktree.join("target")).unwrap();
     fs::remove_dir_all(worktree.join(".workmux-local")).unwrap();
@@ -1286,7 +1314,7 @@ fn concurrent_requests_share_one_assignment_repository_workspace() {
     let handle_a = std::thread::spawn(move || {
         manager_a.request_workspace(&context_a, request_a, IdempotencyKey("parallel-a".into()))
     });
-    let manager_b = f.manager.clone();
+    let manager_b = GitWorkspaceManager::new(f.db.clone(), &f.manager.root).unwrap();
     let context_b = f.coder.clone();
     let request_b = request.clone();
     let handle_b = std::thread::spawn(move || {
@@ -1323,4 +1351,39 @@ fn concurrent_requests_share_one_assignment_repository_workspace() {
         )
         .unwrap();
     assert_eq!(intents.items.len(), 1);
+}
+
+#[test]
+fn concurrent_workspace_creation_reports_busy_without_corrupting_the_intent() {
+    let f = fixture(1);
+    let (repository, base) = &f.repos[0];
+    let (_, _, assignment, _) = f
+        .manager
+        .authorized_assignment(&f.coder, f.task_id)
+        .unwrap();
+    let guard = f
+        .manager
+        .lock_workspace_creation(&assignment.id, repository.id)
+        .unwrap();
+    let request = WorkspaceRequest {
+        task_id: f.task_id,
+        repository_id: repository.id,
+        base_commit: base.clone(),
+    };
+    let other = GitWorkspaceManager::new(f.db.clone(), &f.manager.root).unwrap();
+    let error = other
+        .request_workspace(&f.coder, request.clone(), IdempotencyKey("busy".into()))
+        .unwrap_err();
+    assert!(
+        matches!(error, CoreError::Recoverable(ref reason) if reason.contains("already being reconciled"))
+    );
+    drop(guard);
+    let first = f
+        .manager
+        .request_workspace(&f.coder, request.clone(), IdempotencyKey("first".into()))
+        .unwrap();
+    let retried = other
+        .request_workspace(&f.coder, request, IdempotencyKey("busy".into()))
+        .unwrap();
+    assert_eq!(first.value.id, retried.value.id);
 }

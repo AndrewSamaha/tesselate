@@ -342,7 +342,15 @@ pub enum DispositionKind {
     Deferred,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ResolvedFindingAssessment {
+    pub finding_id: FindingId,
+    pub reason: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Review {
+    #[serde(default)]
+    pub resolved_findings: Vec<ResolvedFindingAssessment>,
     #[serde(default)]
     pub unverified: Vec<String>,
     pub id: ReviewId,
@@ -577,6 +585,8 @@ pub struct ReadMessages {
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SubmitReview {
+    #[serde(default)]
+    pub resolved_findings: Vec<ResolvedFindingAssessment>,
     #[serde(default)]
     pub unverified: Vec<String>,
     pub round_id: ReviewRoundId,

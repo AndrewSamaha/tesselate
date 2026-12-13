@@ -22,10 +22,12 @@ assert.match(reviewer, /Never start an app, engine, Redis, or other shared servi
 assert.match(reviewer, /never edit files to make a check pass/);
 assert.doesNotMatch(reviewer, /Do not .{0,40}run tests/);
 
-// The OMP harness has no isolated checkout to execute in; keep the old restriction.
-for (const role of ["coder", "reviewer"] as const) {
-  assert.match(workerCommands(omp, role), /Do not edit files, invoke shell, run tests/);
-}
+// OMP coders have task checkouts and shell tools; read-only OMP roles do not.
+assert.match(workerCommands(omp, "coder"), /edit files and commit in this isolated task worktree/);
+assert.match(workerCommands(omp, "coder"), /run service-free checks/);
+assert.doesNotMatch(workerCommands(omp, "coder"), /Do not edit files, invoke shell, run tests/);
+assert.match(workerCommands(omp, "reviewer"), /Do not edit files, invoke shell, run tests/);
+assert.match(agentCommands(omp), /Do not edit files, invoke shell, run tests/);
 
 // The coder's report is passed to reviewers as a claim to verify.
 import { readFileSync } from "node:fs";

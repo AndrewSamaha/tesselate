@@ -452,6 +452,11 @@ python3 freehand/smoke.py
 
 ## Reasoning Supervision (Opt-In)
 
+This currently requires a protocol-capable harness adapter. Stock Freehand/OMP
+lack the required startup/confined-reasoning protocol and fail closed; fake-adapter
+test success is not a claim of production harness support. See the guide before
+enabling it on a real run.
+
 New explicit workflow graphs can enable checkpoint reasoning with
 `"supervision": {"enabled": true}` in the Freehand start request. SQLite stores
 immutable specifications, decisions, finding groups, instruction manifests, and

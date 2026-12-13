@@ -205,6 +205,12 @@ impl ReviewCoordinator {
             ));
         }
         let (round, round_revision) = self.load_round(request.round_id)?;
+        let mut assessed = HashSet::new();
+        if request.resolved_findings.len() > 100 || request.resolved_findings.iter().any(|a|
+            !round.previous_finding_ids.contains(&a.finding_id) || !assessed.insert(a.finding_id)
+            || a.reason.trim().is_empty() || a.reason.len() > 2000) {
+            return Err(CoreError::Invalid("resolved findings need unique prior-round IDs and explicit scoped reviewer assessments".into()));
+        }
         let (task_record, task_revision) = self.load_task(round.task_id)?;
         if task_record.task.status != TaskStatus::InReview
             || !same_refs(&task_record.task.submitted_commits, &round.commit_refs)
@@ -263,6 +269,7 @@ impl ReviewCoordinator {
             json!({"round_id":round.id,"passed":request.passed,"finding_count":request.findings.len()}),
         );
         let review = Review {
+            resolved_findings: request.resolved_findings.clone(),
             unverified: request.unverified.clone(),
             id: ReviewId::new(),
             round_id: round.id,
