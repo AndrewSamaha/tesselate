@@ -7,7 +7,28 @@ adopted. Provider token/cost/billing/usage metering is **out of scope**, not a
 pending deliverable. Existing provider-limit errors and credential protections
 are unchanged.
 
-## Capability Reality
+## Revised Target And Implementation Gap
+
+The approved target now requires **unmodified stock harnesses**. No Freehand
+changes, custom capability strings, confined-reasoning protocol, startup event,
+or live injection channel are prerequisites. Tesselate must use ordinary
+prompt/result interfaces, record prompt/launch/model-ack evidence separately,
+and deliver guidance at invocation boundaries. See specification sections 3.1,
+4.3, 6.3, 9, and 11.1 for execution, trust limits, role prompts, and acceptance.
+
+**This is a specification revision, not an implemented stock execution path.**
+The capability checks, startup-receipt gates, and custom-protocol tests described
+below remain current implementation behavior. They must change on Tesselate's
+side; do not modify Freehand or add fake protocol advertisements to bypass them.
+The commands below describe that existing path, not a stock-harness setup recipe.
+
+The revised target retains controller authority, required independent reviews,
+exact-SHA validation, bounded attempts, and recovery. It replaces mandatory
+runtime receipts with honest prompt/launch/model-ack evidence, makes live steering
+optional, and requires cancellation/reconciliation when work must stop now.
+Same-user shell agents are not sandboxed by prompts or separate worktrees.
+
+## Current Capability Reality
 
 Do not enable supervision expecting a prompt to add capabilities to a harness.
 The installed stock Freehand help documents JSON execution and resume, but not a
@@ -35,9 +56,12 @@ both. Controls require matching acknowledgment events. No controller credential
 is given to a model. This is not an unsupported launcher fallback or permission
 to modify another repository/installed harness.
 
-Implementing these interfaces in a stock external harness is an external
-capability blocker. Until it has a real supported adapter, keep the affected
-mode blocked. Legacy, non-opted-in execution is not silently migrated.
+These interfaces describe the superseded custom-protocol design. Their absence
+currently blocks the affected supervised implementation, but is no longer an
+external harness deliverable. The pending fix belongs in Tesselate's execution,
+delivery, and acceptance rules. Until implemented and verified, do not claim
+stock supervised support or bypass the checks by inventing receipts. Legacy,
+non-opted-in execution is not silently migrated.
 
 ## Start And Observe
 
@@ -230,7 +254,7 @@ process state remain deliberate safety boundaries, not successful recoveries.
 External notification transports/dashboards are not added; durable status and
 milestone replay remain available without them. Provider metering is excluded,
 not deferred. Do not describe this delivery as full target support while these
-limits or the external adapter blockers remain.
+limits or the pending stock-harness implementation gap remain.
 
 ## Service-Free Verification
 
