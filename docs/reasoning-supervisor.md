@@ -246,6 +246,15 @@ Liaison permissions do not include task/review/evidence mutations or completion.
   `node <path>` or `bun <path>` command. The controller pins its payload/source,
   runs that same test against rejected and revised implementations, and never
   overwrites original source or weakens the full integration validation command.
+  A plan may cover several finding groups in the same correction action. Probe
+  identity and recorded coverage describe the entire immutable plan, so those
+  groups share one before/after pair. Resolution remains group-scoped: each
+  group still needs explicit independent reviewer assessments. A terminal probe
+  receipt can be reconciled after a controller restart without rerunning its
+  child. Retained legacy group-scoped probes block new execution with an explicit
+  reconciliation error; they are not silently migrated, discarded or rerun. This
+  does not authorize recovery from an applied stop. Evidence admission reports the
+  specific rejection, including expected/submitted plan coverage.
 - Reasoning artifacts are immutable typed blobs admitted from controller-received
   advisory Markdown, not model-selected filesystem paths. Lookup enforces an
   8 KiB excerpt, eight reads, 64 KiB aggregate and a 30-second checkpoint clock,

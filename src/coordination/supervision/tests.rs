@@ -1645,3 +1645,108 @@ fn expired_assessment_windows_cannot_be_started() {
     let state = f.command_as(&f.ctx, recovery_apply(&p)).unwrap().value;
     assert_eq!(state.checkpoints.last().unwrap().attempts, 1);
 }
+
+fn shared_plan_evidence_fixture() -> (Fixture, RegressionPlan, CheckEvidence) {
+    let (f, checkpoint) = recovery_fixture();
+    let action = f.state().actions[0].clone();
+    let mut plan = RegressionPlan {
+        id: String::new(),
+        action_id: action.id,
+        finding_ids: action.decision.finding_groups.iter().flat_map(|g| g.finding_ids.clone()).collect(),
+        source: checkpoint.candidate.unwrap(),
+        path: ".tesselate-regressions/shared.cjs".into(),
+        command: "node .tesselate-regressions/shared.cjs".into(),
+        content: "process.exit(1);\n".into(),
+        payload_hash: String::new(),
+    };
+    plan.payload_hash = format!("{:x}", Sha256::digest(plan.content.as_bytes()));
+    plan.id = digest(&(&plan.action_id, &plan.source, &plan.command, &plan.path, &plan.payload_hash)).unwrap();
+    f.command(Command::RegisterRegression { plan: plan.clone() });
+    let now = Utc::now();
+    let evidence = CheckEvidence {
+        id: "shared-plan-before".into(),
+        candidate: plan.source.clone(),
+        spec_revision: 1,
+        regression_plan: Some(plan.id.clone()),
+        purpose: CheckPurpose::RegressionBefore,
+        finding_ids: plan.finding_ids.clone(),
+        command: plan.command.clone(),
+        worktree: "/fixture/probe".into(),
+        dirty: false,
+        started_at: now,
+        finished_at: now,
+        exit_code: 1,
+        log: "/fixture/probe.log".into(),
+    };
+    (f, plan, evidence)
+}
+
+#[test]
+fn shared_plan_evidence_requires_entire_plan_coverage() {
+    let (f, plan, evidence) = shared_plan_evidence_fixture();
+    assert_eq!(plan.finding_ids.len(), 2);
+    let mut partial = evidence.clone();
+    partial.finding_ids.truncate(1);
+    let before = f.state();
+    let error = f.command_as(&f.ctx, Command::Evidence { evidence: partial }).unwrap_err().to_string();
+    assert!(error.contains("regression-plan coverage mismatch"), "{error}");
+    for id in &plan.finding_ids {
+        assert!(error.contains(&id.0.to_string()), "expected IDs must be diagnostic: {error}");
+    }
+    assert_eq!(f.state(), before, "rejected evidence does not mutate history");
+    let state = f.command(Command::Evidence { evidence: evidence.clone() });
+    assert_eq!(state.evidence, vec![evidence]);
+    assert!(state.resolutions.is_empty(), "full-plan evidence alone resolves no finding");
+}
+
+#[test]
+fn validation_evidence_errors_identify_the_rejected_condition() {
+    for (change, expected) in [
+        ("revision", "stale validation evidence specification revision"),
+        ("plan", "unknown validation evidence regression plan"),
+        ("command", "command differs from regression plan"),
+        ("purpose", "cannot replace full validation"),
+        ("dirty", "dirty validation evidence worktree"),
+        ("time", "finished before it started"),
+        ("log", "requires log and worktree paths"),
+        ("worktree", "requires log and worktree paths"),
+        ("duplicate", "duplicate validation evidence ID"),
+        ("verification", "command differs from approved verification"),
+    ] {
+        let (f, _, mut evidence) = shared_plan_evidence_fixture();
+        match change {
+            "revision" => evidence.spec_revision += 1,
+            "plan" => evidence.regression_plan = Some("unknown-plan".into()),
+            "command" => evidence.command = "node another.cjs".into(),
+            "purpose" => evidence.purpose = CheckPurpose::Validation,
+            "dirty" => evidence.dirty = true,
+            "time" => evidence.finished_at = evidence.started_at - chrono::Duration::seconds(1),
+            "log" => evidence.log.clear(),
+            "worktree" => evidence.worktree.clear(),
+            "duplicate" => { f.command(Command::Evidence { evidence: evidence.clone() }); }
+            "verification" => evidence.regression_plan = None,
+            _ => unreachable!(),
+        }
+        let before = f.state();
+        let error = f.command_as(&f.ctx, Command::Evidence { evidence }).unwrap_err().to_string();
+        assert!(error.contains(expected), "{change}: {error}");
+        assert_eq!(f.state(), before, "{change}: rejection must be atomic");
+    }
+}
+
+#[test]
+fn shared_plan_registration_cannot_change_payload_or_claim_unknown_findings() {
+    let (f, plan, _) = shared_plan_evidence_fixture();
+    let before = f.state();
+    let mut changed = plan.clone();
+    changed.content.push_str("// changed\n");
+    assert!(f.command_as(&f.ctx, Command::RegisterRegression { plan: changed }).unwrap_err()
+        .to_string().contains("immutable regression plan identity conflict"));
+    let mut unknown = plan;
+    unknown.finding_ids.push(FindingId::new());
+    unknown.path = ".tesselate-regressions/unknown.cjs".into();
+    unknown.command = format!("node {}", unknown.path);
+    unknown.id = digest(&(&unknown.action_id, &unknown.source, &unknown.command, &unknown.path, &unknown.payload_hash)).unwrap();
+    assert!(f.command_as(&f.ctx, Command::RegisterRegression { plan: unknown }).is_err());
+    assert_eq!(f.state(), before);
+}

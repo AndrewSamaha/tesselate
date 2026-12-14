@@ -17,6 +17,10 @@ const binary = join(dirname(fileURLToPath(import.meta.url)), "..", "target", "de
 const cases: Array<[string, () => Promise<void>]> = [
   ["reasoning-correction-dispatch", () => runReasoningSmoke(binary,2,false,false,false,"correction-dispatch")],
   ["reasoning-checkpoint-recovery", () => runReasoningSmoke(binary,2,false,false,false,"checkpoint-recovery")],
+  ["reasoning-shared-regression", () => runReasoningSmoke(binary,2,false,false,false,"shared-regression")],
+  ["reasoning-shared-regression-crash", () => runReasoningSmoke(binary,2,false,false,false,"shared-regression-crash")],
+  ["reasoning-shared-regression-legacy", () => runReasoningSmoke(binary,2,false,false,false,"shared-regression-legacy")],
+  ["reasoning-shared-regression-partial", () => runReasoningSmoke(binary,2,false,false,false,"shared-regression-partial")],
   ["reasoning-correction-dispatch-crash", () => runReasoningSmoke(binary,2,false,false,false,"crash-correction-dispatch")],
   ["reasoning-freehand-correction-dispatch", () => runReasoningSmoke(binary,2,false,true,false,"correction-dispatch")],
   ["stock-unknown", () => runReasoningSmoke(binary,2,false,false,false,"stock-unknown")],

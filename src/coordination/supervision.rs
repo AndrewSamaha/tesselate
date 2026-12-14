@@ -1809,27 +1809,38 @@ pub fn execute(
         Command::Evidence { evidence } => {
             validate_commit(&evidence.candidate)?;
             bounded(&evidence.id, 200, "evidence ID")?;
-            if evidence.spec_revision != state.current().revision
-                || (if let Some(id) = &evidence.regression_plan {
-                    !state.regression_plans.iter().any(|p| {
-                        &p.id == id
-                            && p.command == evidence.command
-                            && p.finding_ids
-                                .iter()
-                                .all(|id| evidence.finding_ids.contains(id))
-                    }) || evidence.purpose == CheckPurpose::Validation
-                } else {
-                    evidence.command != state.current().content.verification
-                })
-                || evidence.dirty
-                || evidence.finished_at < evidence.started_at
-                || evidence.log.is_empty()
-                || evidence.worktree.is_empty()
-                || state.evidence.iter().any(|e| e.id == evidence.id)
-            {
-                return Err(invalid(
-                    "invalid, duplicate, dirty or stale validation evidence",
-                ));
+            if evidence.spec_revision != state.current().revision {
+                return Err(invalid("stale validation evidence specification revision"));
+            }
+            if let Some(id) = &evidence.regression_plan {
+                let plan = state.regression_plans.iter().find(|p| &p.id == id)
+                    .ok_or_else(|| invalid("unknown validation evidence regression plan"))?;
+                if plan.command != evidence.command {
+                    return Err(invalid("validation evidence command differs from regression plan"));
+                }
+                if !plan.finding_ids.iter().all(|id| evidence.finding_ids.contains(id)) {
+                    return Err(invalid(format!(
+                        "regression-plan coverage mismatch: expected {}, submitted {}",
+                        json!(plan.finding_ids), json!(evidence.finding_ids)
+                    )));
+                }
+                if evidence.purpose == CheckPurpose::Validation {
+                    return Err(invalid("regression-plan evidence cannot replace full validation"));
+                }
+            } else if evidence.command != state.current().content.verification {
+                return Err(invalid("validation evidence command differs from approved verification"));
+            }
+            if evidence.dirty {
+                return Err(invalid("dirty validation evidence worktree"));
+            }
+            if evidence.finished_at < evidence.started_at {
+                return Err(invalid("validation evidence finished before it started"));
+            }
+            if evidence.log.is_empty() || evidence.worktree.is_empty() {
+                return Err(invalid("validation evidence requires log and worktree paths"));
+            }
+            if state.evidence.iter().any(|e| e.id == evidence.id) {
+                return Err(invalid("duplicate validation evidence ID"));
             }
             state.evidence.push(evidence.clone());
         }

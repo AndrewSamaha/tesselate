@@ -1804,10 +1804,24 @@ async function registerRegressionPlans(config:Config,record:RunRecord,lane:TaskL
 }
 async function regressionProbe(config:Config,record:RunRecord,lane:TaskLane,head:string,purpose:"regression_before"|"regression_after",findingIds:string[],actionId:string,plan?:RegressionPlan):Promise<string> {
   const state=(await supervisionSnapshot(config,record))!;
-  const coverage=[...new Set(findingIds)].sort();
-  const id=`probe:${createHash("sha256").update(canonical([purpose,lane.task_id,head,state.revisions.at(-1)!.revision,actionId,coverage,plan?.id ?? null])).digest("hex")}`;
+  if (plan && (plan.action_id !== actionId || !findingIds.every(id => plan.finding_ids.includes(id)))) {
+    throw new Error("Regression plan does not cover this correction group");
+  }
+  // An execution checks the whole immutable plan; reviewed groups may share its evidence.
+  const coverage=[...new Set(plan?.finding_ids ?? findingIds)].sort();
+  const probeId = (ids:string[]) => `probe:${createHash("sha256").update(canonical([purpose,lane.task_id,head,state.revisions.at(-1)!.revision,actionId,ids,plan?.id ?? null])).digest("hex")}`;
+  const id=probeId(coverage);
   const prior=state.evidence?.find(e=>e.id===id);
   if(prior) {if(!coverage.every(id=>prior.finding_ids.includes(id)))throw new Error("Regression evidence coverage mismatch");return id;}
+  if (plan) {
+    const action=state.actions?.find(a=>a.id===actionId);
+    for (const group of (action?.decision.finding_groups ?? []) as CorrectionGroup[]) {
+      const legacyId=probeId([...new Set(group.finding_ids)].sort());
+      if (legacyId!==id && record.probes?.[legacyId]) {
+        throw new Error(`regression-evidence-reconciliation-required: retained group-scoped probe ${legacyId}; preserve its execution and receipt before adopting full-plan coverage`);
+      }
+    }
+  }
   const cwd=join(config.state_dir,"omp-runs",record.run_id,`probe-${id.slice(6,30)}`);
   const check:ValidationState=(record.probes ??= {})[id] ??= {};
   if (plan && purpose==="regression_before" && existsSync(join(cwd,plan.path))) {
@@ -1837,6 +1851,7 @@ async function regressionProbe(config:Config,record:RunRecord,lane:TaskLane,head
     unlinkSync(join(cwd,plan.path));
   }
   await verifyCheckout(cwd,head,"HEAD");
+  if (plan) faultInjector?.("before-regression-evidence");
   await supervisionCommand(config,record,{kind:"evidence",evidence:{id,purpose,finding_ids:coverage,regression_plan:plan?.id ?? null,candidate:{repository_id:record.repository_id,commit_id:head},spec_revision:state.revisions.at(-1)!.revision,
     command:plan?.command ?? record.spec.validation_command,worktree:cwd,dirty:false,started_at:check.validation_started_at,finished_at:check.validation_finished_at,exit_code:exit,log:check.validation_log}},`probe:${id}`);
   return id;
