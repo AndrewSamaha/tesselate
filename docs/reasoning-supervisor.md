@@ -269,6 +269,25 @@ Liaison permissions do not include task/review/evidence mutations or completion.
   Amendments cannot discard live/ambiguous validation; an expired pre-spawn intent
   cannot start a child. Worker check claims are not controller validation.
 
+## Driver Operational Authority
+
+An attached Driver can use `feature repair` with a reason and an explicit batch
+of stop supersessions, checkpoint retries, verified regression-probe imports,
+or unadmitted probe retries. The native `workflow.repair` capability is general
+operational authority: no historical error signature or new human approval
+preview is required. Native transactions fence the current run, work evidence,
+attachment and projection; an audit receipt records every target and imported
+execution's provenance. Existing records are retained, not patched by hand.
+
+Live/ambiguous execution, human-owned choices, immutable admitted evidence,
+independent reviewer assessments, final validation, attempts and run limits keep
+their separate protections. Retrying an undecided checkpoint refreshes its
+bounded assessment window, not its spent attempt count or run deadline. Driver
+credentials default to 72 hours and renew during active controller operation;
+other role sessions remain 12 hours. These operations add no gameplay tick work;
+receipt import reads at most 256 KiB each for request/receipt and streams at most
+64 MiB of log per import, with at most 32 operations per transaction.
+
 ## Recovery Limits And Deferred Scope
 
 `feature reconcile` can inspect/revalidate exact terminal receipts without

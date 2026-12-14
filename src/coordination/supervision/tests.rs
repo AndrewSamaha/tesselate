@@ -1750,3 +1750,156 @@ fn shared_plan_registration_cannot_change_payload_or_claim_unknown_findings() {
     assert!(f.command_as(&f.ctx, Command::RegisterRegression { plan: unknown }).is_err());
     assert_eq!(f.state(), before);
 }
+
+fn driver_repair(reason: &str) -> DriverRepair {
+    DriverRepair { reason: reason.into(), supersede_checkpoints: vec![], retry_checkpoints: vec![], import_probes: vec![], retry_probes: vec![] }
+}
+
+#[test]
+fn attached_driver_can_release_arbitrary_operational_stops_without_an_extra_preview() {
+    let f = Fixture::new(); f.initialize(Phase::Implementation);
+    let c = f.checkpoint(Action::Stop {});
+    f.command(Command::Apply { checkpoint_id: c.id });
+    let run: Run = f.db.load(EntityKind::Run, &f.run.0.to_string()).unwrap().unwrap().0;
+    f.command(Command::RecordProjection { record: json!({"version":1,"run_id":f.run,"project_id":run.project_id,"phase":"coding","workers":{}}) });
+    let before = f.state();
+    let repair = DriverRepair { supersede_checkpoints: vec![c.id], ..driver_repair("Resume after an operational failure; no error-string allowlist") };
+    for role in [Role::Supervisor, Role::Coder, Role::Reviewer, Role::Cli] {
+        let ctx = SessionContext::validated(SessionId::new(), ActorId::new(), role);
+        assert!(matches!(f.command_as(&ctx, Command::DriverRepair { repair: repair.clone() }), Err(CoreError::Forbidden)));
+    }
+    let stale = SessionContext::validated(SessionId::new(), f.driver.actor_id(), Role::Driver);
+    assert!(matches!(f.command_as(&stale, Command::DriverRepair { repair: repair.clone() }), Err(CoreError::Forbidden)));
+    let state = f.command_as(&f.driver, Command::DriverRepair { repair }).unwrap().value;
+    assert_eq!(state.checkpoints.last().unwrap().status, CheckpointStatus::Superseded);
+    assert_eq!(state.checkpoints.last().unwrap().proposal, c.proposal);
+    assert_eq!(state.actions, before.actions);
+    assert_eq!(state.revisions, before.revisions);
+    assert_eq!(state.driver_repairs.last().unwrap().actor, f.driver.actor_id());
+    assert_eq!(f.db.load::<Run>(EntityKind::Run, &f.run.0.to_string()).unwrap().unwrap().0, run);
+}
+
+#[test]
+fn driver_checkpoint_retry_preserves_history_and_spent_attempts() {
+    let (f, c) = recovery_fixture();
+    let mut historical = f.state();
+    historical.checkpoints.last_mut().unwrap().error = Some("any operational error, not a known special case".into());
+    recovery_store(&f, EntityKind::Supervision, f.run.0.to_string(), json!(historical));
+    let repair = DriverRepair { retry_checkpoints: vec![c.id], ..driver_repair("Retry the remaining assessment attempt") };
+    let state = f.command_as(&f.driver, Command::DriverRepair { repair }).unwrap().value;
+    let next = state.checkpoints.last().unwrap();
+    assert_eq!(next.supersedes, Some(c.id)); assert_eq!(next.attempts, 1);
+    assert!(next.assessment_deadline_at.unwrap() <= Utc::now() + chrono::Duration::seconds(600));
+    let retry = f.command_as(&f.ctx, Command::Start { checkpoint_id: next.id }).unwrap().value;
+    assert_eq!(retry.checkpoints.last().unwrap().attempts, 2);
+    let exhausted = DriverRepair { retry_checkpoints: vec![next.id], ..driver_repair("Cannot grant a third attempt") };
+    assert!(f.command_as(&f.driver, Command::DriverRepair { repair: exhausted }).is_err());
+    let old = state.checkpoints.iter().find(|p| p.id == c.id).unwrap();
+    assert_eq!(old.packet, c.packet); assert_eq!(old.attempts, 1);
+}
+
+struct DriverProbeFixture {
+    f: Fixture,
+    root: std::path::PathBuf,
+    repair: DriverRepair,
+    original: Value,
+}
+impl Drop for DriverProbeFixture {
+    fn drop(&mut self) { let _ = std::fs::remove_dir_all(self.root.parent().unwrap()); }
+}
+fn driver_probe_fixture() -> DriverProbeFixture {
+    let (f, plan, _) = shared_plan_evidence_fixture();
+    let action = f.state().actions[0].clone();
+    let task = action.task_id.unwrap();
+    let mut ids = action.decision.finding_groups[0].finding_ids.clone(); ids.sort_by_key(|id| id.0);
+    let probe_id = format!("probe:{}", digest(&json!(["regression_before",task,action.candidate.as_ref().unwrap().commit_id,1,action.id,ids,plan.id])).unwrap());
+    let root = std::env::temp_dir().join(format!("tesselate-driver-probe-{}", Uuid::new_v4())).join(f.run.0.to_string());
+    std::fs::create_dir_all(&root).unwrap();
+    let id = Uuid::new_v4();
+    let log = root.join(format!("probe-regression_before-{id}.log"));
+    std::fs::write(&log, "expected pre-fix assertion failure\n").unwrap();
+    let request_path = format!("{}.request.json",log.display()); let receipt_path = format!("{}.receipt.json",log.display());
+    let started = Utc::now() - chrono::Duration::seconds(2); let finished = Utc::now(); let deadline = Utc::now() + chrono::Duration::seconds(60);
+    let cwd = root.join(format!("probe-{}", &probe_id[6..30]));
+    let receipt = json!({"id":id,"finished_at":finished,"code":1,"signal":null,"timed_out":false,"cancelled":false,"launched":true,
+        "log_hash":format!("{:x}",Sha256::digest(std::fs::read(&log).unwrap()))});
+    let request = json!({"binary":"/bin/sh","args":["-c",plan.command],"cwd":cwd,"prompt":null,"id":id,"deadline":deadline,"receipt":receipt_path,"log":log});
+    std::fs::write(&receipt_path,serde_json::to_vec(&receipt).unwrap()).unwrap();
+    std::fs::write(&request_path,serde_json::to_vec(&request).unwrap()).unwrap();
+    let probe = json!({"validation_attempts":1,"validation_started_at":started,"validation_finished_at":finished,"validation_log":log,"validation_failed":"Validation failed (1)",
+        "validation_execution":{"id":id,"sha":action.candidate.as_ref().unwrap().commit_id,"command":plan.command,"cwd":cwd,"deadline":deadline,"started_at":started,"log":log,
+            "receipt":receipt_path,"request":request_path,"spawn_requested":true,"outcome":"failed","terminal":receipt}});
+    let run: Run = f.db.load(EntityKind::Run,&f.run.0.to_string()).unwrap().unwrap().0;
+    let original = json!({"version":1,"run_id":f.run,"project_id":run.project_id,"repository_id":plan.source.repository_id,"phase":"coding","workers":{},"integration_dir":root.join("integration"),
+        "graph":{"lanes":{"fixture":{"task_id":task,"last_head":plan.source.commit_id}}},"probes":{probe_id.clone():probe}});
+    f.command(Command::RecordProjection { record: original.clone() });
+    let repair = DriverRepair { import_probes:vec![ProbeImport {probe_id,plan_id:plan.id,purpose:CheckPurpose::RegressionBefore}],..driver_repair("Adopt a retained controller receipt with complete plan coverage") };
+    DriverProbeFixture { f, root, repair, original }
+}
+
+#[test]
+fn driver_can_import_verified_probe_with_full_coverage_without_rewriting_old_execution() {
+    let fixture = driver_probe_fixture(); let f = &fixture.f;
+    let before = f.state();
+    let state = f.command_as(&f.driver, Command::DriverRepair { repair:fixture.repair.clone() }).unwrap().value;
+    assert_eq!(state.evidence.len(),1); assert_eq!(state.evidence[0].finding_ids.len(),2);
+    assert_eq!(state.evidence[0].exit_code,1); assert!(state.resolutions.is_empty());
+    assert_eq!(state.checkpoints,before.checkpoints); assert_eq!(state.attempts,before.attempts);
+    let record: ControllerRecord = f.db.load(EntityKind::ControllerRecord,&f.run.0.to_string()).unwrap().unwrap().0;
+    assert_eq!(record.record,fixture.original);
+    let provenance = &state.driver_repairs[0].imported_probes[0];
+    assert_eq!(provenance.probe_id,fixture.repair.import_probes[0].probe_id);
+    assert_eq!(provenance.evidence_id,state.evidence[0].id);
+}
+
+#[test]
+fn driver_probe_import_rejects_tampering_and_wrong_scope_atomically() {
+    for change in ["log","receipt","request","candidate","plan","live","unknown"] {
+        let fixture = driver_probe_fixture(); let f = &fixture.f; let mut record = fixture.original.clone(); let mut repair = fixture.repair.clone();
+        let id = repair.import_probes[0].probe_id.clone(); let e = &record["probes"][&id]["validation_execution"];
+        match change {
+            "log" => std::fs::write(e["log"].as_str().unwrap(),"changed log").unwrap(),
+            "receipt" => std::fs::write(e["receipt"].as_str().unwrap(),"{}").unwrap(),
+            "request" => std::fs::write(e["request"].as_str().unwrap(),"{}").unwrap(),
+            "candidate" => record["probes"][&id]["validation_execution"]["sha"] = json!("b".repeat(40)),
+            "plan" => repair.import_probes[0].plan_id = "unknown".into(),
+            "live" => record["probes"][&id]["validation_execution"]["terminal"] = Value::Null,
+            "unknown" => record["workers"] = json!({"worker":{"finished":false}}),
+            _ => unreachable!(),
+        }
+        f.command(Command::RecordProjection { record });
+        let before = f.state();
+        assert!(f.command_as(&f.driver, Command::DriverRepair { repair }).is_err(),"{change}");
+        assert_eq!(f.state(),before,"{change}: rejected repair must be atomic");
+    }
+}
+
+#[test]
+fn driver_probe_retry_archives_execution_without_resetting_retry_accounting() {
+    let fixture = driver_probe_fixture(); let f = &fixture.f;
+    let id = fixture.repair.import_probes[0].probe_id.clone();
+    let repair = DriverRepair {retry_probes:vec![id.clone()],..driver_repair("Authorize one retained probe retry")};
+    f.command_as(&f.driver,Command::DriverRepair {repair}).unwrap();
+    let record: ControllerRecord = f.db.load(EntityKind::ControllerRecord,&f.run.0.to_string()).unwrap().unwrap().0;
+    let probe = &record.record["probes"][&id];
+    assert_eq!(probe["validation_attempts"],1);assert!(probe.get("validation_execution").is_none());
+    assert_eq!(probe["validation_history"][0],fixture.original["probes"][&id]["validation_execution"]);
+}
+
+#[test]
+fn driver_repairs_do_not_answer_human_questions_or_overlap_unknown_attempts() {
+    let f = Fixture::new(); f.initialize(Phase::Implementation);
+    let c = f.checkpoint(Action::Escalate { question: Question { question:"A product decision".into(),choices:vec!["keep".into(),"change".into()],
+        recommendation:"keep".into(),rationale:"The person owns it".into(),blocked:"implementation".into() } });
+    let run: Run = f.db.load(EntityKind::Run,&f.run.0.to_string()).unwrap().unwrap().0;
+    f.command(Command::RecordProjection {record:json!({"version":1,"run_id":f.run,"project_id":run.project_id,"phase":"coding","workers":{}})});
+    let before = f.state();
+    assert!(f.command_as(&f.driver,Command::DriverRepair {repair:DriverRepair {supersede_checkpoints:vec![c.id],..driver_repair("Cannot substitute for the person's answer")}}).is_err());
+    assert_eq!(f.state(),before);
+    let mut pending = before;
+    pending.attempts.push(ExecutionAttempt {id:Uuid::new_v4(),label:"unknown".into(),role:"coder".into(),task_id:None,recovery:None,
+        started_at:Utc::now(),deadline_at:Utc::now()+chrono::Duration::minutes(1),outcome:AttemptOutcome::Unknown,receipt:None});
+    recovery_store(&f,EntityKind::Supervision,f.run.0.to_string(),json!(pending));
+    let error = f.command_as(&f.driver,Command::DriverRepair {repair:DriverRepair {retry_checkpoints:vec![c.id],..driver_repair("Cannot overlap unknown work")}}).unwrap_err();
+    assert!(error.to_string().contains("live or ambiguous"),"{error}");
+}

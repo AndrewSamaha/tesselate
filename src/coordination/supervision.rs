@@ -14,6 +14,8 @@ use uuid::Uuid;
 mod authority;
 mod retrieval;
 mod recovery;
+mod driver;
+pub use driver::{DriverRepair, DriverRepairReceipt, ProbeImport};
 pub use recovery::RecoveryPreview;
 pub use authority::*;
 pub use retrieval::*;
@@ -288,6 +290,8 @@ pub struct SupervisionState {
     pub previews: Vec<Preview>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recovery_previews: Vec<RecoveryPreview>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub driver_repairs: Vec<DriverRepairReceipt>,
     #[serde(default)]
     pub actions: Vec<ActionIntent>,
     #[serde(default)]
@@ -345,6 +349,7 @@ pub struct CommandRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
+    DriverRepair { repair: DriverRepair },
     PreviewRecovery {
         id: Uuid,
         checkpoint_id: Uuid,
@@ -764,13 +769,17 @@ pub fn execute(
             | Command::PreviewAlternative { .. }
             | Command::PreviewRecovery { .. }
     );
-    if (!resolving && !(presenting && ctx.role() == Role::Driver) && ctx.role() != Role::Supervisor)
+    let repairing = matches!(request.command, Command::DriverRepair { .. });
+    if (!repairing && !resolving && !(presenting && ctx.role() == Role::Driver) && ctx.role() != Role::Supervisor)
         || (resolving && ctx.role() != Role::Driver)
     {
         return Err(CoreError::Forbidden);
     }
     if matches!(request.command, Command::PreviewRecovery { .. }) && ctx.role() != Role::Driver {
         return Err(CoreError::Forbidden);
+    }
+    if repairing {
+        super::capabilities::require(ctx, "workflow.repair")?;
     }
     let identity = (request.run_id, &request.command);
     if let Some(prior) = db
@@ -866,7 +875,7 @@ pub fn execute(
     {
         return Err(invalid("run is not active"));
     }
-    if (resolving || (presenting && ctx.role() == Role::Driver))
+    if (repairing || resolving || (presenting && ctx.role() == Role::Driver))
         && !run.driver.as_ref().is_some_and(|d| {
             d.actor_id == ctx.actor_id()
                 && d.session_id == ctx.session_id()
@@ -890,6 +899,7 @@ pub fn execute(
         verification_alternatives: vec![],
         previews: vec![],
         recovery_previews: vec![],
+        driver_repairs: vec![],
         actions: vec![],
         attempts: vec![],
         artifacts: vec![],
@@ -1008,6 +1018,9 @@ pub fn execute(
     let mut extra_changes = vec![];
     match &request.command {
         Command::RecordProjection { .. } => unreachable!(),
+        Command::DriverRepair { repair } => {
+            driver::apply(db, ctx, &run, &mut state, repair, &mut guards, &mut extra_changes, mutation_event)?;
+        }
         Command::PreviewRecovery { .. } | Command::ResolveRecovery { .. } | Command::ApplyRecovery { .. } => {
             recovery::apply(db, ctx, &run, &mut state, &request.command, &mut guards, mutation_event)?;
         }
@@ -1807,42 +1820,7 @@ pub fn execute(
             d.acknowledged = true;
         }
         Command::Evidence { evidence } => {
-            validate_commit(&evidence.candidate)?;
-            bounded(&evidence.id, 200, "evidence ID")?;
-            if evidence.spec_revision != state.current().revision {
-                return Err(invalid("stale validation evidence specification revision"));
-            }
-            if let Some(id) = &evidence.regression_plan {
-                let plan = state.regression_plans.iter().find(|p| &p.id == id)
-                    .ok_or_else(|| invalid("unknown validation evidence regression plan"))?;
-                if plan.command != evidence.command {
-                    return Err(invalid("validation evidence command differs from regression plan"));
-                }
-                if !plan.finding_ids.iter().all(|id| evidence.finding_ids.contains(id)) {
-                    return Err(invalid(format!(
-                        "regression-plan coverage mismatch: expected {}, submitted {}",
-                        json!(plan.finding_ids), json!(evidence.finding_ids)
-                    )));
-                }
-                if evidence.purpose == CheckPurpose::Validation {
-                    return Err(invalid("regression-plan evidence cannot replace full validation"));
-                }
-            } else if evidence.command != state.current().content.verification {
-                return Err(invalid("validation evidence command differs from approved verification"));
-            }
-            if evidence.dirty {
-                return Err(invalid("dirty validation evidence worktree"));
-            }
-            if evidence.finished_at < evidence.started_at {
-                return Err(invalid("validation evidence finished before it started"));
-            }
-            if evidence.log.is_empty() || evidence.worktree.is_empty() {
-                return Err(invalid("validation evidence requires log and worktree paths"));
-            }
-            if state.evidence.iter().any(|e| e.id == evidence.id) {
-                return Err(invalid("duplicate validation evidence ID"));
-            }
-            state.evidence.push(evidence.clone());
+            admit_check_evidence(&mut state, evidence)?;
         }
     }
     if matches!(
@@ -1871,6 +1849,7 @@ pub fn execute(
     }
     state.version += 1;
     let milestone = match &request.command {
+        Command::DriverRepair { .. } => Some("driver-workflow-repaired"),
         Command::Apply { .. } => Some("checkpoint-applied"),
         Command::ApplyPreview { .. } => Some("specification-reconciled"),
         Command::PreviewRecovery { .. } => Some("checkpoint-recovery-previewed"),
@@ -1950,6 +1929,46 @@ pub fn execute(
     })
     .map_err(storage)
 }
+pub(super) fn admit_check_evidence(state: &mut SupervisionState, evidence: &CheckEvidence) -> CoreResult<()> {
+validate_commit(&evidence.candidate)?;
+bounded(&evidence.id, 200, "evidence ID")?;
+if evidence.spec_revision != state.current().revision {
+    return Err(invalid("stale validation evidence specification revision"));
+}
+if let Some(id) = &evidence.regression_plan {
+    let plan = state.regression_plans.iter().find(|p| &p.id == id)
+        .ok_or_else(|| invalid("unknown validation evidence regression plan"))?;
+    if plan.command != evidence.command {
+        return Err(invalid("validation evidence command differs from regression plan"));
+    }
+    if !plan.finding_ids.iter().all(|id| evidence.finding_ids.contains(id)) {
+        return Err(invalid(format!(
+            "regression-plan coverage mismatch: expected {}, submitted {}",
+            json!(plan.finding_ids), json!(evidence.finding_ids)
+        )));
+    }
+    if evidence.purpose == CheckPurpose::Validation {
+        return Err(invalid("regression-plan evidence cannot replace full validation"));
+    }
+} else if evidence.command != state.current().content.verification {
+    return Err(invalid("validation evidence command differs from approved verification"));
+}
+if evidence.dirty {
+    return Err(invalid("dirty validation evidence worktree"));
+}
+if evidence.finished_at < evidence.started_at {
+    return Err(invalid("validation evidence finished before it started"));
+}
+if evidence.log.is_empty() || evidence.worktree.is_empty() {
+    return Err(invalid("validation evidence requires log and worktree paths"));
+}
+if state.evidence.iter().any(|e| e.id == evidence.id) {
+    return Err(invalid("duplicate validation evidence ID"));
+}
+state.evidence.push(evidence.clone());
+    Ok(())
+}
+
 fn audit_command(command: &Command) -> CoreResult<Value> {
     let mut public = serde_json::to_value(command).map_err(serialization)?;
     if matches!(command, Command::ReserveAttempt { .. }) {

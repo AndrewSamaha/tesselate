@@ -141,6 +141,7 @@ pub enum HarnessAction {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum GraphAction {
+    Repair,
     Recover,
     Question,
     Amend,

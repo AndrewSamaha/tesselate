@@ -950,12 +950,12 @@ export async function runWorkflowSmoke(binary: string): Promise<void> {
   }
 }
 
-export async function runReasoningSmoke(binary: string, capacity = 2, missingAck = false, detached = false, escalate = false, transition?: "phase" | "adopt" | "timeout" | "final-only" | "retrieval" | "retrieval-notes" | "retrieval-repeat" | "correction-dispatch" | "crash-correction-dispatch" | "soft" | "crash-ack" | "crash-apply" | "crash-review" | "crash-reserve" | "crash-final-ack" | "crash-disposition" | "crash-validation" | "crash-complete" | "clarification" | "adopt-decline" | "adopt-verification" | "global-stop" | "crash-reservation-commit" | "crash-terminal-projection" | "new-regression" | "cross-round" | "two-corrections" | "alternative" | "crash-validation-live" | "crash-terminal-failure" | "review-policy" | "alternative-groups" | "crash-validation-reservation" | "launcher-recovery" | "public-status" | "fixture-repair" | "fixture-ambiguity" | "happy-path" | "stock-guidance" | "stock-cancel" | "stock-squad" | "stock-mismatched-ack" | "stock-unknown" | "checkpoint-recovery" | "shared-regression" | "shared-regression-crash" | "shared-regression-partial" | "shared-regression-legacy"): Promise<void> {
+export async function runReasoningSmoke(binary: string, capacity = 2, missingAck = false, detached = false, escalate = false, transition?: "phase" | "adopt" | "timeout" | "final-only" | "retrieval" | "retrieval-notes" | "retrieval-repeat" | "correction-dispatch" | "crash-correction-dispatch" | "soft" | "crash-ack" | "crash-apply" | "crash-review" | "crash-reserve" | "crash-final-ack" | "crash-disposition" | "crash-validation" | "crash-complete" | "clarification" | "adopt-decline" | "adopt-verification" | "global-stop" | "crash-reservation-commit" | "crash-terminal-projection" | "new-regression" | "cross-round" | "two-corrections" | "alternative" | "crash-validation-live" | "crash-terminal-failure" | "review-policy" | "alternative-groups" | "crash-validation-reservation" | "launcher-recovery" | "public-status" | "fixture-repair" | "fixture-ambiguity" | "happy-path" | "stock-guidance" | "stock-cancel" | "stock-squad" | "stock-mismatched-ack" | "stock-unknown" | "checkpoint-recovery" | "shared-regression" | "shared-regression-crash" | "shared-regression-partial" | "shared-regression-legacy" | "driver-repair"): Promise<void> {
   binary = resolve(binary);
   const root = realpathSync(mkdtempSync(join(tmpdir(), "tesselate-reasoning-")));
   const repo = join(root, "sample"), state_dir = join(root, "state"), bin = join(root, "bin");
   const reviewerMinimum = transition === "review-policy" ? 3 : 2;
-  const sharedRegression = ["shared-regression","shared-regression-crash","shared-regression-partial","shared-regression-legacy","checkpoint-recovery"].includes(transition!);
+  const sharedRegression = ["shared-regression","shared-regression-crash","shared-regression-partial","shared-regression-legacy","driver-repair","checkpoint-recovery"].includes(transition!);
   const env = { FIXTURE_SHARED_REGRESSION:sharedRegression?"1":"0", FIXTURE_PARTIAL_RECONCILIATION:transition==="shared-regression-partial"?"1":"0", FIXTURE_CANCEL:transition==="stock-cancel"?"1":"0", FIXTURE_BAD_ACK:transition==="stock-mismatched-ack"?"1":"0", FIXTURE_HAPPY_PATH: transition === "happy-path" ? "1" : "0", FIXTURE_FIXTURE_REPAIR: ["fixture-repair","fixture-ambiguity"].includes(transition!) ? "1" : "0", FIXTURE_FIXTURE_AMBIGUITY: transition === "fixture-ambiguity" ? "1" : "0", FIXTURE_MULTI_GROUP: (sharedRegression || ["alternative-groups","correction-dispatch","crash-correction-dispatch"].includes(transition!)) ? "1" : "0", FIXTURE_CORRECTION_DISPATCH: ["correction-dispatch","crash-correction-dispatch"].includes(transition!) ? "1" : "0", TESSELATE_WORKER:"0", PATH: `${bin}:${process.env.PATH}`, TESSELATE_WORKSPACE_ROOT: root, FIXTURE_STATE: state_dir, FIXTURE_CUSTOM_WORKFLOW: "1", FIXTURE_SUPERVISION: "1", FIXTURE_SUPERVISION_CORRECTION: transition === "happy-path" ? "0" : "1", FIXTURE_MISSING_ACK: missingAck ? "1" : "0", FIXTURE_VALIDATION_STALL:transition==="crash-validation-live"?"1":"0", FIXTURE_RETRY_REVIEW:transition==="crash-terminal-failure"?"1":"0", FIXTURE_NEW_REGRESSION:(sharedRegression || ["new-regression","cross-round","two-corrections"].includes(transition!))?"1":"0", FIXTURE_MULTI_DEFECT:["cross-round","two-corrections"].includes(transition!)?"1":"0", FIXTURE_HOLD_A:transition==="two-corrections"?"1":"0", FIXTURE_CLARIFICATION:transition==="clarification"?"1":"0", FIXTURE_SOFT:transition==="soft"?"1":"0", FIXTURE_REASONING_RETRIEVAL:["retrieval","retrieval-notes","retrieval-repeat"].includes(transition!)?"1":"0", FIXTURE_RETRIEVAL_NOTES:transition==="retrieval-notes"?"1":"0", FIXTURE_RETRIEVAL_REPEAT:transition==="retrieval-repeat"?"1":"0", FIXTURE_FINAL_ONLY:transition==="final-only"?"1":"0", FIXTURE_TIMEOUT:transition==="timeout"?"1":"0", FIXTURE_ESCALATE: escalate ? "1" : "0", ...(detached ? { FREEHAND_HOME: join(root, "freehand-home") } : {}) };
   const previous = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
   Object.assign(process.env, env);
@@ -1046,11 +1046,11 @@ min_independent_reviewers = ${reviewerMinimum}
         command:{kind:"resolve_findings",resolution:{action_id:action.id,finding_ids:missing,candidate:{repository_id:current.repository_id,commit_id:Object.values(current.graph.lanes)[0].last_head},evidence_ids:state.evidence.filter((e:any)=>e.regression_plan).map((e:any)=>e.id)}}}),"--idempotency-key",randomUUID()),/independent explicit scoped reviewer assessments/);
       return;
     }
-    if (transition === "shared-regression-crash" || transition === "shared-regression-legacy") {
+    if (transition === "shared-regression-crash" || transition === "shared-regression-legacy" || transition === "driver-repair") {
       const options=join(root,"shared-regression-options.json"),script=join(root,"shared-regression-crash.ts");
       writeFileSync(options,JSON.stringify({config,repo,spec,graph}),{mode:0o600});
       let controller=join(root,"tesselate.ts");
-      if (transition === "shared-regression-legacy") {
+      if (transition === "shared-regression-legacy" || transition === "driver-repair") {
         controller=join(root,"legacy-controller.ts");
         const source=readFileSync(join(root,"tesselate.ts"),"utf8");
         const corrected="const coverage=[...new Set(plan?.finding_ids ?? findingIds)].sort();";
@@ -1071,6 +1071,43 @@ await ext.startFeature(config,repo,spec,ui,undefined,{graph});`);
       assert.equal(executions.length,1);assert.equal(executions[0].validation_execution.terminal.code,1);
       const retained=JSON.stringify(executions[0].validation_execution);
       ext.setFaultInjectorForTests(()=>{});
+      if (transition === "driver-repair") {
+        const command=(value:Record<string,unknown>)=>{
+          const version=snapshot(id).version;
+          const result=JSON.parse(cli("--credential-file",credential_file,"call","tesselate.v1.supervision.command","--params",JSON.stringify({run_id:id,expected_version:version,command:value}),"--idempotency-key",randomUUID()));
+          return result.value ?? result;
+        };
+        const opened=command({kind:"open",key:"operational-stop",reason:"workflow-failure",task_id:null,candidate:null,
+          packet:{failure:"Arbitrary controller failure, not a special-cased error"},retrieval_limits:null});
+        const stop=opened.checkpoints.at(-1);
+        command({kind:"start",checkpoint_id:stop.id});
+        command({kind:"propose",proposal:{checkpoint_id:stop.id,spec_revision:stop.spec_revision,evidence_version:stop.evidence_version,
+          candidate:null,decision:{action:"stop"},finding_groups:[],summary:"Operational stop for the Driver to disposition"}});
+        command({kind:"apply",checkpoint_id:stop.id});
+        process.env.FREEHAND_HOME=join(root,"freehand-home");
+        writeFileSync(join(bin,"freehand"),"#!/usr/bin/env node\nconsole.log('fixture stock Freehand --help')\n",{mode:0o755});
+        cli("--credential-file",credential_file,"install","freehand");
+        config.driver_credential_file=JSON.parse(readFileSync(join(state_dir,"freehand-bridge","config.json"),"utf8")).driver_credential_file;
+        await ext.attachDriver(config,current,"Driver takes responsibility for operational recovery");
+        const before=snapshot(id),legacyId=Object.keys(current.probes).find(key=>current.probes[key].validation_execution.command.includes(".tesselate-regressions"))!;
+        const plan=before.regression_plans[0],request=join(root,"repair-request.json");
+        writeFileSync(request,JSON.stringify({repo,run_id:id,reason:"Reconcile retained controller evidence and release this operational stop",
+          supersede_checkpoints:[stop.id],import_probes:[{probe_id:legacyId,plan_id:plan.id,purpose:"regression_before"}]}),{mode:0o600});
+        const repaired=JSON.parse(cli("feature","repair","--request",request));
+        assert.equal(repaired.status,"repaired");assert.equal(repaired.resumed,false);
+        assert.equal(repaired.receipt.imported_probes[0].probe_id,legacyId);
+        assert.equal(snapshot(id).checkpoints.find(c=>c.id===stop.id).status,"superseded");
+        assert.equal(snapshot(id).evidence.filter(e=>e.regression_plan).length,1);
+        assert.equal(JSON.parse(cli("feature","repair","--request",request)).receipt.event_id,repaired.receipt.event_id,"repair replay is idempotent");
+        assert.equal(snapshot(id).driver_repairs.length,1);
+        assert.equal(readFileSync(join(state_dir,"regression-executions.jsonl"),"utf8").trim().split("\n").length,1,"repair launches no replacement probe");
+        const done=await ext.resumeRecord(config,ext.workflowRecord(config,repo,id),ui,undefined,true,"Driver authorizes continuing the repaired workflow");
+        assert.equal(done.phase,"done");assert.equal(done.validation_passed,true);
+        assertSharedRegression(done,snapshot(id));
+        assert.equal(JSON.stringify(done.probes[legacyId].validation_execution),retained,"original execution and receipt are unchanged");
+        assert.equal(done.limits.max_task_retries,2);assert.equal(done.limits.max_review_rounds,3);
+        return;
+      }
       if (transition === "shared-regression-legacy") {
         const checks=readFileSync(join(state_dir,"regression-executions.jsonl"),"utf8");
         const probes=JSON.stringify(current.probes);

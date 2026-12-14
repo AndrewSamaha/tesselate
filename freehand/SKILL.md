@@ -17,7 +17,7 @@ In these examples, `FEATURE` is the installed command prefix:
 @FEATURE_COMMAND@
 ```
 
-Append `templates`, `start`, `status`, `continue`, or `resume`. Pass a JSON object with `--request -` and a quoted heredoc, or `--request` and a private file. Without `repo`, the command uses the current Git repository. Begin with a clean checkout and choose a local base branch explicitly. For Bitwars, use synced `main` as the base, never as an integration destination, and don't start app/server/Redis in task worktrees (service-free checks such as vitest are allowed there).
+Append `templates`, `start`, `status`, `continue`, `repair`, or `resume`. Pass a JSON object with `--request -` and a quoted heredoc, or `--request` and a private file. Without `repo`, the command uses the current Git repository. Begin with a clean checkout and choose a local base branch explicitly. For Bitwars, use synced `main` as the base, never as an integration destination, and don't start app/server/Redis in task worktrees (service-free checks such as vitest are allowed there).
 
 - `start`: `goal`, `acceptance_criteria`, `constraints`, `base_branch`, and `graph` (or an explicitly selected `template`). Include `validation_command` only when choosing or replacing the repository default. Optional `model` is a Freehand model ID. `accept_provisioning` pre-authorizes copying the configured Git-ignored files; `publish_branch` names the human-readable branch to publish to. The request is the approval — there is no separate start prompt. Optional `supervision: {enabled: true}` enables bounded reasoning checkpoints for this new graph and automatic detached launch through stock prompt/result interfaces; no custom harness protocol is required. Do not pass credentials in requests.
 - `resolve`: relay a recorded human answer with `run_id`, `checkpoint_id`, `spec_revision`, `evidence_version`, `choice`, and `human_source`. Requires the attached Driver. Show the whole pending packet and ask the person first; recommendations are not answers. Resume afterward for fresh reasoning.
@@ -27,10 +27,19 @@ Append `templates`, `start`, `status`, `continue`, or `resume`. Pass a JSON obje
 - `await`: `run_id`, optional `until` (a list of `needs-driver`, `needs-approval`, `needs-retry`, `finished`, `stopped`, `failed`), and `timeout_seconds`. It blocks until the run reaches one of those states. Only use it inside a script that has nothing else to do; a person-facing driver stays responsive instead.
 - `publish`: `run_id` plus optional `branch`, `title`, `body`, `draft` (default true), and `accept`. Requires a completed, validated run. It pushes the validated SHA to the human-readable branch without checking it out. Without a remembered approval it returns `needs-approval`; rerun with `accept: true` after confirming, or use `approve-publish` with `accept: true`.
 - `approve-publish`: `run_id` and `accept`; records the human approval for the exact branch and SHA.
+- `repair`: attached Driver operational authority. Supply `run_id`, a concrete `reason`, and one or more operation lists: `supersede_checkpoints` (applied stops), `retry_checkpoints` (undecided assessments with attempts remaining), `import_probes` (`probe_id`, `plan_id`, `purpose` of `regression_before`/`regression_after`), or `retry_probes` (terminal, unadmitted executions with attempts remaining). The request is authorization: no case-specific error allowlist or additional human preview is required for routine recovery. The operation is atomic and audited. It verifies retained controller requests, receipts and log hashes before importing evidence; supersedes rather than erases decisions; preserves original probes, attempt counters and run limits. It cannot fabricate checks, replace independent reviews, answer human-owned questions, or overlap live/ambiguous work. Resume separately afterward; material scope/policy/budget changes still go to the person.
 - `reconcile`: `run_id` and optional `apply`. Reports or clears a stale error on a run with no live supervisor or worker. Inspect the error before applying.
 - `steer`: `run_id`, `worker` label, `kind` (`STOP_AND_REPORT`, `NARROW_SCOPE`, or `RETURN_VERDICT`), and optional `note`. Queues an attempt-scoped control. In supervised stock runs, NARROW_SCOPE/RETURN_VERDICT report `queued` and are explicitly carried as guidance for the next invocation, not received by the current worker. They cannot amend acceptance or scope. STOP_AND_REPORT requests the owning runner to cancel its child, preserves partial work, and requires terminal reconciliation plus an attached Driver's explicit `retry: true` and `reason` before replacement. Unknown runner ownership reports `reconciliation-blocked`; never signal a bare PID. Legacy runs remain queued-only/delivery-blocked. Do not invent a message-reading tool, promise a graceful report after cancellation, or resume a live session concurrently.
 - `prune`: `run_id` for a finished run. Removes its Git worktrees, including detached reviewer and planning checkouts, while keeping logs, artifacts, and the branch.
 - `templates`: optional `reference` returns editable graph JSON. Include that graph in `start` if you customize it.
+
+## Driver credentials
+
+Driver sessions last 72 hours from issuance or successful renewal; other roles
+retain their 12-hour default. The active controller renews the Driver alongside
+its worker/supervisor credentials. Reinstalling renews an existing usable Driver
+credential without changing its identity or attachment. Expired or revoked
+sessions cannot renew themselves; use explicit replacement and attachment.
 
 ## Drive without blocking
 

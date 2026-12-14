@@ -4,6 +4,7 @@ use crate::core::{CoreError, CoreResult, Role, SessionContext};
 pub fn allows(role: Role, operation: &str) -> bool {
     use Role::*;
     let roles: &[Role] = match operation {
+        "workflow.repair" => &[Driver],
         "supervision.snapshot" => &[Supervisor, Driver, Cli],
         "supervision.command" => &[Supervisor, Driver],
         "workspaces.request" => &[Supervisor, Coder],
@@ -38,7 +39,7 @@ mod tests {
             assert!(!allows(Role::Driver, op), "{op}");
             assert!(allows(Role::Supervisor, op), "{op}");
         }
-        for op in ["runs.list", "runs.select_candidate", "messages.send", "messages.read", "human.request", "human.list", "runs.driver.attach", "runs.driver.detach"] {
+        for op in ["runs.list", "runs.select_candidate", "messages.send", "messages.read", "human.request", "human.list", "runs.driver.attach", "runs.driver.detach", "workflow.repair"] {
             assert!(allows(Role::Driver, op), "{op}");
         }
         assert!(!allows(Role::Driver, "unknown"));

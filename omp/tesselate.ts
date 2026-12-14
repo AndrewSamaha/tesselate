@@ -752,6 +752,7 @@ type RecoveryPreview = {id:string; hash:string; failed_checkpoint:SupervisionSna
 type SupervisionSnapshot = {
   version: number;
   recovery_previews?:RecoveryPreview[];
+  driver_repairs?:Array<Record<string,unknown>>;
   verification_alternatives?:Array<{request:{id:string;action_id:string;finding_ids:string[];candidate:{repository_id:string;commit_id:string}};hash:string;answer?:{approve:boolean}}>;
   legacy_specification?: unknown;
   regression_plans?:RegressionPlan[];
@@ -996,6 +997,27 @@ function canonical(value:unknown):string {
   const ordered=(v:unknown):unknown => Array.isArray(v) ? v.map(ordered) : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).sort(([a],[b]) => a.localeCompare(b)).filter(([,v]) => v !== undefined).map(([k,v]) => [k,ordered(v)])) : v;
   return JSON.stringify(ordered(value));
 }
+export async function driverRepair(config: Config, record: RunRecord, request: {
+  reason:string; supersede_checkpoints?:string[]; retry_checkpoints?:string[];
+  import_probes?:Array<{probe_id:string;plan_id:string;purpose:"regression_before"|"regression_after"}>; retry_probes?:string[];
+}) {
+  const repair={reason:request.reason,supersede_checkpoints:request.supersede_checkpoints ?? [],retry_checkpoints:request.retry_checkpoints ?? [],
+    import_probes:request.import_probes ?? [],retry_probes:request.retry_probes ?? []};
+  if (!repair.reason?.trim()) throw new Error("Supply a reason for the Driver repair.");
+  const state=(await supervisionSnapshot(config,record))!;
+  for (const item of repair.import_probes) {
+    const execution=record.probes?.[item.probe_id]?.validation_execution;
+    const plan=state.regression_plans?.find(p=>p.id===item.plan_id);
+    if (!execution || !plan) throw new Error("Supply a retained controller probe and immutable regression plan.");
+    await verifyCheckout(execution.cwd,execution.sha,"HEAD");
+    const content=execFileSync("git",["-C",record.repository,"show",`${plan.source.commit_id}:${plan.path}`],{encoding:"utf8",maxBuffer:64*1024});
+    if(content!==plan.content || createHash("sha256").update(content).digest("hex")!==plan.payload_hash) throw new Error("Immutable regression payload no longer matches its recorded source.");
+  }
+  const result=await supervisionCommand(config,record,{kind:"driver_repair",repair},
+    `driver-repair:${createHash("sha256").update(canonical(repair)).digest("hex")}`,driverCredential(config));
+  return {status:"repaired",run_id:record.run_id,receipt:result.driver_repairs!.at(-1),resumed:false};
+}
+
 export async function checkpointRecovery(config: Config, record: RunRecord, request: {
   mode: "preview" | "apply"; checkpoint_id?:string; assessment_seconds?:number; preview_id?:string; preview_hash?:string;
 }) {
@@ -2391,7 +2413,7 @@ async function supervise(config: Config, record: RunRecord, ui: UIOps): Promise<
       if (sessions) {
         const credentials = (record.graph ? Object.values(record.graph.lanes) : lanes)
           .flatMap(lane => [lane.coder_credential_file, ...lane.reviewer_credential_files]);
-        for (const credential of [config.supervisor_credential_file, ...credentials].filter(Boolean)) {
+        for (const credential of [config.supervisor_credential_file, config.driver_credential_file, ...credentials].filter(Boolean)) {
           await call(config, credential, "sessions.renew", {}, randomUUID());
         }
         lastSessionRenewal = Date.now();
@@ -3234,7 +3256,7 @@ export async function workflowStatus(config: Config, repo: string, id?: string) 
     const recoveryWaiting=recovery && !recovery.answer && !recovery.applied_event && Date.parse(recovery.replacement_window_deadline)>Date.now() ? {kind:"checkpoint-recovery",preview_id:recovery.id,preview_hash:recovery.hash,preview:recovery,choices:["approve","decline"]}:undefined;
     const previewWaiting=recoveryWaiting ?? (pendingAlternative && !pendingAlternative.answer ? {kind:"verification-alternative",preview_id:pendingAlternative.request.id,preview_hash:pendingAlternative.hash,preview:pendingAlternative,choices:["approve","decline"]} : pendingPreview && !pendingPreview.answer && !pendingPreview.applied_revision ? {kind:"preview",preview_id:pendingPreview.id,preview_hash:pendingPreview.hash,preview:pendingPreview,choices:["approve","decline"]}:undefined);
     return record?.repository === repo ? [{ run_id: id, harness: record.harness ?? "omp", goal: record.spec.goal,
-      phase: record.phase, state: previewWaiting?"needs-approval":runState(record), driver: record.driver, driver_attached: Boolean(record.driver && !record.driver.detached_at), waiting: previewWaiting ?? record.supervisor_waiting ?? record.pending_input ?? record.graph?.waiting, supervision: state ? { spec_revision: state.revisions.at(-1)?.revision, previews:state.previews, recovery_previews:state.recovery_previews, verification_alternatives:state.verification_alternatives, pending_questions:state.checkpoints.filter(c => c.status === "needs-human"), instruction_evidence:"prompt-bound / launch-observed / model-acknowledged; not runtime-certified", startup_acknowledgment:"optional legacy evidence only", attempts:state.attempts, milestones:state.milestones?.slice(-20), milestone_cursor:state.milestones?.at(-1)?.sequence, checkpoints: state.checkpoints.map(c => ({ id: c.id, reason: c.reason, status: c.status, summary: c.proposal?.summary })), delivery_blocked: state.deliveries.filter(d => d.blocked).map(d => d.attempt_id), live_delivery: "unavailable", guidance_delivery:"next-invocation" } : undefined, error: record.error, branch: record.branch,
+      phase: record.phase, state: previewWaiting?"needs-approval":runState(record), driver: record.driver, driver_attached: Boolean(record.driver && !record.driver.detached_at), waiting: previewWaiting ?? record.supervisor_waiting ?? record.pending_input ?? record.graph?.waiting, supervision: state ? { spec_revision: state.revisions.at(-1)?.revision, previews:state.previews, recovery_previews:state.recovery_previews, driver_repairs:state.driver_repairs, verification_alternatives:state.verification_alternatives, pending_questions:state.checkpoints.filter(c => c.status === "needs-human"), instruction_evidence:"prompt-bound / launch-observed / model-acknowledged; not runtime-certified", startup_acknowledgment:"optional legacy evidence only", attempts:state.attempts, milestones:state.milestones?.slice(-20), milestone_cursor:state.milestones?.at(-1)?.sequence, checkpoints: state.checkpoints.map(c => ({ id: c.id, reason: c.reason, status: c.status, summary: c.proposal?.summary })), delivery_blocked: state.deliveries.filter(d => d.blocked).map(d => d.attempt_id), live_delivery: "unavailable", guidance_delivery:"next-invocation" } : undefined, error: record.error, branch: record.branch,
       integration_dir: record.integration_dir, validation_log: record.validation_log, validation_passed: record.validation_passed,
       publish: record.publish, approvals: Object.keys(readApprovals(config, repo)), updated: recordUpdated(config, id) }] : [];
   }).sort((a, b) => b.updated - a.updated);
@@ -3518,7 +3540,7 @@ export default function tesselateExtension(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "tesselate_feature_workflow",
     label: "Manage Tesselate workflows",
-    description: "Manage a driver-authored Tesselate run: attach or detach a driver with a reason; continue a batch or decision; await a state (needs-driver, needs-approval, needs-retry, finished, stopped, failed) instead of polling; resume with retry when validation was interrupted; publish a completed run to a human-readable branch; approve-publish; reconcile a stale record; or steer a live worker with STOP_AND_REPORT, NARROW_SCOPE, or RETURN_VERDICT. Inspect, save, and revise workflow templates here too.",
+    description: "Manage a driver-authored Tesselate run: attach or detach a driver with a reason; continue a batch or decision; await a state (needs-driver, needs-approval, needs-retry, finished, stopped, failed) instead of polling; resume with retry when validation was interrupted; publish a completed run to a human-readable branch; approve-publish; repair operational gates and verified probe receipts as the attached Driver; reconcile a stale record; or steer a live worker with STOP_AND_REPORT, NARROW_SCOPE, or RETURN_VERDICT. Inspect, save, and revise workflow templates here too.",
     parameters: pi.zod.object({
       action: pi.zod.string(), reference: pi.zod.string().optional(), name: pi.zod.string().optional(),
       run_id: pi.zod.string().optional(), workflow_graph: pi.zod.string().optional(),
@@ -3526,6 +3548,7 @@ export default function tesselateExtension(pi: ExtensionAPI): void {
       until: pi.zod.string().optional(), timeout_seconds: pi.zod.number().optional(), retry: pi.zod.boolean().optional(),
       branch: pi.zod.string().optional(), title: pi.zod.string().optional(), body: pi.zod.string().optional(),
       draft: pi.zod.boolean().optional(), accept: pi.zod.boolean().optional(), apply: pi.zod.boolean().optional(),
+      repair: pi.zod.string().optional(),
       worker: pi.zod.string().optional(), steer_kind: pi.zod.string().optional(), note: pi.zod.string().optional(),
     }),
     async execute(_id, params, _signal, _update, ctx) {
@@ -3579,6 +3602,10 @@ export default function tesselateExtension(pi: ExtensionAPI): void {
           const result = await approvePublish(config, repo, run_id, params.accept === true, reason);
           return reply(JSON.stringify(result.publish, null, 2));
         }
+        if (action === "repair") {
+          if (!record || !params.repair || !reason) throw new Error("Supply run_id, reason and repair JSON with explicit operations.");
+          return reply(JSON.stringify(await driverRepair(config,record,{...JSON.parse(params.repair),reason}),null,2));
+        }
         if (action === "reconcile") {
           if (!run_id) throw new Error("Specify a run to reconcile.");
           return reply(JSON.stringify(await reconcileRun(config, repo, run_id, params.apply === true), null, 2));
@@ -3599,7 +3626,7 @@ export default function tesselateExtension(pi: ExtensionAPI): void {
           return reply(`${completionSummary(resumed)}\nReport this result to the user. Do not start another run or modify files unless the user asks.`,
             false, resumed.phase === "done" ? { completedRunId: resumed.run_id } : undefined);
         }
-        if (action !== "continue") throw new Error("Actions: list, inspect, save, revise, attach, detach, continue, await, publish, approve-publish, reconcile, steer, resume.");
+        if (action !== "continue") throw new Error("Actions: list, inspect, save, revise, attach, detach, continue, await, publish, approve-publish, repair, reconcile, steer, resume.");
         if (!record) throw new Error("Choose an unfinished driver-authored run to continue.");
         return workflowReply(await continueWorkflow(config, record, ctx.ui, {
           batch: workflow_graph === undefined ? undefined : JSON.parse(workflow_graph), decision, reason,
