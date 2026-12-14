@@ -15,6 +15,9 @@ delete process.env.TESSELATE_WORKER;
 
 const binary = join(dirname(fileURLToPath(import.meta.url)), "..", "target", "debug", "tesselate");
 const cases: Array<[string, () => Promise<void>]> = [
+  ["reasoning-correction-dispatch", () => runReasoningSmoke(binary,2,false,false,false,"correction-dispatch")],
+  ["reasoning-correction-dispatch-crash", () => runReasoningSmoke(binary,2,false,false,false,"crash-correction-dispatch")],
+  ["reasoning-freehand-correction-dispatch", () => runReasoningSmoke(binary,2,false,true,false,"correction-dispatch")],
   ["stock-unknown", () => runReasoningSmoke(binary,2,false,false,false,"stock-unknown")],
   ["stock-guidance", () => runReasoningSmoke(binary,2,false,false,false,"stock-guidance")],
   ["stock-cancel", () => runReasoningSmoke(binary,2,false,false,false,"stock-cancel")],
@@ -50,6 +53,9 @@ const cases: Array<[string, () => Promise<void>]> = [
   ["reasoning-crash-review", () => runReasoningSmoke(binary,1,false,false,false,"crash-review")],
   ["reasoning-soft", () => runReasoningSmoke(binary,2,false,false,false,"soft")],
   ["reasoning-retrieval", () => runReasoningSmoke(binary,2,false,false,false,"retrieval")],
+  ["reasoning-retrieval-notes", () => runReasoningSmoke(binary,2,false,false,false,"retrieval-notes")],
+  ["reasoning-freehand-retrieval", () => runReasoningSmoke(binary,2,false,true,false,"retrieval-notes")],
+  ["reasoning-retrieval-repeat", () => runReasoningSmoke(binary,2,false,false,false,"retrieval-repeat")],
   ["reasoning-timeout", () => runReasoningSmoke(binary,2,false,false,false,"timeout")],
   ["reasoning-final-only", () => runReasoningSmoke(binary,2,false,false,false,"final-only")],
   ["reasoning-phase", () => runReasoningSmoke(binary,2,false,false,false,"phase")],

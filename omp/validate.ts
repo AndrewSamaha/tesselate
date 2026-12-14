@@ -6,6 +6,8 @@ import { fileURLToPath } from "node:url";
 export const validationSteps = [
   ["cargo", "build"],
   ["cargo", "test"],
+  ["bun", "omp/tests/supervisor-handoff.test.ts"],
+  ["bun", "omp/tests/correction-dispatch.test.ts"],
   ["bun", "omp/run-tests.ts"],
   ["node", "omp/commands.test.ts"],
   ["node", "omp/tests/run-state.test.ts"],

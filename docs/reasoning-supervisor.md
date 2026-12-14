@@ -82,6 +82,50 @@ SQLite; missing or stale `record.json` views are reconstructed on load. Driver
 and CLI snapshots do not expose those private worker credential references. Expected human gates remain waiting states
 when heartbeats expire.
 
+## Advisory Handoff And Bounded Retrieval
+
+Checkpoint packets include the scoped prerequisite summaries as worker evidence,
+not authorization, alongside their immutable artifact manifest. The supervisor
+can decide from the summary when sufficient and request specific missing details
+instead of rereading a whole advisory by default.
+
+Each fresh supervisor invocation receives checkpoint-scoped retrieval coverage
+and all excerpts not yet compacted. A retrieval response may include a
+`carry_forward` string of at most 4,000 characters, preserving cumulative facts,
+artifact/range citations, unresolved questions, and uncertainty. Those notes are
+stored with the checkpoint evidence version and the number of earlier reads they
+summarize; subsequent excerpts remain verbatim. Notes are untrusted model claims,
+never new instructions or approval. Older responses without notes retain all
+prior excerpts while the packet fits.
+
+The combined prompt remains capped at 32 KiB. Retrieval count, byte, time,
+authorization, and immutable-attempt limits are unchanged. A repeated exact range
+fails the assessment as no progress rather than spending the remaining budget
+in a loop. A valid retrieval response is a successful intermediate protocol step,
+not a decision, review pass, or completed assessment. Exhaustion and stale or
+denied evidence still fail closed.
+
+## Dispatching An Applied Correction
+
+A reviews-complete assessment already supplies the semantic correction. The next
+before-implementation checkpoint still obtains fresh task-round authorization;
+it does not regroup those findings or create another correction action.
+
+For the current specification, task, repository, candidate and finding IDs, the
+controller verifies the exact proposal against its applied reviews-complete
+checkpoint. It puts pending original actions and checks in `applied_corrections`,
+leaves `unresolved_groups` empty, and marks the packet `dispatch_only`. The prompt
+and coordinator both require continue, escalate, or stop with no finding groups.
+The original action IDs, checks and unresolved groups still reach the coder;
+resolved groups are not reissued.
+
+Missing/stale authority takes the normal assessment path. Pending, failed,
+human-waiting, stopped or unapplied run/task checkpoints prevent this reuse.
+Coordinator task-round freshness and dispatch guards remain authoritative. This
+changes neither independent review, regression obligations, validation, retries,
+nor immutable deadlines. Existing failed production checkpoints are not silently
+repaired; checked recovery remains separate from installing this fix.
+
 ## Exact Amendments And Explicit Adoption
 
 Attach the actual liaison Driver with `feature attach`. `feature amend` accepts

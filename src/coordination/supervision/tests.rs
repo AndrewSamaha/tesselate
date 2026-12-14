@@ -1367,3 +1367,95 @@ fn legacy_startup_evidence_is_preserved_not_reinterpreted_as_a_prompt_launch() {
             && restored.has_launch_evidence()
     );
 }
+
+#[test]
+fn correction_dispatch_rejects_new_decisions_and_regrouping() {
+    let f = Fixture::new();
+    f.initialize(Phase::Implementation);
+    let state = f.command(Command::Open {
+        key: "correction-dispatch".into(),
+        reason: "before-implementation".into(),
+        task_id: None,
+        candidate: None,
+        retrieval_limits: None,
+        packet: json!({"dispatch_only": true}),
+    });
+    let c = state.checkpoints.last().unwrap().clone();
+    f.command(Command::Start { checkpoint_id: c.id });
+    let proposal = Proposal {
+        checkpoint_id: c.id,
+        spec_revision: c.spec_revision,
+        evidence_version: c.evidence_version,
+        candidate: None,
+        decision: Action::Continue {},
+        finding_groups: vec![],
+        summary: "Acknowledge the already approved correction".into(),
+    };
+    for decision in [
+        Action::Correct {
+            goal: "Do not create a second correction".into(),
+            required_checks: vec!["Preserve the original checks".into()],
+        },
+        Action::Ready {},
+    ] {
+        let mut rejected = proposal.clone();
+        rejected.decision = decision;
+        let error = f.command_as(&f.ctx, Command::Propose { proposal: rejected }).unwrap_err();
+        assert!(error.to_string().contains("correction dispatch acknowledges"));
+    }
+    let mut regrouped = proposal.clone();
+    regrouped.finding_groups.push(FindingGroup {
+        requirement_id: "acceptance".into(),
+        finding_ids: vec![FindingId::new()],
+        classification: FindingClass::ImplementationDefect,
+        resolution: "Existing instructions must not be regrouped".into(),
+        evidence_refs: vec![],
+    });
+    let error = f.command_as(&f.ctx, Command::Propose { proposal: regrouped }).unwrap_err();
+    assert!(error.to_string().contains("correction dispatch acknowledges"));
+    assert!(f.state().actions.is_empty());
+    f.command(Command::Propose { proposal });
+    f.command(Command::Apply { checkpoint_id: c.id });
+    assert_eq!(f.state().actions.len(), 1);
+}
+
+#[test]
+fn correction_dispatch_can_escalate_or_stop_without_waiving_scope() {
+    for action in [
+        Action::Stop {},
+        Action::Escalate {
+            question: Question {
+                question: "A new scope conflict needs a human decision".into(),
+                choices: vec!["preserve".into(), "amend".into()],
+                recommendation: "preserve".into(),
+                rationale: "Do not silently change the applied correction".into(),
+                blocked: "correction dispatch".into(),
+            },
+        },
+    ] {
+        let f = Fixture::new();
+        f.initialize(Phase::Implementation);
+        let state = f.command(Command::Open {
+            key: "dispatch-conflict".into(),
+            reason: "before-implementation".into(),
+            task_id: None,
+            candidate: None,
+            retrieval_limits: None,
+            packet: json!({"dispatch_only": true}),
+        });
+        let c = state.checkpoints.last().unwrap();
+        f.command(Command::Start { checkpoint_id: c.id });
+        f.command(Command::Propose {
+            proposal: Proposal {
+                checkpoint_id: c.id,
+                spec_revision: c.spec_revision,
+                evidence_version: c.evidence_version.clone(),
+                candidate: None,
+                decision: action,
+                finding_groups: vec![],
+                summary: "Preserve the human escalation and stop paths".into(),
+            },
+        });
+        assert!(f.state().actions.is_empty());
+    }
+}

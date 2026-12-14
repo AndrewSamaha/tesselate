@@ -1250,6 +1250,18 @@ pub fn execute(
                     expected_revision: require_task(db, run.id, task)?,
                 });
             }
+            if c.reason == "before-implementation"
+                && c.packet["dispatch_only"].as_bool() == Some(true)
+                && (!proposal.finding_groups.is_empty()
+                    || !matches!(
+                        proposal.decision,
+                        Action::Continue {} | Action::Escalate { .. } | Action::Stop {}
+                    ))
+            {
+                return Err(invalid(
+                    "correction dispatch acknowledges applied instructions; continue, escalate or stop without regrouping findings",
+                ));
+            }
             let mut findings = std::collections::HashSet::new();
             for group in &proposal.finding_groups {
                 if !state

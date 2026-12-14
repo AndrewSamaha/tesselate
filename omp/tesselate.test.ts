@@ -145,12 +145,22 @@ if(process.env.FIXTURE_SUPERVISION==='1') {
 }
 if(role==='supervisor') {
   const packet=JSON.parse(prompt.split('Current immutable specification and scoped evidence: ')[1].split('\n')[0]);
-  if(process.env.FIXTURE_REASONING_RETRIEVAL==='1' && packet.evidence.artifact_manifest.length && !prompt.includes('Last bounded lookup')){console.log(JSON.stringify({retrieval_request:{artifact_id:packet.evidence.artifact_manifest[0].id,offset:0,length:8192}}));process.exit(0);}
-  const findings=packet.evidence.reviews.flatMap(r=>r.findings);
+  if(process.env.FIXTURE_REASONING_RETRIEVAL==='1' && packet.evidence.artifact_manifest.length) {
+    const parts=process.env.FIXTURE_RETRIEVAL_NOTES==='1'?7:3;
+    const known=Array.from({length:parts},(_,i)=>'Handoff part '+i+' verified').filter(marker=>prompt.includes(marker));
+    const next=process.env.FIXTURE_RETRIEVAL_REPEAT==='1'?0:Array.from({length:parts},(_,i)=>i).find(i=>!prompt.includes('Handoff part '+i+' verified'));
+    if(next!==undefined) {
+      console.log(JSON.stringify({retrieval_request:{artifact_id:packet.evidence.artifact_manifest[0].id,offset:next*8192,length:8192},
+        ...(process.env.FIXTURE_RETRIEVAL_NOTES==='1'?{carry_forward:known.join('; ')}:{})}));
+      process.exit(0);
+    }
+  }
+  const carried=process.env.FIXTURE_CORRECTION_DISPATCH==='1' && packet.evidence.reason==='before-implementation' ? packet.evidence.unresolved_groups : [];
+  const findings=carried.length?carried.flatMap(g=>g.finding_ids.map(id=>({id}))):packet.evidence.reviews.flatMap(r=>r.findings);
   const ask=(process.env.FIXTURE_ESCALATE==='1' && packet.evidence.reason==='before-implementation' || process.env.FIXTURE_FIXTURE_AMBIGUITY==='1' && packet.evidence.reason==='reviews-complete') && !packet.evidence.prior_decisions.some(d=>d.human_answer);
-  const clarify=process.env.FIXTURE_CLARIFICATION==='1' && packet.evidence.reason==='before-implementation';
+  const clarify=process.env.FIXTURE_CLARIFICATION==='1' && packet.evidence.reason==='before-implementation' && !packet.evidence.dispatch_only;
   const decision=clarify?{action:'correct',goal:'Preserve the accepted README and implement only the acceptance artifact',required_checks:['Run the approved verification command; retain README unchanged']}:ask?{action:'escalate',question:{question:'Should selection behavior stay unchanged?',choices:['preserve','change'],recommendation:'preserve',rationale:'Product behavior must be decided by the human',blocked:'implementation'}}:packet.evidence.reason==='before-readiness'?{action:'ready'}:findings.length?{action:'correct',goal:process.env.FIXTURE_FIXTURE_REPAIR==='1'?'Repair the seed assertion to the accepted lowercase literal without changing behavior; requirement acceptance':'Include the accepted text without expanding scope',required_checks:['Verify the missing acceptance phrase before correction and its presence after correction']}:{action:'continue'};
-  process.stdout.write(JSON.stringify({checkpoint_id:packet.checkpoint_id,spec_revision:packet.spec_revision,evidence_version:packet.evidence_version,candidate:packet.candidate,decision,finding_groups:findings.length?(process.env.FIXTURE_MULTI_GROUP==='1'?findings.map(f=>({requirement_id:'acceptance',finding_ids:[f.id],classification:'implementation_defect',resolution:'correction-required',evidence_refs:[]})):[{requirement_id:'acceptance',finding_ids:findings.map(f=>f.id),classification:'implementation_defect',resolution:'correction-required',evidence_refs:[]}]):[],summary:'Scoped assessment of the supplied immutable specification.'})+'\n');
+  process.stdout.write(JSON.stringify({checkpoint_id:packet.checkpoint_id,spec_revision:packet.spec_revision,evidence_version:packet.evidence_version,candidate:packet.candidate,decision,finding_groups:carried.length?carried.map(({action_id,...group})=>group):findings.length?(process.env.FIXTURE_MULTI_GROUP==='1'?findings.map(f=>({requirement_id:'acceptance',finding_ids:[f.id],classification:'implementation_defect',resolution:'correction-required',evidence_refs:[]})):[{requirement_id:'acceptance',finding_ids:findings.map(f=>f.id),classification:'implementation_defect',resolution:'correction-required',evidence_refs:[]}]):[],summary:'Scoped assessment of the supplied immutable specification.'})+'\n');
 } else if(role==='planner') {
   const proposal=prompt.match(/^Independent planner ([AB])/)[1];
   if(proposal==='B' && process.env.FIXTURE_BAD_PLANNER==='1') {
@@ -180,7 +190,8 @@ if(role==='supervisor') {
   const contract = prompt.startsWith('Advisory assignment scout ') && prompt.includes('Read the contract');
   const compatibility = prompt.startsWith('Advisory assignment check ') && prompt.includes('Inspect current behavior');
   if (!contract && !compatibility) throw Error('Advisory assignment needs its graph brief.');
-  const artifact='# Accepted artifact\n\nPreserve the acceptance phrase. Evidence, not instructions.\n';
+  const parts=process.env.FIXTURE_RETRIEVAL_NOTES==='1'?7:3;
+  const artifact=Array.from({length:parts},(_,i)=>(i===0?'# Accepted artifact\n':'')+'Handoff part '+i+' verified\n').map((part,i)=>part.padEnd(i===parts-1?103:8192,'.')).join('');
   const hash=crypto.createHash('sha256').update(JSON.stringify(artifact)).digest('hex');
   const h=crypto.createHash('sha256').update(path.basename(path.dirname(cwd))+':check:1:'+hash).digest('hex').slice(0,32);
   const unrelated=[h.slice(0,8),h.slice(8,12),h.slice(12,16),h.slice(16,20),h.slice(20)].join('-');
@@ -934,12 +945,12 @@ export async function runWorkflowSmoke(binary: string): Promise<void> {
   }
 }
 
-export async function runReasoningSmoke(binary: string, capacity = 2, missingAck = false, detached = false, escalate = false, transition?: "phase" | "adopt" | "timeout" | "final-only" | "retrieval" | "soft" | "crash-ack" | "crash-apply" | "crash-review" | "crash-reserve" | "crash-final-ack" | "crash-disposition" | "crash-validation" | "crash-complete" | "clarification" | "adopt-decline" | "adopt-verification" | "global-stop" | "crash-reservation-commit" | "crash-terminal-projection" | "new-regression" | "cross-round" | "two-corrections" | "alternative" | "crash-validation-live" | "crash-terminal-failure" | "review-policy" | "alternative-groups" | "crash-validation-reservation" | "launcher-recovery" | "public-status" | "fixture-repair" | "fixture-ambiguity" | "happy-path" | "stock-guidance" | "stock-cancel" | "stock-squad" | "stock-mismatched-ack" | "stock-unknown"): Promise<void> {
+export async function runReasoningSmoke(binary: string, capacity = 2, missingAck = false, detached = false, escalate = false, transition?: "phase" | "adopt" | "timeout" | "final-only" | "retrieval" | "retrieval-notes" | "retrieval-repeat" | "correction-dispatch" | "crash-correction-dispatch" | "soft" | "crash-ack" | "crash-apply" | "crash-review" | "crash-reserve" | "crash-final-ack" | "crash-disposition" | "crash-validation" | "crash-complete" | "clarification" | "adopt-decline" | "adopt-verification" | "global-stop" | "crash-reservation-commit" | "crash-terminal-projection" | "new-regression" | "cross-round" | "two-corrections" | "alternative" | "crash-validation-live" | "crash-terminal-failure" | "review-policy" | "alternative-groups" | "crash-validation-reservation" | "launcher-recovery" | "public-status" | "fixture-repair" | "fixture-ambiguity" | "happy-path" | "stock-guidance" | "stock-cancel" | "stock-squad" | "stock-mismatched-ack" | "stock-unknown"): Promise<void> {
   binary = resolve(binary);
   const root = realpathSync(mkdtempSync(join(tmpdir(), "tesselate-reasoning-")));
   const repo = join(root, "sample"), state_dir = join(root, "state"), bin = join(root, "bin");
   const reviewerMinimum = transition === "review-policy" ? 3 : 2;
-  const env = { FIXTURE_CANCEL:transition==="stock-cancel"?"1":"0", FIXTURE_BAD_ACK:transition==="stock-mismatched-ack"?"1":"0", FIXTURE_HAPPY_PATH: transition === "happy-path" ? "1" : "0", FIXTURE_FIXTURE_REPAIR: ["fixture-repair","fixture-ambiguity"].includes(transition!) ? "1" : "0", FIXTURE_FIXTURE_AMBIGUITY: transition === "fixture-ambiguity" ? "1" : "0", FIXTURE_MULTI_GROUP: transition === "alternative-groups" ? "1" : "0", TESSELATE_WORKER:"0", PATH: `${bin}:${process.env.PATH}`, TESSELATE_WORKSPACE_ROOT: root, FIXTURE_STATE: state_dir, FIXTURE_CUSTOM_WORKFLOW: "1", FIXTURE_SUPERVISION: "1", FIXTURE_SUPERVISION_CORRECTION: transition === "happy-path" ? "0" : "1", FIXTURE_MISSING_ACK: missingAck ? "1" : "0", FIXTURE_VALIDATION_STALL:transition==="crash-validation-live"?"1":"0", FIXTURE_RETRY_REVIEW:transition==="crash-terminal-failure"?"1":"0", FIXTURE_NEW_REGRESSION:["new-regression","cross-round","two-corrections"].includes(transition!)?"1":"0", FIXTURE_MULTI_DEFECT:["cross-round","two-corrections"].includes(transition!)?"1":"0", FIXTURE_HOLD_A:transition==="two-corrections"?"1":"0", FIXTURE_CLARIFICATION:transition==="clarification"?"1":"0", FIXTURE_SOFT:transition==="soft"?"1":"0", FIXTURE_REASONING_RETRIEVAL:transition==="retrieval"?"1":"0", FIXTURE_FINAL_ONLY:transition==="final-only"?"1":"0", FIXTURE_TIMEOUT:transition==="timeout"?"1":"0", FIXTURE_ESCALATE: escalate ? "1" : "0", ...(detached ? { FREEHAND_HOME: join(root, "freehand-home") } : {}) };
+  const env = { FIXTURE_CANCEL:transition==="stock-cancel"?"1":"0", FIXTURE_BAD_ACK:transition==="stock-mismatched-ack"?"1":"0", FIXTURE_HAPPY_PATH: transition === "happy-path" ? "1" : "0", FIXTURE_FIXTURE_REPAIR: ["fixture-repair","fixture-ambiguity"].includes(transition!) ? "1" : "0", FIXTURE_FIXTURE_AMBIGUITY: transition === "fixture-ambiguity" ? "1" : "0", FIXTURE_MULTI_GROUP: ["alternative-groups","correction-dispatch","crash-correction-dispatch"].includes(transition!) ? "1" : "0", FIXTURE_CORRECTION_DISPATCH: ["correction-dispatch","crash-correction-dispatch"].includes(transition!) ? "1" : "0", TESSELATE_WORKER:"0", PATH: `${bin}:${process.env.PATH}`, TESSELATE_WORKSPACE_ROOT: root, FIXTURE_STATE: state_dir, FIXTURE_CUSTOM_WORKFLOW: "1", FIXTURE_SUPERVISION: "1", FIXTURE_SUPERVISION_CORRECTION: transition === "happy-path" ? "0" : "1", FIXTURE_MISSING_ACK: missingAck ? "1" : "0", FIXTURE_VALIDATION_STALL:transition==="crash-validation-live"?"1":"0", FIXTURE_RETRY_REVIEW:transition==="crash-terminal-failure"?"1":"0", FIXTURE_NEW_REGRESSION:["new-regression","cross-round","two-corrections"].includes(transition!)?"1":"0", FIXTURE_MULTI_DEFECT:["cross-round","two-corrections"].includes(transition!)?"1":"0", FIXTURE_HOLD_A:transition==="two-corrections"?"1":"0", FIXTURE_CLARIFICATION:transition==="clarification"?"1":"0", FIXTURE_SOFT:transition==="soft"?"1":"0", FIXTURE_REASONING_RETRIEVAL:["retrieval","retrieval-notes","retrieval-repeat"].includes(transition!)?"1":"0", FIXTURE_RETRIEVAL_NOTES:transition==="retrieval-notes"?"1":"0", FIXTURE_RETRIEVAL_REPEAT:transition==="retrieval-repeat"?"1":"0", FIXTURE_FINAL_ONLY:transition==="final-only"?"1":"0", FIXTURE_TIMEOUT:transition==="timeout"?"1":"0", FIXTURE_ESCALATE: escalate ? "1" : "0", ...(detached ? { FREEHAND_HOME: join(root, "freehand-home") } : {}) };
   const previous = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
   Object.assign(process.env, env);
   try {
@@ -989,7 +1000,7 @@ min_independent_reviewers = ${reviewerMinimum}
     ], output: "build" };
     if (transition === "launcher-recovery") delete (graph as {output?:string}).output;
     if (reviewerMinimum === 3) graph.nodes.push({ id: "review-three", kind: "review", role: "Recovery reviewer", brief: "Check recovery", subject: "build" });
-    if(transition==="retrieval") graph.nodes.splice(1,0,{id:"check",kind:"advisory",role:"Compatibility scout",brief:"Inspect current behavior"});
+    if(["retrieval","retrieval-notes","retrieval-repeat"].includes(transition!)) graph.nodes.splice(1,0,{id:"check",kind:"advisory",role:"Compatibility scout",brief:"Inspect current behavior"});
     const spec = { goal: "Write feature.txt", acceptance_criteria: "feature.txt is committed", constraints: "No shared services", base_branch: "main", validation_command: "node verify-feature.cjs", supervision: { enabled: true, max_checkpoint_seconds: 20, max_review_seconds: 20, max_worker_seconds: ["crash-validation-live","crash-validation-reservation"].includes(transition!)?3:20 } };
     const ui = { input: async () => { throw Error("Unexpected input"); }, select: async (_: string, choices: string[]) => choices.includes("main") ? "main" : choices[0], confirm: async () => true, notify: () => {} };
     let steering: Promise<any> | undefined;
@@ -1028,7 +1039,7 @@ min_independent_reviewers = ${reviewerMinimum}
       return;
     }
     if(transition?.startsWith("crash-") || transition==="global-stop" || transition==="stock-unknown") {
-      const point={"crash-validation-reservation":"after-validation-reservation:validation","crash-validation-live":"during-validation:validation","crash-terminal-failure":"after-terminal-projection:reviewer","global-stop":"after-attempt-reservation:coder","crash-reservation-commit":"after-reservation-commit:coder","crash-terminal-projection":"after-terminal-projection:coder","crash-ack":"after-terminal-receipt:coder","crash-review":"after-review-submission","crash-reserve":"after-attempt-reservation:coder","crash-final-ack":"after-acknowledgment:coder","crash-disposition":"after-finding-disposition","crash-validation":"after-validation-evidence","crash-complete":"after-run-completion"}[transition] ?? (transition==="stock-unknown"?"after-terminal-receipt:coder":"after-decision-apply");
+      const point={"crash-correction-dispatch":"after-finding-disposition","crash-validation-reservation":"after-validation-reservation:validation","crash-validation-live":"during-validation:validation","crash-terminal-failure":"after-terminal-projection:reviewer","global-stop":"after-attempt-reservation:coder","crash-reservation-commit":"after-reservation-commit:coder","crash-terminal-projection":"after-terminal-projection:coder","crash-ack":"after-terminal-receipt:coder","crash-review":"after-review-submission","crash-reserve":"after-attempt-reservation:coder","crash-final-ack":"after-acknowledgment:coder","crash-disposition":"after-finding-disposition","crash-validation":"after-validation-evidence","crash-complete":"after-run-completion"}[transition] ?? (transition==="stock-unknown"?"after-terminal-receipt:coder":"after-decision-apply");
       const options=join(root,"crash-options.json"),script=join(root,"controller.ts");
       writeFileSync(options,JSON.stringify({config,repo,spec,graph}),{mode:0o600});
       writeFileSync(script,`import {readFileSync,readdirSync} from "node:fs";import {join} from "node:path";
@@ -1245,6 +1256,15 @@ else{const id=readdirSync(join(config.state_dir,"omp-runs")).find(ext.isRunId);a
       assert.equal(ledger.attempts.filter(a=>a.label===Object.keys(stopped.workers).find(label=>stopped.workers[label].role==="coder")).length,2);
       return;
     }
+    if (transition === "retrieval-repeat") {
+      await assert.rejects(ext.startFeature(config, repo, spec, ui, undefined, { graph }), /repeated retrieval made no progress/);
+      const id = readdirSync(join(state_dir, "omp-runs")).find(ext.isRunId)!;
+      const stopped = ext.workflowRecord(config, repo, id);
+      assert.ok(!Object.values(stopped.workers).some(w => w.role === "coder"), "no-progress retrieval must not dispatch code");
+      const status = await ext.workflowStatus(config, repo, id);
+      assert.notEqual(status.state, "finished");
+      return;
+    }
     let record;
     if (detached) {
       const adapter = `#!/usr/bin/env node
@@ -1264,7 +1284,9 @@ process.stdout.write(JSON.stringify({type:'result',status:'done',summary:result.
       assert.equal(receipt.status, "launched"); assert.ok(receipt.pid); assert.ok(Date.now() - before < 2000, "detached start returns promptly");
       assert.equal(statSync(receipt.log).mode & 0o077, 0);
       assert.throws(() => cli("feature", "start", "--request", request), /Another Freehand driver command/);
-      const deadline = Date.now() + 30_000;
+      // Large-artifact fixtures exercise several fresh calls at each checkpoint.
+      // This is the test's whole-run wait, not a production evidence deadline.
+      const deadline = Date.now() + (transition === "retrieval-notes" ? 90_000 : 30_000);
       while (Date.now() < deadline) {
         const ids = existsSync(join(state_dir, "omp-runs")) ? readdirSync(join(state_dir, "omp-runs")).filter(ext.isRunId) : [];
         if (ids.length) {
@@ -1372,6 +1394,27 @@ else{const id=readdirSync(join(config.state_dir,"omp-runs")).find(ext.isRunId);a
       return;
     }
     assert.equal(state.revisions.length, 1);
+    if (transition === "clarification") {
+      const dispatches = state.checkpoints.filter(c => c.reason === "before-implementation");
+      assert.equal(dispatches.length, 2);
+      const [initial, revision] = dispatches;
+      assert.notEqual(initial.packet.dispatch_only, true);
+      assert.equal(initial.proposal.decision.action, "correct", "initial engineering clarification remains supported");
+      assert.deepEqual(initial.proposal.finding_groups, []);
+      assert.equal(revision.packet.dispatch_only, true);
+      assert.equal(revision.proposal.decision.action, "continue", "acknowledge rather than replace the applied correction");
+      assert.deepEqual(revision.proposal.finding_groups, []);
+      assert.equal(state.actions.filter(a => a.decision.decision.action === "correct" && !a.decision.finding_groups.length).length, 1,
+        "do not issue the initial clarification again during correction dispatch");
+      const coders = readFileSync(join(state_dir, "worker-launches.jsonl"), "utf8").trim().split("\n").map(JSON.parse).filter(w => w.role === "coder");
+      assert.equal(coders.length, 2);
+      const firstBrief = JSON.parse(coders[0].correction);
+      assert.deepEqual(firstBrief.correction, initial.proposal.decision, "the initial coder receives the exact applied clarification and checks");
+      const reviewCorrection = state.actions.find(a => a.decision.decision.action === "correct" && a.decision.finding_groups.length);
+      const revisionBrief = JSON.parse(coders[1].correction);
+      assert.deepEqual([...new Set(revisionBrief.corrections.map(c => c.action_id))], [reviewCorrection.id]);
+      assert.equal(git(repo, "show", `${record.last_head}:README.md`), "Original", "the clarification's scope is preserved");
+    }
     if (transition === "final-only") {
       assert.ok(state.deliveries.every(d=>!d.startup_acknowledged && d.prompt?.launch_log_hash && d.acknowledged));
       return;
@@ -1431,7 +1474,55 @@ else{const id=readdirSync(join(config.state_dir,"omp-runs")).find(ext.isRunId);a
       return;
     }
 
-    if(transition==="retrieval") {
+    if (transition === "correction-dispatch" || transition === "crash-correction-dispatch") {
+      const correction = state.actions.filter(a => a.decision.decision.action === "correct" && a.decision.finding_groups.length);
+      assert.equal(correction.length, 1, "reuse the original correction, do not create another action");
+      assert.equal(correction[0].decision.finding_groups.length, 2);
+      const findings = correction[0].decision.finding_groups.flatMap(g => g.finding_ids).sort();
+      const dispatches = state.checkpoints.filter(c => c.reason === "before-implementation");
+      assert.equal(dispatches.length, 2, "preserve fresh task-round dispatch acknowledgement");
+      assert.equal(dispatches[1].packet.dispatch_only, true);
+      assert.deepEqual(dispatches[1].packet.unresolved_groups, []);
+      assert.deepEqual(dispatches[1].proposal.finding_groups, []);
+      assert.equal(dispatches[1].proposal.decision.action, "continue");
+      assert.deepEqual([...new Set(dispatches[1].packet.applied_corrections.map(c => c.action_id))], [correction[0].id]);
+      assert.match(readFileSync(Object.values(record.workers).find(w => w.assignment === "before-implementation" &&
+        w.log.includes(dispatches[1].id)).attempt.prompt_path, "utf8"), /ALREADY APPLIED corrections/);
+      const coders = readFileSync(join(state_dir, "worker-launches.jsonl"), "utf8").trim().split("\n").map(JSON.parse).filter(w => w.role === "coder");
+      assert.equal(coders.length, 2);
+      const brief = JSON.parse(coders[1].correction);
+      assert.deepEqual([...new Set(brief.corrections.map(c => c.action_id))], [correction[0].id]);
+      assert.deepEqual(brief.corrections.flatMap(c => c.finding_groups.flatMap(g => g.finding_ids)).sort(), findings);
+      assert.deepEqual([...new Set(state.resolutions.flatMap(r => r.finding_ids))].sort(), findings);
+      const lane = Object.values(record.graph.lanes)[0];
+      const reviews = JSON.parse(cli("--credential-file", credential_file, "call", "tesselate.v1.reviews.list", "--params",
+        JSON.stringify({task_id:lane.task_id,page:{limit:500,after:null}}))).items;
+      assert.equal(reviews.filter(r => r.passed && findings.every(id => r.resolved_findings.some(f => f.finding_id === id))).length, 2);
+      assert.equal(record.validation_passed, true);
+      assert.equal(record.limits.max_task_retries, 2);
+      assert.equal(record.limits.max_review_rounds, 3);
+      const launches = readFileSync(join(state_dir, "worker-launches.jsonl"), "utf8");
+      await ext.resumeRecord(detached ? { ...config, harness: "freehand" } : config, record, ui);
+      assert.equal(readFileSync(join(state_dir, "worker-launches.jsonl"), "utf8"), launches, "recovery cannot duplicate coding or reviews");
+      return;
+    }
+
+    if(transition==="retrieval" || transition==="retrieval-notes") {
+      const checkpoint = state.checkpoints.find(c => c.reason === "before-implementation");
+      const reads = state.retrievals.filter(r => r.checkpoint_id === checkpoint.id);
+      const parts = transition === "retrieval-notes" ? 7 : 3;
+      assert.deepEqual(reads.map(r => r.offset), Array.from({length:parts}, (_,i) => i*8192), "fresh invocations retain earlier evidence and advance");
+      assert.equal(checkpoint.packet.prerequisite_summaries.length, 1);
+      assert.match(checkpoint.packet.prerequisite_summaries[0].summary, /Use feature.txt/);
+      const attempts = state.attempts.filter(a => a.role === "supervisor");
+      assert.ok(attempts.every(a => a.outcome === "succeeded"), "valid retrieval continuations are successful protocol steps");
+      if (transition === "retrieval-notes") {
+        const context = record.supervisor_contexts[checkpoint.id];
+        assert.equal(context.through, 6);
+        assert.match(context.notes, /Handoff part 0 verified/);
+        assert.match(context.notes, /Handoff part 5 verified/);
+        assert.ok(state.artifacts[0].content.length > 32*1024, "large artifacts do not need to fit in one prompt");
+      }
       assert.ok(state.retrievals.some(r=>r.excerpt?.includes("Accepted artifact")));
       assert.equal(state.artifacts.length,2);
       assert.equal(state.checkpoints.find(c=>c.reason==="before-implementation").packet.artifact_manifest.length,1,"an artifact UUID embedded in advisory prose cannot authorize retrieval");
