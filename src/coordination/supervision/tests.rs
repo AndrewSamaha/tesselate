@@ -1459,3 +1459,189 @@ fn correction_dispatch_can_escalate_or_stop_without_waiving_scope() {
         assert!(f.state().actions.is_empty());
     }
 }
+
+fn recovery_store(f: &Fixture, kind: EntityKind, id: String, value: Value) {
+    let run: Run = f.db.load(EntityKind::Run, &f.run.0.to_string()).unwrap().unwrap().0;
+    let scope = EntityScope { project_id: Some(run.project_id.0.to_string()), run_id: Some(f.run.0.to_string()), ..Default::default() };
+    let change = if let Some((_, revision)) = f.db.load::<Value>(kind, &id).unwrap() {
+        StateChange::update(kind, id, scope, revision, &value)
+    } else { StateChange::insert(kind, id, scope, &value) }.unwrap();
+    f.db.commit_mutation(MutationInput {
+        context: &f.ctx, operation: "fixture.recovery", idempotency_key: &IdempotencyKey(Uuid::new_v4().to_string()),
+        request: &(), preconditions: vec![], result: &(), changes: vec![change],
+        event: NewEvent::from_context(&f.ctx, "fixture", EventScope { project_id: None, run_id: Some(f.run), task_id: None }, "fixture.recovery", json!({})),
+    }).unwrap();
+}
+fn recovery_fixture() -> (Fixture, Checkpoint) {
+    let f = Fixture::new();
+    f.initialize(Phase::Implementation);
+    let task = f.task();
+    let data: Value = serde_json::from_str(include_str!("../../../omp/tests/fixtures/correction-dispatch.json")).unwrap();
+    let candidate: CommitRef = serde_json::from_value(data["candidate"].clone()).unwrap();
+    let (run, _): (Run, i64) = f.db.load(EntityKind::Run, &f.run.0.to_string()).unwrap().unwrap();
+    recovery_store(&f, EntityKind::Repository, candidate.repository_id.0.to_string(), json!(Repository {
+        id: candidate.repository_id, project_id: run.project_id, name: "fixture".into(), canonical_path: "/fixture".into(),
+    }));
+    let (mut record, _): (Value, i64) = f.db.load(EntityKind::Task, &task.0.to_string()).unwrap().unwrap();
+    record["task"]["status"] = json!(TaskStatus::RevisionRequired);
+    record["task"]["submitted_commits"] = json!([candidate]);
+    recovery_store(&f, EntityKind::Task, task.0.to_string(), record);
+    f.command(Command::RecordProjection { record: json!({"version":1,"run_id":f.run,"project_id":run.project_id,"spec":{"supervision":{"max_checkpoint_seconds":600}}}) });
+    let state = f.command(Command::Open { key: "reviews".into(), reason: "reviews-complete".into(), task_id: Some(task),
+        candidate: Some(candidate.clone()), packet: json!({}), retrieval_limits: None });
+    let mut state = state;
+    let mut proposal: Proposal = serde_json::from_value(data["applied_correction"].clone()).unwrap();
+    let source = state.checkpoints.last_mut().unwrap();
+    source.id = proposal.checkpoint_id;
+    source.status = CheckpointStatus::Applied;
+    source.proposal = Some(proposal.clone());
+    let intent = ActionIntent { id: data["action_id"].as_str().unwrap().into(), applied_event: Some(EventId::new()), checkpoint_id: source.id,
+        spec_revision: 1, task_id: Some(task), task_revision: Some(1), candidate: Some(candidate.clone()), decision: proposal.clone() };
+    state.actions.push(intent);
+    recovery_store(&f, EntityKind::Supervision, f.run.0.to_string(), json!(state));
+    let mut state = f.command(Command::Open { key: "1:dispatch:fixture:2".into(), reason: "before-implementation".into(),
+        task_id: Some(task), candidate: Some(candidate), packet: data["failed_packet"].clone(), retrieval_limits: None });
+    let c = state.checkpoints.last_mut().unwrap();
+    c.id = serde_json::from_value(data["failed_dispatch"]["checkpoint_id"].clone()).unwrap();
+    c.status = CheckpointStatus::Failed;
+    c.attempts = 1;
+    c.started_at = Some(Utc::now() - chrono::Duration::minutes(11));
+    c.error = Some("finding outside checkpoint scope or grouped twice".into());
+    let failed = c.clone();
+    recovery_store(&f, EntityKind::Supervision, f.run.0.to_string(), json!(state));
+    proposal.checkpoint_id = failed.id;
+    // The exact real failure remains scope-invalid; recovery does not relax Propose.
+    assert!(f.command_as(&f.ctx, Command::Propose { proposal }).is_err());
+    (f, failed)
+}
+fn recovery_preview(f: &Fixture, c: &Checkpoint) -> RecoveryPreview {
+    f.command_as(&f.driver, Command::PreviewRecovery { id: Uuid::new_v4(), checkpoint_id: c.id, assessment_seconds: 120 })
+        .unwrap().value.recovery_previews.last().unwrap().clone()
+}
+fn recovery_answer(p: &RecoveryPreview, approve: bool) -> Command {
+    Command::ResolveRecovery { preview_id: p.id, preview_hash: p.hash.clone(), approve, human_source: "Human approved the full exact test preview".into() }
+}
+fn recovery_apply(p: &RecoveryPreview) -> Command {
+    Command::ApplyRecovery { preview_id: p.id, preview_hash: p.hash.clone() }
+}
+#[test]
+fn recovery_preserves_real_failed_scope_and_requires_exact_attached_human_approval() {
+    let (f, failed) = recovery_fixture();
+    assert!(f.command_as(&f.ctx, Command::PreviewRecovery { id: Uuid::new_v4(), checkpoint_id: failed.id, assessment_seconds: 120 }).is_err());
+    let p = recovery_preview(&f, &failed);
+    assert!(p.original_assessment_deadline < Utc::now());
+    assert_eq!(p.attempts_spent, 1);
+    assert_eq!(p.attempts_remaining, 1);
+    assert_eq!(f.state().checkpoints.last().unwrap(), &failed);
+    assert!(f.command_as(&f.ctx, recovery_apply(&p)).is_err());
+    assert!(f.command_as(&f.ctx, recovery_answer(&p, true)).is_err());
+    let stranger = SessionContext::validated(SessionId::new(), ActorId::new(), Role::Driver);
+    assert!(f.command_as(&stranger, recovery_answer(&p, true)).is_err());
+    let mut mismatch = p.clone(); mismatch.hash = "wrong".into();
+    assert!(f.command_as(&f.driver, recovery_answer(&mismatch, true)).is_err());
+    f.command_as(&f.driver, recovery_answer(&p, true)).unwrap();
+    let before = f.state();
+    let result = f.command_as(&f.ctx, recovery_apply(&p)).unwrap();
+    let state = result.value;
+    let old = state.checkpoints.iter().find(|c| c.id == failed.id).unwrap();
+    let mut expected = failed.clone(); expected.status = CheckpointStatus::Superseded;
+    assert_eq!(old, &expected);
+    assert_eq!(state.revisions, before.revisions);
+    assert_eq!(state.actions, before.actions);
+    assert_eq!(state.attempts, before.attempts);
+    assert_eq!(state.resolutions, before.resolutions);
+    assert_eq!(state.evidence, before.evidence);
+    let c = state.checkpoints.last().unwrap();
+    assert_eq!(c.supersedes, Some(failed.id));
+    assert_eq!(c.candidate, failed.candidate);
+    assert_eq!(c.task_id, failed.task_id);
+    assert_eq!(c.attempts, 1);
+    assert_eq!(c.assessment_deadline_at, Some(p.replacement_window_deadline));
+    assert_eq!(c.packet["dispatch_only"], true);
+    assert_eq!(c.packet["unresolved_groups"], json!([]));
+    assert_eq!(c.packet["applied_corrections"][0]["correction"], json!(before.actions[0].decision.decision));
+    assert!(dispatch_guard(&f.db, f.run, c.task_id).is_err(), "recovery alone authorizes no coder");
+    f.command(Command::Start { checkpoint_id: c.id });
+    assert_eq!(f.state().checkpoints.last().unwrap().attempts, 2);
+    assert!(f.command_as(&f.ctx, Command::Start { checkpoint_id: c.id }).is_err(), "no third assessment attempt");
+    f.command(Command::Propose { proposal: Proposal { checkpoint_id: c.id, spec_revision: c.spec_revision,
+        evidence_version: c.evidence_version.clone(), candidate: c.candidate.clone(), decision: Action::Continue {},
+        finding_groups: vec![], summary: "Acknowledge original correction without accepting it".into() } });
+    f.command(Command::Apply { checkpoint_id: c.id });
+    assert!(dispatch_guard(&f.db, f.run, c.task_id).is_ok());
+    let replay = f.command_as(&f.ctx, recovery_apply(&p)).unwrap();
+    assert!(replay.replayed);
+    assert_eq!(replay.event_id, result.event_id);
+    assert_eq!(replay.value.checkpoints.len(), state.checkpoints.len());
+    let (run, _): (Run, i64) = f.db.load(EntityKind::Run, &f.run.0.to_string()).unwrap().unwrap();
+    assert_eq!(run.started_at, p.run_started_at);
+    assert_eq!(run.limits, p.limits);
+}
+#[test]
+fn recovery_decline_supersession_and_expired_windows_cannot_authorize_apply() {
+    let (f, c) = recovery_fixture();
+    let p = recovery_preview(&f, &c);
+    f.command_as(&f.driver, recovery_answer(&p, false)).unwrap();
+    assert!(f.command_as(&f.ctx, recovery_apply(&p)).is_err());
+    let next = recovery_preview(&f, &c);
+    assert!(f.command_as(&f.driver, recovery_answer(&p, true)).is_err());
+    let mut state = f.state();
+    state.recovery_previews.last_mut().unwrap().replacement_window_deadline = Utc::now() - chrono::Duration::seconds(1);
+    recovery_store(&f, EntityKind::Supervision, f.run.0.to_string(), json!(state));
+    assert!(f.command_as(&f.driver, recovery_answer(&next, true)).unwrap_err().to_string().contains("window expired"));
+    assert_eq!(f.state().checkpoints.last().unwrap(), &c);
+}
+#[test]
+fn recovery_rejects_changed_evidence_even_after_approval() {
+    let (f, c) = recovery_fixture();
+    let p = recovery_preview(&f, &c);
+    f.command_as(&f.driver, recovery_answer(&p, true)).unwrap();
+    let (mut task, _): (Value, i64) = f.db.load(EntityKind::Task, &c.task_id.unwrap().0.to_string()).unwrap().unwrap();
+    task["task"]["attempts"] = json!(2);
+    recovery_store(&f, EntityKind::Task, c.task_id.unwrap().0.to_string(), task);
+    assert!(f.command_as(&f.ctx, recovery_apply(&p)).unwrap_err().to_string().contains("evidence changed"));
+    assert_eq!(f.state().checkpoints.last().unwrap(), &c);
+}
+#[test]
+fn recovery_is_narrow_and_cannot_refill_budgets_or_skip_gates() {
+    for change in ["attempts", "error", "candidate", "findings", "stop", "unknown", "live_git", "live_validation", "resolved"] {
+        let (f, c) = recovery_fixture();
+        let mut state = f.state();
+        match change {
+            "attempts" => state.checkpoints.last_mut().unwrap().attempts = 2,
+            "error" => state.checkpoints.last_mut().unwrap().error = Some("Hard deadline exhausted".into()),
+            "candidate" => state.actions[0].candidate.as_mut().unwrap().commit_id = "a".repeat(40),
+            "findings" => state.checkpoints.last_mut().unwrap().packet["unresolved_groups"][0]["finding_ids"] = json!([FindingId::new()]),
+            "stop" => state.checkpoints[0].proposal.as_mut().unwrap().decision = Action::Stop {},
+            "unknown" => state.attempts.push(ExecutionAttempt { id: Uuid::new_v4(), label: "unknown".into(), role: "coder".into(), task_id: c.task_id,
+                recovery: None, started_at: Utc::now(), deadline_at: Utc::now() + chrono::Duration::seconds(30), outcome: AttemptOutcome::Unknown, receipt: None }),
+            "live_git" => recovery_store(&f, EntityKind::GitOperation, Uuid::new_v4().to_string(), json!({"checkpoint":"prepared"})),
+            "live_validation" => { f.command(Command::RecordProjection { record: json!({"version":1,"run_id":f.run,"project_id":f.db.load::<Run>(EntityKind::Run,&f.run.0.to_string()).unwrap().unwrap().0.project_id,"validation_execution":{"outcome":"running"}}) }); },
+            "resolved" => state.resolutions.push(FindingResolution { action_id: state.actions[0].id.clone(), finding_ids: vec![], candidate: c.candidate.clone().unwrap(), evidence_ids: vec![] }),
+            _ => unreachable!(),
+        }
+        recovery_store(&f, EntityKind::Supervision, f.run.0.to_string(), json!(state));
+        assert!(f.command_as(&f.driver, Command::PreviewRecovery { id: Uuid::new_v4(), checkpoint_id: c.id, assessment_seconds: 120 }).is_err(), "must reject {change}");
+    }
+    let (f, c) = recovery_fixture();
+    assert!(f.command_as(&f.driver, Command::PreviewRecovery { id: Uuid::new_v4(), checkpoint_id: c.id, assessment_seconds: 601 }).is_err());
+}
+
+#[test]
+fn expired_assessment_windows_cannot_be_started() {
+    // A legacy checkpoint has no explicit replacement deadline; its pinned start is the whole window.
+    let (f, c) = recovery_fixture();
+    let mut expired = f.state();
+    expired.checkpoints.last_mut().unwrap().started_at = Some(Utc::now() - chrono::Duration::seconds(601));
+    recovery_store(&f, EntityKind::Supervision, f.run.0.to_string(), json!(expired));
+    let error = f
+        .command_as(&f.ctx, Command::Start { checkpoint_id: c.id })
+        .unwrap_err();
+    assert!(error.to_string().contains("expired"), "{error}");
+    assert_eq!(f.state().checkpoints.last().unwrap().attempts, 1, "no attempt is spent");
+    // The recovery preview itself remains available for an exact human decision.
+    let p = recovery_preview(&f, &c);
+    f.command_as(&f.driver, recovery_answer(&p, true)).unwrap();
+    let state = f.command_as(&f.ctx, recovery_apply(&p)).unwrap().value;
+    assert_eq!(state.checkpoints.last().unwrap().attempts, 1);
+}

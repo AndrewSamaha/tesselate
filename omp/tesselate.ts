@@ -748,13 +748,15 @@ type SupervisorProposal = {
   decision: { action: "continue" | "correct" | "escalate" | "ready" | "stop"; goal?: string; required_checks?: string[]; question?: unknown };
   finding_groups: unknown[]; summary: string;
 };
+type RecoveryPreview = {id:string; hash:string; failed_checkpoint:SupervisionSnapshot["checkpoints"][number]; replacement_id:string; replacement_window_deadline:string; answer?:{approve:boolean}; applied_event?:string};
 type SupervisionSnapshot = {
   version: number;
+  recovery_previews?:RecoveryPreview[];
   verification_alternatives?:Array<{request:{id:string;action_id:string;finding_ids:string[];candidate:{repository_id:string;commit_id:string}};hash:string;answer?:{approve:boolean}}>;
   legacy_specification?: unknown;
   regression_plans?:RegressionPlan[];
   revisions: Array<{ revision: number; hash: string; content: { goal: string; phase: string; requirements: Array<{ id: string; acceptance: string }>; constraints: string; verification: string; scope: string; references: string[] } }>;
-  checkpoints: Array<{ id: string; key: string; reason: string; task_id?: string; spec_revision: number; evidence_version: string; candidate: SupervisorProposal["candidate"]; packet: unknown; status: string; attempts: number; started_at?:string; supersedes?:string; request_revision?:number; proposal?: SupervisorProposal; answer?: { choice: string } }>;
+  checkpoints: Array<{ id: string; key: string; reason: string; task_id?: string; spec_revision: number; evidence_version: string; candidate: SupervisorProposal["candidate"]; packet: unknown; status: string; attempts: number; started_at?:string; assessment_deadline_at?:string; supersedes?:string; request_revision?:number; proposal?: SupervisorProposal; answer?: { choice: string } }>;
   instructions: Array<{ id: string; body: string; kind: string }>;
   artifacts?:Array<{id:string; hash:string; content:string; spec_revision:number}>;
   retrievals?: SupervisorRetrieval[];
@@ -885,7 +887,7 @@ async function supervisorCheckpoint(config: Config, record: RunRecord, key: stri
   }
   while(checkpoint.status==="superseded") {
     const replacement=state.checkpoints.find(c=>c.supersedes===checkpoint!.id);
-    if(!replacement) throw new Error("Superseded human question has no durable replacement");checkpoint=replacement;
+    if(!replacement) throw new Error("Superseded checkpoint has no durable replacement");checkpoint=replacement;
   }
   if (checkpoint.status === "needs-human") {
     record.supervisor_waiting = { checkpoint_id: checkpoint.id, spec_revision: checkpoint.spec_revision, evidence_version: checkpoint.evidence_version, question: checkpoint.proposal?.decision.question };
@@ -901,7 +903,7 @@ async function supervisorCheckpoint(config: Config, record: RunRecord, key: stri
   if (!checkpoint.proposal || checkpoint.status === "failed" || checkpoint.status === "running") {
     if (checkpoint.status !== "running") {
       state = await supervisionCommand(config, record, { kind: "start", checkpoint_id: checkpoint.id }, `start:${checkpoint.id}:${checkpoint.attempts}`);
-      checkpoint = state.checkpoints.find(c => c.key === key)!;
+      checkpoint = state.checkpoints.find(c => c.id === checkpoint!.id)!;
     } // A running checkpoint adopts its persisted worker attempt after a restart.
     const label = `supervisor-${checkpoint.id}-${checkpoint.attempts}`;
     const cwd = join(config.state_dir, "omp-runs", record.run_id, label);
@@ -945,7 +947,7 @@ A ready recommendation cannot complete the run; the coordinator independently en
         lookups++;
       }
       state = await supervisionCommand(config, record, { kind: "propose", proposal }, `proposal:${checkpoint.id}:${checkpoint.attempts}`);
-      checkpoint = state.checkpoints.find(c => c.key === key)!;
+      checkpoint = state.checkpoints.find(c => c.id === checkpoint!.id)!;
     } catch (error) {
       await supervisionCommand(config, record, { kind: "fail", checkpoint_id: checkpoint.id, error: cleanError(error) }, `fail:${checkpoint.id}:${checkpoint.attempts}`);
       throw error;
@@ -994,6 +996,34 @@ function canonical(value:unknown):string {
   const ordered=(v:unknown):unknown => Array.isArray(v) ? v.map(ordered) : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).sort(([a],[b]) => a.localeCompare(b)).filter(([,v]) => v !== undefined).map(([k,v]) => [k,ordered(v)])) : v;
   return JSON.stringify(ordered(value));
 }
+export async function checkpointRecovery(config: Config, record: RunRecord, request: {
+  mode: "preview" | "apply"; checkpoint_id?:string; assessment_seconds?:number; preview_id?:string; preview_hash?:string;
+}) {
+  if (!record.spec.supervision?.enabled || !record.graph || record.phase === "done") throw new Error("Checkpoint recovery requires an unfinished supervised graph run.");
+  if (Object.values(record.workers).some(w => !w.finished && (running(w) || !w.attempt?.result))) throw new Error("reconciliation-blocked: active or ambiguous worker attempt");
+  const before = (await supervisionSnapshot(config, record))!;
+  const preview = before.recovery_previews?.find(p => p.id === request.preview_id && p.hash === request.preview_hash);
+  const checkpoint = request.mode === "preview" ? before.checkpoints.find(c => c.id === request.checkpoint_id) : preview?.failed_checkpoint;
+  if (!checkpoint) throw new Error("Supply the exact failed checkpoint or recorded recovery preview ID and hash.");
+  // A replay after work has resumed returns the recorded application, not a new window.
+  if (request.mode === "apply" && preview?.applied_event) return {status:"applied", run_id:record.run_id, preview_id:preview.id, replacement_id:preview.replacement_id, resumed:false};
+  const lane = Object.values(record.graph.lanes).find(l => l.task_id === checkpoint.task_id);
+  if (!lane || lane.phase !== "revision" || lane.last_head !== checkpoint.candidate?.commit_id || checkpoint.candidate.repository_id !== record.repository_id) throw new Error("Recovery task/candidate projection changed; preserve work and reconcile first.");
+  await verifyCheckout(lane.workspace_dir, lane.last_head, await git(lane.workspace_dir,"rev-parse","--abbrev-ref","HEAD"));
+  await verifyCheckout(record.integration_dir, await git(record.integration_dir,"rev-parse","HEAD"), record.branch);
+  if (request.mode === "preview") {
+    if (!Number.isInteger(request.assessment_seconds) || request.assessment_seconds! < 1 || request.preview_id || request.preview_hash) throw new Error("Preview requires checkpoint_id and positive integer assessment_seconds only.");
+    const id = randomUUID();
+    const state = await supervisionCommand(config, record, {kind:"preview_recovery",id,checkpoint_id:checkpoint.id,assessment_seconds:request.assessment_seconds}, `preview-recovery:${id}`, driverCredential(config));
+    return {status:"needs-approval", preview:state.recovery_previews!.at(-1), choices:["approve","decline"],
+      question:"Approve this exact replacement dispatch assessment and absolute time window? It preserves spent attempts, original correction/finding IDs, run clock and limits. It does not accept the candidate, waive tests/reviews, launch work or resume. Approval time consumes the displayed window; an expired window requires a new preview and approval."};
+  }
+  if (request.mode !== "apply" || !request.preview_id || !request.preview_hash || request.checkpoint_id || request.assessment_seconds !== undefined) throw new Error("Apply requires only the exact recorded preview ID and hash.");
+  const state = await supervisionCommand(config, record, {kind:"apply_recovery",preview_id:request.preview_id,preview_hash:request.preview_hash}, `apply-recovery:${request.preview_id}`);
+  const applied = state.recovery_previews!.find(p=>p.id===request.preview_id)!;
+  return {status:"applied",run_id:record.run_id,preview_id:applied.id,replacement_id:applied.replacement_id,resumed:false};
+}
+
 export async function specificationChange(config: Config, record: RunRecord, request: {
   mode: "preview" | "apply"; specification?: unknown; classification?: string; preview_id?: string; preview_hash?: string; batch?:unknown; alternative?:Record<string,unknown>;
 }, adoption = false) {
@@ -1041,6 +1071,7 @@ export async function specificationChange(config: Config, record: RunRecord, req
 }
 export async function resolveSpecificationPreview(config: Config, record: RunRecord, response:{preview_id:string; preview_hash:string; approve:boolean; human_source:string}) {
   const state = (await supervisionSnapshot(config,record))!;
+  if(state.recovery_previews?.some(p=>p.id===response.preview_id)) return supervisionCommand(config,record,{kind:"resolve_recovery",...response},`answer-recovery:${response.preview_id}:${response.approve}`,driverCredential(config));
   if(state.verification_alternatives?.some(a=>a.request.id===response.preview_id)) return supervisionCommand(config,record,{kind:"resolve_alternative",...response},`answer-alternative:${response.preview_id}:${response.approve}`,driverCredential(config));
   const preview = state.previews?.find(p => p.id === response.preview_id && p.hash === response.preview_hash);
   if (preview?.adoption && canonical(state.legacy_specification) !== canonical(record.spec)) throw new Error("Changed legacy specification preview");
@@ -1221,7 +1252,8 @@ async function launchWorker(record: RunRecord, config: Config, label: string, ro
     const run = runs.find(r => r.id === record.run_id);
     const runDeadline = run?.started_at ? Date.parse(run.started_at) + (run.limits?.max_duration_hours ?? 1) * 3600_000 : Infinity;
     const checkpoint = role === "supervisor" ? (await supervisionSnapshot(config,record))?.checkpoints.find(c => label.includes(c.id)) : undefined;
-    const checkpointDeadline = checkpoint?.started_at ? Date.parse(checkpoint.started_at)+seconds*1000 : Infinity;
+    const checkpointDeadline = Math.min(checkpoint?.started_at ? Date.parse(checkpoint.started_at)+seconds*1000 : Infinity,
+      checkpoint?.assessment_deadline_at ? Date.parse(checkpoint.assessment_deadline_at) : Infinity);
     worker.attempt!.deadline_at = new Date(Math.min(Date.now() + seconds * 1000, runDeadline, checkpointDeadline)).toISOString();
     if (settings) {
       await supervisionCommand(config, record, {kind:"reserve_attempt", attempt:{id:worker.attempt!.id, label, role, started_at:worker.started_at,
@@ -3183,9 +3215,11 @@ export async function workflowStatus(config: Config, repo: string, id?: string) 
     const state = supervision.get(id);
     const pendingAlternative=state?.verification_alternatives?.at(-1);
     const pendingPreview=state?.previews?.at(-1);
-    const previewWaiting=pendingAlternative && !pendingAlternative.answer ? {kind:"verification-alternative",preview_id:pendingAlternative.request.id,preview_hash:pendingAlternative.hash,preview:pendingAlternative,choices:["approve","decline"]} : pendingPreview && !pendingPreview.answer && !pendingPreview.applied_revision ? {kind:"preview",preview_id:pendingPreview.id,preview_hash:pendingPreview.hash,preview:pendingPreview,choices:["approve","decline"]}:undefined;
+    const recovery=state?.recovery_previews?.at(-1);
+    const recoveryWaiting=recovery && !recovery.answer && !recovery.applied_event && Date.parse(recovery.replacement_window_deadline)>Date.now() ? {kind:"checkpoint-recovery",preview_id:recovery.id,preview_hash:recovery.hash,preview:recovery,choices:["approve","decline"]}:undefined;
+    const previewWaiting=recoveryWaiting ?? (pendingAlternative && !pendingAlternative.answer ? {kind:"verification-alternative",preview_id:pendingAlternative.request.id,preview_hash:pendingAlternative.hash,preview:pendingAlternative,choices:["approve","decline"]} : pendingPreview && !pendingPreview.answer && !pendingPreview.applied_revision ? {kind:"preview",preview_id:pendingPreview.id,preview_hash:pendingPreview.hash,preview:pendingPreview,choices:["approve","decline"]}:undefined);
     return record?.repository === repo ? [{ run_id: id, harness: record.harness ?? "omp", goal: record.spec.goal,
-      phase: record.phase, state: previewWaiting?"needs-approval":runState(record), driver: record.driver, driver_attached: Boolean(record.driver && !record.driver.detached_at), waiting: previewWaiting ?? record.supervisor_waiting ?? record.pending_input ?? record.graph?.waiting, supervision: state ? { spec_revision: state.revisions.at(-1)?.revision, previews:state.previews, verification_alternatives:state.verification_alternatives, pending_questions:state.checkpoints.filter(c => c.status === "needs-human"), instruction_evidence:"prompt-bound / launch-observed / model-acknowledged; not runtime-certified", startup_acknowledgment:"optional legacy evidence only", attempts:state.attempts, milestones:state.milestones?.slice(-20), milestone_cursor:state.milestones?.at(-1)?.sequence, checkpoints: state.checkpoints.map(c => ({ id: c.id, reason: c.reason, status: c.status, summary: c.proposal?.summary })), delivery_blocked: state.deliveries.filter(d => d.blocked).map(d => d.attempt_id), live_delivery: "unavailable", guidance_delivery:"next-invocation" } : undefined, error: record.error, branch: record.branch,
+      phase: record.phase, state: previewWaiting?"needs-approval":runState(record), driver: record.driver, driver_attached: Boolean(record.driver && !record.driver.detached_at), waiting: previewWaiting ?? record.supervisor_waiting ?? record.pending_input ?? record.graph?.waiting, supervision: state ? { spec_revision: state.revisions.at(-1)?.revision, previews:state.previews, recovery_previews:state.recovery_previews, verification_alternatives:state.verification_alternatives, pending_questions:state.checkpoints.filter(c => c.status === "needs-human"), instruction_evidence:"prompt-bound / launch-observed / model-acknowledged; not runtime-certified", startup_acknowledgment:"optional legacy evidence only", attempts:state.attempts, milestones:state.milestones?.slice(-20), milestone_cursor:state.milestones?.at(-1)?.sequence, checkpoints: state.checkpoints.map(c => ({ id: c.id, reason: c.reason, status: c.status, summary: c.proposal?.summary })), delivery_blocked: state.deliveries.filter(d => d.blocked).map(d => d.attempt_id), live_delivery: "unavailable", guidance_delivery:"next-invocation" } : undefined, error: record.error, branch: record.branch,
       integration_dir: record.integration_dir, validation_log: record.validation_log, validation_passed: record.validation_passed,
       publish: record.publish, approvals: Object.keys(readApprovals(config, repo)), updated: recordUpdated(config, id) }] : [];
   }).sort((a, b) => b.updated - a.updated);

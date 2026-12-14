@@ -163,7 +163,7 @@ pub struct VerificationAlternative {
     pub answer: Option<PreviewAnswer>,
 }
 
-fn retained(
+pub(super) fn retained(
     db: &Database,
     run: &Run,
     state: &SupervisionState,
@@ -264,7 +264,7 @@ fn retained(
         "instructions":state.instructions,"deliveries":state.deliveries,"checks":state.evidence,"attempts":state.attempts.iter().map(|a| { let mut public=a.clone();public.recovery=None;public }).collect::<Vec<_>>(),"regression_plans":state.regression_plans,"resolutions":state.resolutions}),
     )
 }
-fn quiescent(retained: &Value) -> CoreResult<()> {
+pub(super) fn quiescent(retained: &Value) -> CoreResult<()> {
     if retained["validation_executions"]
         .as_array()
         .into_iter()
@@ -668,6 +668,13 @@ pub(super) fn apply(
                     return Ok(());
                 }
                 return Err(invalid("attempt identity reused"));
+            }
+            if attempt.role == "supervisor" {
+                if let Some(c) = state.checkpoints.iter().find(|c| attempt.label.starts_with(&format!("supervisor-{}-", c.id))) {
+                    if c.assessment_deadline_at.is_some_and(|d| attempt.deadline_at > d) {
+                        return Err(invalid("attempt exceeds approved replacement assessment window"));
+                    }
+                }
             }
             let run_deadline =
                 run.started_at + chrono::Duration::hours(run.limits.max_duration_hours as i64);

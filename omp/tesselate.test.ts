@@ -945,7 +945,7 @@ export async function runWorkflowSmoke(binary: string): Promise<void> {
   }
 }
 
-export async function runReasoningSmoke(binary: string, capacity = 2, missingAck = false, detached = false, escalate = false, transition?: "phase" | "adopt" | "timeout" | "final-only" | "retrieval" | "retrieval-notes" | "retrieval-repeat" | "correction-dispatch" | "crash-correction-dispatch" | "soft" | "crash-ack" | "crash-apply" | "crash-review" | "crash-reserve" | "crash-final-ack" | "crash-disposition" | "crash-validation" | "crash-complete" | "clarification" | "adopt-decline" | "adopt-verification" | "global-stop" | "crash-reservation-commit" | "crash-terminal-projection" | "new-regression" | "cross-round" | "two-corrections" | "alternative" | "crash-validation-live" | "crash-terminal-failure" | "review-policy" | "alternative-groups" | "crash-validation-reservation" | "launcher-recovery" | "public-status" | "fixture-repair" | "fixture-ambiguity" | "happy-path" | "stock-guidance" | "stock-cancel" | "stock-squad" | "stock-mismatched-ack" | "stock-unknown"): Promise<void> {
+export async function runReasoningSmoke(binary: string, capacity = 2, missingAck = false, detached = false, escalate = false, transition?: "phase" | "adopt" | "timeout" | "final-only" | "retrieval" | "retrieval-notes" | "retrieval-repeat" | "correction-dispatch" | "crash-correction-dispatch" | "soft" | "crash-ack" | "crash-apply" | "crash-review" | "crash-reserve" | "crash-final-ack" | "crash-disposition" | "crash-validation" | "crash-complete" | "clarification" | "adopt-decline" | "adopt-verification" | "global-stop" | "crash-reservation-commit" | "crash-terminal-projection" | "new-regression" | "cross-round" | "two-corrections" | "alternative" | "crash-validation-live" | "crash-terminal-failure" | "review-policy" | "alternative-groups" | "crash-validation-reservation" | "launcher-recovery" | "public-status" | "fixture-repair" | "fixture-ambiguity" | "happy-path" | "stock-guidance" | "stock-cancel" | "stock-squad" | "stock-mismatched-ack" | "stock-unknown" | "checkpoint-recovery"): Promise<void> {
   binary = resolve(binary);
   const root = realpathSync(mkdtempSync(join(tmpdir(), "tesselate-reasoning-")));
   const repo = join(root, "sample"), state_dir = join(root, "state"), bin = join(root, "bin");
@@ -1263,6 +1263,121 @@ else{const id=readdirSync(join(config.state_dir,"omp-runs")).find(ext.isRunId);a
       assert.ok(!Object.values(stopped.workers).some(w => w.role === "coder"), "no-progress retrieval must not dispatch code");
       const status = await ext.workflowStatus(config, repo, id);
       assert.notEqual(status.state, "finished");
+      return;
+    }
+    if (transition === "checkpoint-recovery") {
+      const recoverySpec={...spec,supervision:{...spec.supervision!,max_checkpoint_seconds:8}};
+      const idOf=()=>readdirSync(join(state_dir,"omp-runs")).find(ext.isRunId)!;
+      const command=(credential:string,value:Record<string,unknown>)=>{
+        const version=JSON.parse(cli("--credential-file",credential,"call","tesselate.v1.supervision.snapshot","--params",JSON.stringify({run_id:idOf()}))).version;
+        const response=JSON.parse(cli("--credential-file",credential,"call","tesselate.v1.supervision.command","--params",JSON.stringify({run_id:idOf(),expected_version:version,command:value}),"--idempotency-key",randomUUID()));
+        return response.value ?? response;
+      };
+      const snapshot=()=>JSON.parse(cli("--credential-file",credential_file,"call","tesselate.v1.supervision.snapshot","--params",JSON.stringify({run_id:idOf()})));
+      // Stop at a deliberate driver-owned pause: no workflow-failure checkpoint is created.
+      ext.setFaultInjectorForTests((point:string)=>{if(point==="after-finding-disposition") throw new ext.AwaitingInput("fixture paused before historical dispatch");});
+      await assert.rejects(ext.startFeature(config,repo,recoverySpec,ui,undefined,{graph}),error=>error instanceof ext.AwaitingInput);
+      ext.setFaultInjectorForTests(()=>{});
+      let record=ext.workflowRecord(config,repo,idOf());
+      const lane=Object.values(record.graph!.lanes)[0];
+      // Production had already saved the round-2 revision projection before dispatching.
+      const pausedFindings=lane.current_finding_ids ?? [];
+      lane.previous_finding_ids.push(...pausedFindings);
+      lane.round++;lane.phase="revision";lane.commit_refs=undefined;lane.round_id=undefined;
+      writeFileSync(join(state_dir,"omp-runs",record.run_id,"record.json"),JSON.stringify(record),{mode:0o600});
+      const before=snapshot();
+      const applied=before.checkpoints.find((c:any)=>c.reason==="reviews-complete" && c.status==="applied");
+      const action=before.actions.find((a:any)=>a.checkpoint_id===applied.id);
+      assert.ok(action && action.decision.finding_groups.length>=1,"the fixture correction has scoped original findings");
+      const findings=action.decision.finding_groups.flatMap((g:any)=>g.finding_ids).sort();
+      assert.deepEqual([...new Set(findings)],findings);
+      // This is the exact shape the previous controller opened: unresolved original findings,
+      // no reviewer list, so the native scope validator rejected its correct assessment.
+      const dispatchKey=`${before.revisions.at(-1).revision}:dispatch:${lane.task_id}:2`;
+      assert.ok(!before.checkpoints.some((c:any)=>c.key===dispatchKey),"round two never received a durable dispatch");
+      const opened=command(credential_file,{kind:"open",key:dispatchKey,
+        reason:"before-implementation",task_id:lane.task_id,candidate:{repository_id:record.repository_id,commit_id:lane.last_head},
+        packet:{reason:"before-implementation",round:2,reviews:[],evidence_refs:["advisory:fixture"],
+          unresolved_groups:action.decision.finding_groups.map((g:any)=>({action_id:action.id,...g}))},retrieval_limits:null});
+      const failed=opened.checkpoints.find((c:any)=>c.key===dispatchKey);
+      command(credential_file,{kind:"start",checkpoint_id:failed.id});
+      let rejection="";
+      try { command(credential_file,{kind:"propose",proposal:{...action.decision,checkpoint_id:failed.id,spec_revision:failed.spec_revision,
+        evidence_version:failed.evidence_version,candidate:failed.candidate}}); } catch(error) { rejection=String((error as Error).message); }
+      assert.match(rejection,/finding outside checkpoint scope or grouped twice/);
+      command(credential_file,{kind:"fail",checkpoint_id:failed.id,error:(rejection.match(/finding outside checkpoint scope or grouped twice/)![0])});
+      const captured=snapshot().checkpoints.find((c:any)=>c.id===failed.id);
+      assert.equal(captured.status,"failed");assert.equal(captured.attempts,1);
+      // Production's assessment window had long expired before dispatch; wait out the same pinned clock.
+      await new Promise(resolve=>setTimeout(resolve,Math.max(0,Date.parse(captured.started_at)+8_000-Date.now()+250)));
+      assert.ok(Date.parse(captured.started_at)+8_000<Date.now(),"the historical assessment window is genuinely expired");
+      assert.deepEqual(captured.packet,opened.checkpoints.find((c:any)=>c.id===failed.id).packet);
+      assert.ok(captured.started_at,"the historical assessment clock is retained");
+      // Install the stock bridge so the exact human-facing recover command is exercised.
+      process.env.FREEHAND_HOME=join(root,"freehand-home");
+      writeFileSync(join(bin,"freehand"),"#!/usr/bin/env node\nconsole.log('fixture stock Freehand --help')\n",{mode:0o755});
+      cli("--credential-file",credential_file,"install","freehand");
+      const bridge=JSON.parse(readFileSync(join(state_dir,"freehand-bridge","config.json"),"utf8"));
+      config.driver_credential_file=bridge.driver_credential_file;
+      await ext.attachDriver(config,record,"Fixture human reviews the historical failed dispatch");
+      const recover=(body:Record<string,unknown>)=>{
+        const request=join(root,`recover-${randomUUID()}.json`);writeFileSync(request,JSON.stringify({repo,run_id:record.run_id,...body}),{mode:0o600});
+        return JSON.parse(cli("feature","recover","--request",request));
+      };
+      const agent=JSON.parse(cli("--credential-file",credential_file,"credential","issue","--role","cli","--actor-name","recovery-observer","--idempotency-key","recovery-observer"));
+      assert.throws(()=>command(agent.credential_file,{kind:"preview_recovery",id:randomUUID(),checkpoint_id:failed.id,assessment_seconds:2}),/not authorized|forbidden/i);
+      try { recover({mode:"preview",checkpoint_id:failed.id,assessment_seconds:9}); assert.fail("oversized recovery window was accepted"); }
+      catch(error) { const e=error as {stdout?:Buffer}; assert.match(String(e.stdout??""),/exceed the pinned checkpoint ceiling/); }
+      const preview=recover({mode:"preview",checkpoint_id:failed.id,assessment_seconds:7});
+      assert.equal(preview.status,"needs-approval");
+      assert.equal(preview.preview.corrections.length,1);
+      assert.deepEqual(preview.preview.corrections[0].decision.finding_groups.flatMap((g:any)=>g.finding_ids).sort(),findings);
+      assert.equal(preview.preview.attempts_spent,1);assert.equal(preview.preview.attempts_remaining,1);
+      assert.ok(Date.parse(preview.preview.original_assessment_deadline)<Date.now());
+      const applyRequest=join(root,"recover-apply.json");
+      writeFileSync(applyRequest,JSON.stringify({repo,run_id:record.run_id,mode:"apply",preview_id:preview.preview.id,preview_hash:preview.preview.hash}),{mode:0o600});
+      assert.throws(()=>cli("feature","recover","--request",applyRequest),/Command failed/);
+      const resolveRequest=join(root,"recover-resolve.json");
+      writeFileSync(resolveRequest,JSON.stringify({repo,run_id:record.run_id,preview_id:preview.preview.id,preview_hash:preview.preview.hash,
+        approve:true,human_source:"Human approved the exact displayed bounded recovery window"}),{mode:0o600});
+      cli("feature","resolve","--request",resolveRequest);
+      const recoveryApplied=JSON.parse(cli("feature","recover","--request",applyRequest));
+      assert.equal(recoveryApplied.status,"applied");assert.equal(recoveryApplied.replacement_id,preview.preview.replacement_id);
+      const appliedState=snapshot();
+      const old=appliedState.checkpoints.find((c:any)=>c.id===failed.id);
+      assert.equal(old.status,"superseded");assert.equal(old.attempts,1);assert.equal(old.error,captured.error);
+      assert.equal(old.started_at,captured.started_at);assert.deepEqual(old.packet,captured.packet);
+      assert.equal(appliedState.actions.length,before.actions.length,"no new correction or finding authority");
+      assert.deepEqual(appliedState.revisions,before.revisions);assert.deepEqual(appliedState.resolutions,before.resolutions);
+      const priorDispatches=before.checkpoints.filter((c:any)=>c.reason==="before-implementation").length;
+      assert.equal(appliedState.checkpoints.filter((c:any)=>c.reason==="before-implementation").length,priorDispatches + 2,
+        "the captured failure remains plus exactly one replacement, with no duplicate dispatch");
+      assert.equal(appliedState.checkpoints.filter((c:any)=>c.status!=="superseded").length,before.checkpoints.filter((c:any)=>c.status!=="superseded").length + 1,"the superseded historical checkpoint is not an active gate");
+      assert.equal(JSON.parse(cli("feature","recover","--request",applyRequest)).status,"applied","replay is inert");
+      const launches=()=>readFileSync(join(state_dir,"worker-launches.jsonl"),"utf8").trim().split("\n").map(line=>JSON.parse(line));
+      const beforeLaunchCount=launches().length;
+      record=await ext.resumeRecord(config,record,ui,undefined,true,"Fixture human recovers the exact approved dispatch after its historical window expired");
+      const after=snapshot();
+      const replacement=after.checkpoints.find((c:any)=>c.supersedes===failed.id);
+      assert.equal(replacement.status,"applied");assert.equal(replacement.attempts,2);
+      assert.equal(replacement.packet.dispatch_only,true);assert.deepEqual(replacement.packet.unresolved_groups,[]);
+      assert.deepEqual(replacement.proposal.decision,{action:"continue"});
+      assert.deepEqual([...new Set(replacement.packet.applied_corrections.map((c:any)=>c.action_id))],[action.id]);
+      const coders=launches().filter(w=>w.role==="coder");
+      assert.equal(coders.length,2,"only the remaining coder attempt runs");
+      const brief=JSON.parse(coders[1].correction);
+      assert.deepEqual([...new Set(brief.corrections.map((c:any)=>c.action_id))],[action.id]);
+      assert.deepEqual(brief.corrections.flatMap((c:any)=>c.finding_groups.flatMap((g:any)=>g.finding_ids)).sort(),findings);
+      assert.equal(record.phase,"done");
+      assert.equal(record.limits.max_task_retries,2);assert.equal(record.limits.max_review_rounds,3);
+      const reviews=JSON.parse(cli("--credential-file",credential_file,"call","tesselate.v1.reviews.list","--params",
+        JSON.stringify({task_id:lane.task_id,page:{limit:500,after:null}}))).items;
+      assert.equal(reviews.filter((r:any)=>r.passed && findings.every((id:string)=>r.resolved_findings.some((f:any)=>f.finding_id===id))).length,2);
+      assert.equal(record.validation_passed,true);
+      const finalLaunches=launches().length;
+      await ext.resumeRecord(config,record,ui,undefined,true,"Idempotent replay after completed recovery");
+      assert.equal(launches().length,finalLaunches,"recovery is not repeated after completion");
+      console.log("PASS checkpoint recovery: exact preview, human approval, preserved history/budgets, remaining attempt only");
       return;
     }
     let record;
