@@ -15,6 +15,7 @@ delete process.env.TESSELATE_WORKER;
 
 const binary = join(dirname(fileURLToPath(import.meta.url)), "..", "target", "debug", "tesselate");
 const cases: Array<[string, () => Promise<void>]> = [
+  ["reasoning-readiness-reassessment", () => runReasoningSmoke(binary,2,false,false,false,"readiness-reassessment")],
   ["reasoning-driver-repair", () => runReasoningSmoke(binary,2,false,false,false,"driver-repair")],
   ["reasoning-correction-dispatch", () => runReasoningSmoke(binary,2,false,false,false,"correction-dispatch")],
   ["reasoning-checkpoint-recovery", () => runReasoningSmoke(binary,2,false,false,false,"checkpoint-recovery")],

@@ -1903,3 +1903,27 @@ fn driver_repairs_do_not_answer_human_questions_or_overlap_unknown_attempts() {
     let error = f.command_as(&f.driver,Command::DriverRepair {repair:DriverRepair {retry_checkpoints:vec![c.id],..driver_repair("Cannot overlap unknown work")}}).unwrap_err();
     assert!(error.to_string().contains("live or ambiguous"),"{error}");
 }
+
+#[test]
+fn driver_can_request_fresh_stop_assessment_without_erasing_history_or_refilling_attempts() {
+    let f = Fixture::new(); f.initialize(Phase::Implementation);
+    let stopped = f.checkpoint(Action::Stop {});
+    f.command(Command::Apply {checkpoint_id:stopped.id});
+    let run: Run = f.db.load(EntityKind::Run,&f.run.0.to_string()).unwrap().unwrap().0;
+    f.command(Command::RecordProjection {record:json!({"version":1,"run_id":f.run,"project_id":run.project_id,"phase":"integrating","workers":{},"spec":{"supervision":{"max_checkpoint_seconds":600}}})});
+    let before=f.state().checkpoints.last().unwrap().clone();
+    let repair=DriverRepair {retry_checkpoints:vec![stopped.id],..driver_repair("Reassess with current recorded evidence")};
+    let state=f.command_as(&f.driver,Command::DriverRepair {repair}).unwrap().value;
+    let next=state.checkpoints.last().unwrap();
+    assert_eq!(next.supersedes,Some(before.id));assert_eq!(next.attempts,before.attempts);assert!(next.proposal.is_none());
+    let deadline=next.assessment_deadline_at;
+    assert!(f.command_as(&f.driver,Command::RefreshCheckpoint {checkpoint_id:next.id,packet:json!({})}).is_err());
+    assert!(f.command_as(&f.ctx,Command::RefreshCheckpoint {checkpoint_id:before.id,packet:json!({})}).is_err());
+    let state=f.command(Command::RefreshCheckpoint {checkpoint_id:next.id,packet:json!({"reviews":[{"passed":true}]})});
+    assert_eq!(state.checkpoints.last().unwrap().assessment_deadline_at,deadline);
+    let mut historical=before.clone();historical.status=CheckpointStatus::Superseded;
+    assert_eq!(state.checkpoints.iter().find(|c|c.id==before.id).unwrap(),&historical);
+    let state=f.command(Command::Start {checkpoint_id:next.id});
+    assert_eq!(state.checkpoints.last().unwrap().attempts,2);
+    assert!(f.command_as(&f.ctx,Command::RefreshCheckpoint {checkpoint_id:next.id,packet:json!({})}).is_err());
+}

@@ -251,13 +251,15 @@ pub(super) fn apply(
             .find(|c| c.id == *id)
             .ok_or(CoreError::NotFound)?;
         if c.spec_revision != state.revisions.last().unwrap().revision
-            || c.status != CheckpointStatus::Applied
-            || !c
-                .proposal
-                .as_ref()
-                .is_some_and(|p| matches!(p.decision, Action::Stop {}))
+            || !((c.status == CheckpointStatus::Applied
+                && c.proposal
+                    .as_ref()
+                    .is_some_and(|p| matches!(p.decision, Action::Stop {})))
+                || (c.status == CheckpointStatus::Failed
+                    && c.proposal.is_none()
+                    && c.answer.is_none()))
         {
-            return Err(invalid("supersede requires an applied stop; human questions use their answer path, failed assessments use retry_checkpoints"));
+            return Err(invalid("supersede requires an applied stop or failed assessment; human questions use their answer path"));
         }
         c.status = CheckpointStatus::Superseded;
         receipt.superseded_checkpoints.push(*id);
@@ -272,16 +274,24 @@ pub(super) fn apply(
             .find(|c| c.id == *id)
             .ok_or(CoreError::NotFound)?
             .clone();
+        let stopped = old.status == CheckpointStatus::Applied
+            && old
+                .proposal
+                .as_ref()
+                .is_some_and(|p| matches!(p.decision, Action::Stop {}));
         if old.spec_revision != state.current().revision
-            || old.proposal.is_some()
             || old.attempts >= 2
-            || !matches!(
-                old.status,
-                CheckpointStatus::Failed | CheckpointStatus::Pending | CheckpointStatus::Running
-            )
+            || !(stopped
+                || (old.proposal.is_none()
+                    && matches!(
+                        old.status,
+                        CheckpointStatus::Failed
+                            | CheckpointStatus::Pending
+                            | CheckpointStatus::Running
+                    )))
         {
             return Err(invalid(
-                "checkpoint retry cannot erase a decision or replenish exhausted attempts",
+                "checkpoint retry requires an undecided assessment or applied stop with attempts remaining",
             ));
         }
         check_fresh(db, state, &old)?;
@@ -291,6 +301,8 @@ pub(super) fn apply(
         next.id = Uuid::new_v4();
         next.status = CheckpointStatus::Pending;
         next.error = None;
+        next.proposal = None;
+        next.answer = None;
         next.started_at = Some(Utc::now());
         next.assessment_deadline_at = Some(
             (Utc::now() + chrono::Duration::seconds(seconds as i64)).min(

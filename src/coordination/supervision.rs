@@ -350,6 +350,7 @@ pub struct CommandRequest {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
     DriverRepair { repair: DriverRepair },
+    RefreshCheckpoint { checkpoint_id: Uuid, packet: Value },
     PreviewRecovery {
         id: Uuid,
         checkpoint_id: Uuid,
@@ -973,6 +974,7 @@ pub fn execute(
             .iter()
             .find(|a| a.id == resolution.action_id)
             .map(|a| a.task_id),
+        Command::RefreshCheckpoint { checkpoint_id, .. } => state.checkpoints.iter().find(|c| c.id == *checkpoint_id).map(|c| c.task_id),
         Command::Propose { proposal } => state
             .checkpoints
             .iter()
@@ -1255,6 +1257,21 @@ pub fn execute(
                 supersedes: None,
                 retrieval_limits,
             });
+        }
+        Command::RefreshCheckpoint { checkpoint_id, packet } => {
+            let c = state.checkpoints.iter().find(|c| c.id == *checkpoint_id).ok_or(CoreError::NotFound)?.clone();
+            if c.status != CheckpointStatus::Pending || c.supersedes.is_none() || c.proposal.is_some()
+                || c.spec_revision != state.current().revision {
+                return Err(invalid("only a pending replacement checkpoint can receive a refreshed packet"));
+            }
+            if serde_json::to_vec(&(state.current(), packet)).map_err(serialization)?.len() > MAX_PACKET_BYTES {
+                return Err(invalid("checkpoint packet exceeds 32 KiB; no evidence was truncated"));
+            }
+            if let Some(candidate) = &c.candidate { validate_candidate(db, &run, c.task_id, candidate)?; }
+            let evidence_version = evidence_version(db, &state, c.task_id, &c.candidate, Some(c.id))?;
+            let cutoff = db.latest_run_sequence(run.id).map_err(storage)?;
+            let c = checkpoint_mut(&mut state, *checkpoint_id)?;
+            c.packet = packet.clone(); c.evidence_version = evidence_version; c.event_sequence_cutoff = cutoff;
         }
         Command::Start { checkpoint_id } => {
             let c = checkpoint_mut(&mut state, *checkpoint_id)?;
@@ -1850,6 +1867,7 @@ pub fn execute(
     state.version += 1;
     let milestone = match &request.command {
         Command::DriverRepair { .. } => Some("driver-workflow-repaired"),
+        Command::RefreshCheckpoint { .. } => Some("checkpoint-packet-refreshed"),
         Command::Apply { .. } => Some("checkpoint-applied"),
         Command::ApplyPreview { .. } => Some("specification-reconciled"),
         Command::PreviewRecovery { .. } => Some("checkpoint-recovery-previewed"),

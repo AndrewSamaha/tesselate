@@ -39,9 +39,9 @@ type DriverAttachment = { actor_id: string; session_id: string; attached_at: str
 type RunSummary = { driver?: DriverAttachment; id: string; status: string; goal: string; limits?: Limits;
   comparison?: { workflow: Workflow; candidates: [string, string]; winner?: Winner | null } };
 type RepairResult = { run: RunSummary; task: TaskState };
-type TaskState = { id: string; status: string; attempts?: number };
-type ReviewState = Review & { round_id: string; reviewer: string; findings: Array<Review["findings"][number] & { id: string }> };
-type RoundState = { id: string; round: number };
+type TaskState = { id: string; status: string; attempts?: number; owner?:string; submitted_commits?:Array<{repository_id:string;commit_id:string}> };
+type ReviewState = Review & { id:string; task_id?:string; candidate?:{repository_id:string;commit_id:string}; task_author?:string; required_reviewers?:number; round_id: string; reviewer: string; findings: Array<Review["findings"][number] & { id: string }> };
+type RoundState = { id: string; round: number; commit_refs?:Array<{repository_id:string;commit_id:string}> };
 type WorkspaceState = { id: string; path: string };
 type CredentialState = { actor_id: string; session_id: string; credential_file: string | null };
 type Page<T> = { items: T[]; next_cursor: string | null };
@@ -848,39 +848,79 @@ async function initializeSupervision(config: Config, record: RunRecord): Promise
   }
   await projectSpecification(config, record, state);
 }
+export function selectReadinessReviews(task:TaskState, rounds:RoundState[], reviews:ReviewState[], required:number):ReviewState[] {
+  const head=task.submitted_commits?.at(-1);
+  const round=rounds.reduce<RoundState|undefined>((latest,r)=>!latest || r.round>latest.round?r:latest,undefined);
+  const bound=round?.commit_refs?.at(-1);
+  if(task.status!=="completed" || !task.owner || !head || !round || bound?.commit_id!==head.commit_id || bound.repository_id!==head.repository_id) {
+    throw new Error(`Readiness evidence missing: task ${task.id} needs a completed, candidate-bound review round.`);
+  }
+  const current=reviews.filter(r=>r.round_id===round.id);
+  const eligible=current.filter(r=>r.id && r.reviewer!==task.owner && r.passed && !r.findings.length && !r.unverified?.length);
+  if(current.some(r=>!r.passed || r.findings.length || r.unverified?.length) || new Set(eligible.map(r=>r.reviewer)).size<required) {
+    throw new Error(`Readiness evidence missing: task ${task.id} needs ${required} distinct non-author passing review records.`);
+  }
+  return eligible.map(r=>({...r,task_id:task.id,candidate:head,task_author:task.owner,required_reviewers:required}));
+}
+async function recordedReadinessReviews(config:Config,record:RunRecord):Promise<ReviewState[]> {
+  if(!record.last_head) throw new Error("Readiness requires an exact delivered candidate.");
+  const tasks=await listed<TaskState>(config,config.supervisor_credential_file,"tasks.list",{run_id:record.run_id});
+  const reviews:ReviewState[]=[];
+  for(const task of tasks) {
+    const head=task.submitted_commits?.at(-1);
+    if(!head || head.repository_id!==record.repository_id) continue;
+    // A combined output includes its reviewed contribution ancestors, not unrelated alternatives.
+    try { execFileSync("git",["-C",record.repository,"merge-base","--is-ancestor",head.commit_id,record.last_head],{stdio:"pipe"}); }
+    catch(error) { if((error as {status?:number}).status===1) continue; throw error; }
+    const lane=Object.values(record.graph?.lanes ?? {}).find(l=>l.task_id===task.id)
+      ?? record.comparison?.lanes.find(l=>l.task_id===task.id) ?? record;
+    const rounds=await listed<RoundState>(config,config.supervisor_credential_file,"reviews.rounds.list",{task_id:task.id});
+    const verdicts=await listed<ReviewState>(config,config.supervisor_credential_file,"reviews.list",{task_id:task.id});
+    reviews.push(...selectReadinessReviews(task,rounds,verdicts,Math.max(record.graph?.min_reviewers ?? 0,reviewerCount(record,lane))));
+  }
+  if(!reviews.length) throw new Error("Readiness evidence missing: no reviewed tasks contribute to the delivered candidate.");
+  return reviews;
+}
+
+async function supervisorPacket(config:Config,record:RunRecord,state:SupervisionSnapshot,reason:string,lane?:TaskLane,failure?:string) {
+  const spec=state.revisions.at(-1)!;
+  const reviews = reason === "before-readiness" ? await recordedReadinessReviews(config,record) : lane?.round_id ? (await listed<ReviewState>(config, config.supervisor_credential_file, "reviews.list", { task_id: lane.task_id })).filter(r => r.round_id === lane.round_id) : [];
+  const node = lane?.node_id ? record.graph?.graph.nodes.find(n => n.id === lane.node_id) : undefined;
+  const prerequisites = record.graph ? node ? graphEvidence(record.graph, node) :
+    Object.entries(record.graph.results).map(([id, result]) => ({ id, ...result })) : [];
+  const dispatchOnly = reason === "before-implementation" && lane &&
+    hasAppliedCorrectionForDispatch(state, lane, record.repository_id);
+  const corrections = lane ? unresolvedCorrections(state, lane).map(({action, group}) =>
+    ({ action_id: action.id, ...group })) : [];
+  const appliedCorrections = dispatchOnly ? (state.actions ?? []).filter(a => corrections.some(g => g.action_id === a.id))
+    .map(a => ({ action_id: a.id, checkpoint_id: a.checkpoint_id, candidate: a.candidate,
+      correction: a.decision.decision, finding_groups: corrections.filter(g => g.action_id === a.id) })) : [];
+  const packet = {
+    ...(dispatchOnly ? { dispatch_only: true, applied_corrections: appliedCorrections } : {}),
+    prerequisite_summaries: prerequisites.map(p => ({ id: p.id, summary: p.summary, artifact_id: p.artifact?.id ?? null })),
+    specification: spec, reason, ...(failure ? { failure } : {}), assignment: node ? { id: node.id, role: node.role, brief: node.brief } : null,
+    candidate: (lane?.last_head ?? record.last_head) || null,
+    unresolved_groups: dispatchOnly ? [] : corrections,
+    resolutions: state.resolutions ?? [],
+    reviews: reviews.map(r => ({ id:r.id, task_id:r.task_id, round_id:r.round_id, candidate:r.candidate, task_author:r.task_author, required_reviewers:r.required_reviewers, resolved_findings:r.resolved_findings, reviewer: r.reviewer, passed: r.passed, summary: r.summary, findings: r.findings, unverified: r.unverified })),
+    limits: record.limits, round: lane?.round, validation: { passed: record.validation_passed ?? false },
+    prior_decisions: state.checkpoints.filter(c => c.spec_revision === spec.revision && c.status === "applied").slice(-4).map(c => ({ id: c.id, summary: c.proposal?.summary, human_answer: c.answer ?? null })),
+    evidence_refs:[...reviews.map(r=>r.id),...reviews.flatMap(r=>r.findings.map(f=>f.id)),
+      ...(state.artifacts ?? []).filter(a=>a.spec_revision===spec.revision && (!node || graphEvidence(record.graph!,node).some(e=>e.artifact?.id===a.id))).map(a=>a.id),
+      ...(state.evidence ?? []).filter(e=>e.candidate.commit_id===(lane?.last_head ?? record.last_head)).map(e=>e.id)],
+    artifact_manifest: (state.artifacts ?? []).filter(a => a.spec_revision === spec.revision && (!node || graphEvidence(record.graph!,node).some(e=>e.artifact?.id===a.id)))
+      .map(a => ({id:a.id,hash:a.hash,bytes:Buffer.byteLength(a.content),kind:"advisory_markdown"})),
+  };
+  return packet;
+}
+
 async function supervisorCheckpoint(config: Config, record: RunRecord, key: string, reason: string, lane?: TaskLane, failure?: string): Promise<SupervisorProposal> {
   let state = (await supervisionSnapshot(config, record))!;
   const spec = state.revisions.at(-1)!;
   key = `${spec.revision}:${key}`;
   let checkpoint = state.checkpoints.find(c => c.key === key);
   if (!checkpoint) {
-    const reviews = lane?.round_id ? (await listed<ReviewState>(config, config.supervisor_credential_file, "reviews.list", { task_id: lane.task_id })).filter(r => r.round_id === lane.round_id) : [];
-    const node = lane?.node_id ? record.graph?.graph.nodes.find(n => n.id === lane.node_id) : undefined;
-    const prerequisites = record.graph ? node ? graphEvidence(record.graph, node) :
-      Object.entries(record.graph.results).map(([id, result]) => ({ id, ...result })) : [];
-    const dispatchOnly = reason === "before-implementation" && lane &&
-      hasAppliedCorrectionForDispatch(state, lane, record.repository_id);
-    const corrections = lane ? unresolvedCorrections(state, lane).map(({action, group}) =>
-      ({ action_id: action.id, ...group })) : [];
-    const appliedCorrections = dispatchOnly ? (state.actions ?? []).filter(a => corrections.some(g => g.action_id === a.id))
-      .map(a => ({ action_id: a.id, checkpoint_id: a.checkpoint_id, candidate: a.candidate,
-        correction: a.decision.decision, finding_groups: corrections.filter(g => g.action_id === a.id) })) : [];
-    const packet = {
-      ...(dispatchOnly ? { dispatch_only: true, applied_corrections: appliedCorrections } : {}),
-      prerequisite_summaries: prerequisites.map(p => ({ id: p.id, summary: p.summary, artifact_id: p.artifact?.id ?? null })),
-      specification: spec, reason, ...(failure ? { failure } : {}), assignment: node ? { id: node.id, role: node.role, brief: node.brief } : null,
-      candidate: (lane?.last_head ?? record.last_head) || null,
-      unresolved_groups: dispatchOnly ? [] : corrections,
-      resolutions: state.resolutions ?? [],
-      reviews: reviews.map(r => ({ resolved_findings:r.resolved_findings, reviewer: r.reviewer, passed: r.passed, summary: r.summary, findings: r.findings, unverified: r.unverified })),
-      limits: record.limits, round: lane?.round, validation: { passed: record.validation_passed ?? false },
-      prior_decisions: state.checkpoints.filter(c => c.spec_revision === spec.revision && c.status === "applied").slice(-4).map(c => ({ id: c.id, summary: c.proposal?.summary, human_answer: c.answer ?? null })),
-      evidence_refs:[...reviews.flatMap(r=>r.findings.map(f=>f.id)),
-        ...(state.artifacts ?? []).filter(a=>a.spec_revision===spec.revision && (!node || graphEvidence(record.graph!,node).some(e=>e.artifact?.id===a.id))).map(a=>a.id),
-        ...(state.evidence ?? []).filter(e=>e.candidate.commit_id===(lane?.last_head ?? record.last_head)).map(e=>e.id)],
-      artifact_manifest: (state.artifacts ?? []).filter(a => a.spec_revision === spec.revision && (!node || graphEvidence(record.graph!,node).some(e=>e.artifact?.id===a.id)))
-        .map(a => ({id:a.id,hash:a.hash,bytes:Buffer.byteLength(a.content),kind:"advisory_markdown"})),
-    };
+    const packet = await supervisorPacket(config,record,state,reason,lane,failure);
     const head = lane?.last_head ?? record.last_head;
     state = await supervisionCommand(config, record, { kind: "open", key, reason, task_id: lane?.task_id ?? null,
       candidate: head ? { repository_id: record.repository_id, commit_id: head } : null, packet, retrieval_limits:record.spec.supervision?.retrieval_limits }, `open:${key}`);
@@ -889,6 +929,12 @@ async function supervisorCheckpoint(config: Config, record: RunRecord, key: stri
   while(checkpoint.status==="superseded") {
     const replacement=state.checkpoints.find(c=>c.supersedes===checkpoint!.id);
     if(!replacement) throw new Error("Superseded checkpoint has no durable replacement");checkpoint=replacement;
+  }
+  if (reason === "before-readiness" && checkpoint.status === "pending" && checkpoint.supersedes) {
+    const packet=await supervisorPacket(config,record,state,reason,lane,failure);
+    state=await supervisionCommand(config,record,{kind:"refresh_checkpoint",checkpoint_id:checkpoint.id,packet},
+      `refresh:${checkpoint.id}:${createHash("sha256").update(canonical(packet)).digest("hex")}`);
+    checkpoint=state.checkpoints.find(c=>c.id===checkpoint!.id)!;
   }
   if (checkpoint.status === "needs-human") {
     record.supervisor_waiting = { checkpoint_id: checkpoint.id, spec_revision: checkpoint.spec_revision, evidence_version: checkpoint.evidence_version, question: checkpoint.proposal?.decision.question };

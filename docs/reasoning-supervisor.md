@@ -269,6 +269,24 @@ Liaison permissions do not include task/review/evidence mutations or completion.
   Amendments cannot discard live/ambiguous validation; an expired pre-spawn intent
   cannot start a child. Worker check claims are not controller validation.
 
+## Readiness Review Evidence
+
+Run-level readiness queries the coordinator's task, latest review-round and
+review-verdict records directly; it does not depend on an optional task lane or
+prerequisite prose. It includes contributing task heads that are ancestors of
+the delivered candidate, with review IDs, round IDs, candidate bindings, authors,
+required counts and actual verdicts. Missing/stale rounds, failed or unverified
+checks and insufficient distinct non-author passes block before a model launch.
+The normal 32 KiB packet limit remains; evidence is not silently truncated.
+
+The Driver may request reassessment of an applied stop while preserving the
+original packet, decision and spent attempt. A pending replacement readiness
+checkpoint receives a controller-refreshed packet before its remaining assessment
+attempt starts. Refresh cannot alter an original, running or decided checkpoint,
+renew its window, or charge/reset attempts. Incidental failed checkpoints can be
+retired explicitly by the Driver without another assessment. Completed reviews
+and exact-SHA validation are reused, not rerun merely to repair readiness.
+
 ## Driver Operational Authority
 
 An attached Driver can use `feature repair` with a reason and an explicit batch
@@ -281,7 +299,7 @@ execution's provenance. Existing records are retained, not patched by hand.
 
 Live/ambiguous execution, human-owned choices, immutable admitted evidence,
 independent reviewer assessments, final validation, attempts and run limits keep
-their separate protections. Retrying an undecided checkpoint refreshes its
+their separate protections. Retrying an undecided or stopped checkpoint refreshes its
 bounded assessment window, not its spent attempt count or run deadline. Driver
 credentials default to 72 hours and renew during active controller operation;
 other role sessions remain 12 hours. These operations add no gameplay tick work;
