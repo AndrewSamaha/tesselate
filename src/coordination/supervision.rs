@@ -144,6 +144,8 @@ pub struct HumanAnswer {
     pub actor: ActorId,
     pub at: DateTime<Utc>,
 }
+fn default_assessment_attempt_limit() -> u32 { 2 }
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Checkpoint {
     pub id: Uuid,
@@ -160,6 +162,8 @@ pub struct Checkpoint {
     pub answer: Option<HumanAnswer>,
     pub error: Option<String>,
     pub attempts: u32,
+    #[serde(default = "default_assessment_attempt_limit")]
+    pub attempt_limit: u32,
     #[serde(default)]
     pub started_at: Option<DateTime<Utc>>,
     #[serde(default)]
@@ -1252,6 +1256,7 @@ pub fn execute(
                 answer: None,
                 error: None,
                 attempts: 0,
+                attempt_limit: default_assessment_attempt_limit(),
                 started_at: None,
                 request_revision: 1,
                 assessment_deadline_at: None,
@@ -1279,7 +1284,7 @@ pub fn execute(
             if !matches!(
                 c.status,
                 CheckpointStatus::Pending | CheckpointStatus::Running | CheckpointStatus::Failed
-            ) || c.attempts >= 2
+            ) || c.attempts >= c.attempt_limit
             {
                 return Err(invalid(
                     "checkpoint retry budget exhausted or decision already recorded",

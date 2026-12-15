@@ -1826,8 +1826,16 @@ fn driver_checkpoint_retry_preserves_history_and_spent_attempts() {
     assert!(next.assessment_deadline_at.unwrap() <= Utc::now() + chrono::Duration::seconds(600));
     let retry = f.command_as(&f.ctx, Command::Start { checkpoint_id: next.id }).unwrap().value;
     assert_eq!(retry.checkpoints.last().unwrap().attempts, 2);
-    let exhausted = DriverRepair { retry_checkpoints: vec![next.id], ..driver_repair("Cannot grant a third attempt") };
-    assert!(f.command_as(&f.driver, Command::DriverRepair { repair: exhausted }).is_err());
+    assert!(f.command_as(&f.ctx,Command::Start {checkpoint_id:next.id}).is_err());
+    let extra = DriverRepair {retry_checkpoints:vec![next.id],..driver_repair("The operator authorizes one additional bounded assessment without resetting the counter")};
+    let extended = f.command_as(&f.driver,Command::DriverRepair {repair:extra}).unwrap().value;
+    let additional = extended.checkpoints.last().unwrap();
+    assert_eq!(additional.attempts,2);
+    assert_eq!(additional.attempt_limit,3);
+    assert_eq!(extended.driver_repairs.last().unwrap().assessment_grants[0].next_limit,3);
+    let started = f.command(Command::Start {checkpoint_id:additional.id});
+    assert_eq!(started.checkpoints.last().unwrap().attempts,3);
+    assert!(f.command_as(&f.ctx,Command::Start {checkpoint_id:additional.id}).is_err());
     let old = state.checkpoints.iter().find(|p| p.id == c.id).unwrap();
     assert_eq!(old.packet, c.packet); assert_eq!(old.attempts, 1);
 }

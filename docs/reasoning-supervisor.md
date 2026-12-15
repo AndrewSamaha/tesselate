@@ -215,7 +215,15 @@ or dispatching work. `retry: true` with a Driver reason now performs audited
 operational recovery automatically: redundant failure stops are retired, stopped
 review/readiness assessments and failed assessments receive bounded replacements,
 and expired unstarted replacements can be prepared again within their remaining
-attempts. No historical error signature, manual checkpoint list, separately pinned
+attempts. An exhausted supervisor checkpoint may receive one additional bounded assessment
+through the attached Driver's audited retry; its spent counter is preserved and
+the receipt records the old and new allowance. Task retries, review rounds and
+the overall run clock are not increased. A newly terminal malformed supervisor
+response is retried at most once automatically in the same explicit resume; no
+verdict is repaired or inferred from invalid JSON. Another malformed response
+stops the invocation rather than looping indefinitely.
+
+No historical error signature, manual checkpoint list, separately pinned
 default timeout, or extra recovery-preview approval is required. Explicit timeouts
 remain in force; explicitly supervised runs that omit the field use the same
 120-second default as normal execution. Unknown legacy configuration is not guessed.

@@ -41,6 +41,13 @@ pub struct ImportedProbe {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AssessmentGrant {
+    pub checkpoint_id: Uuid,
+    pub previous_limit: u32,
+    pub next_limit: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DriverRepairReceipt {
     pub event_id: EventId,
     pub actor: ActorId,
@@ -50,6 +57,8 @@ pub struct DriverRepairReceipt {
     pub human_source: Option<String>,
     #[serde(default)]
     pub released_holds: Vec<Uuid>,
+    #[serde(default)]
+    pub assessment_grants: Vec<AssessmentGrant>,
     pub superseded_checkpoints: Vec<Uuid>,
     pub replacement_checkpoints: Vec<Uuid>,
     pub imported_probes: Vec<ImportedProbe>,
@@ -251,6 +260,7 @@ pub(super) fn apply(
         reason: repair.reason.clone(),
         human_source: repair.human_source.clone(),
         released_holds: vec![],
+        assessment_grants: vec![],
         superseded_checkpoints: vec![],
         replacement_checkpoints: vec![],
         imported_probes: vec![],
@@ -309,7 +319,6 @@ pub(super) fn apply(
                 .as_ref()
                 .is_some_and(|p| matches!(p.decision, Action::Stop {}));
         if old.spec_revision != state.current().revision
-            || old.attempts >= 2
             || !(stopped
                 || (old.proposal.is_none()
                     && matches!(
@@ -320,7 +329,7 @@ pub(super) fn apply(
                     )))
         {
             return Err(invalid(
-                "checkpoint retry requires an undecided assessment or applied stop with attempts remaining",
+                "checkpoint retry requires an undecided assessment or applied stop",
             ));
         }
         if let Some(task) = old.task_id { require_task(db, run.id, task)?; }
@@ -329,6 +338,10 @@ pub(super) fn apply(
             .ok_or_else(|| invalid("checkpoint retry requires supervised controller configuration or an explicit assessment timeout"))?;
         let mut next = old.clone();
         next.id = Uuid::new_v4();
+        if old.attempts >= old.attempt_limit {
+            next.attempt_limit = old.attempts.checked_add(1).ok_or_else(|| invalid("assessment attempt counter overflow"))?;
+            receipt.assessment_grants.push(AssessmentGrant {checkpoint_id:next.id,previous_limit:old.attempt_limit,next_limit:next.attempt_limit});
+        }
         next.status = CheckpointStatus::Pending;
         next.error = None;
         next.proposal = None;
