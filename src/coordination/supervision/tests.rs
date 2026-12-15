@@ -7,6 +7,9 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
+        Self::with_duration(1)
+    }
+    fn with_duration(max_duration_hours: u64) -> Self {
         let db = Database::open(":memory:").unwrap();
         let ctx = SessionContext::validated(SessionId::new(), ActorId::new(), Role::Supervisor);
         let driver = SessionContext::validated(SessionId::new(), ActorId::new(), Role::Driver);
@@ -22,7 +25,7 @@ impl Fixture {
             goal: "approved goal".into(),
             started_at: Utc::now(),
             limits: WorkflowLimits {
-                max_duration_hours: 1,
+                max_duration_hours,
                 max_concurrent_assignments: 2,
                 max_task_retries: 2,
                 max_review_rounds: 3,
@@ -747,6 +750,37 @@ fn unrelated_checkpoint_cannot_dispatch_another_task() {
     assert_eq!(f.state().version, v);
     assert_eq!(f.state().actions.len(), 1);
 }
+#[test]
+fn two_hour_attempt_boundary_accepts_exact_budget_and_rejects_setup_extension() {
+    let f = Fixture::with_duration(3);
+    f.initialize(Phase::Implementation);
+    let started_at = Utc::now() - chrono::Duration::milliseconds(75);
+    let attempt = ExecutionAttempt {
+        id: Uuid::new_v4(),
+        label: "default-worker".into(),
+        role: "coder".into(),
+        task_id: None,
+        recovery: None,
+        started_at,
+        deadline_at: started_at + chrono::Duration::hours(2),
+        outcome: AttemptOutcome::Reserved,
+        receipt: None,
+    };
+    let version = f.state().version;
+    for extra_ms in [1, 75] {
+        let mut extended = attempt.clone();
+        extended.deadline_at += chrono::Duration::milliseconds(extra_ms);
+        assert!(f
+            .command_as(&f.ctx, Command::ReserveAttempt { attempt: extended })
+            .is_err());
+        assert_eq!(f.state().version, version);
+        assert!(f.state().attempts.is_empty());
+    }
+    f.command(Command::ReserveAttempt { attempt: attempt.clone() });
+    f.command(Command::ReserveAttempt { attempt: attempt.clone() });
+    assert_eq!(f.state().attempts, vec![attempt]);
+}
+
 #[test]
 fn absolute_deadlines_capacity_and_terminal_timeout_survive_replay() {
     let f = Fixture::new();

@@ -208,6 +208,27 @@ old one as superseded. An old response cannot answer the new question. Resolve
 records the answer without driving; resume the same run for fresh reasoning.
 Liaison permissions do not include task/review/evidence mutations or completion.
 
+### Resume Reconciliation
+
+Resume checks current, non-superseded checkpoints before provisioning, resetting
+validation for retry, or dispatching work. Pending human questions return their
+exact checkpoint identity and the `feature resolve` next step. Applied stops and
+failed global assessments remain blocked with a `feature repair` diagnostic;
+a retry reason cannot supersede a stop or answer a human question.
+
+Answered global checkpoints and unapplied task answers use the existing
+apply/after-human path. The controller requests fresh reasoning from the recorded
+answer and reuses the same durable followup on restart. A human hold can therefore
+produce another explicit question; work does not start just because the old answer
+was applied. A later exact answer to that followup reaches subsequent supervisor
+packets through existing checkpoint history, without rewriting the earlier hold.
+Unknown task scope, stale answers and missing authorization are not inferred or
+silently repaired. Reconciliation does not replenish attempts or deadlines.
+
+This is controller recovery within the existing checkpoint model, not a new
+hold/release schema or an interpretation of natural-language retry reasons.
+
+
 ## Controller Guarantees
 
 - Hashed immutable current specifications, explicit authorization provenance,

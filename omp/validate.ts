@@ -9,6 +9,8 @@ export const validationSteps = [
   ["bun", "omp/tests/supervisor-handoff.test.ts"],
   ["bun", "omp/tests/correction-dispatch.test.ts"],
   ["bun", "omp/tests/readiness-reviews.test.ts"],
+  ["bun", "omp/tests/attempt-deadline.test.ts"],
+  ["bun", "omp/tests/resume-checkpoints.test.ts"],
   ["bun", "omp/run-tests.ts"],
   ["node", "omp/commands.test.ts"],
   ["node", "omp/tests/run-state.test.ts"],

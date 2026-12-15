@@ -1008,6 +1008,50 @@ A ready recommendation cannot complete the run; the coordinator independently en
   if (reason === "before-readiness" && proposal.decision.action !== "ready") throw new Error("Supervisor has not recommended readiness; completion remains blocked.");
   return proposal;
 }
+export function selectResumeCheckpoints(state: SupervisionSnapshot) {
+  const revision = state.revisions.at(-1)?.revision;
+  const active = state.checkpoints.filter(c => c.spec_revision === revision && c.status !== "superseded");
+  return {
+    stopped: active.find(c => c.proposal?.decision.action === "stop"),
+    waiting: active.find(c => c.status === "needs-human"),
+    failed: active.find(c => c.status === "failed" && !c.task_id),
+    reconcile: active.filter(c => c.answer ? !c.task_id || c.status === "decided" : !c.task_id && c.status !== "applied"),
+  };
+}
+
+async function reconcileResumeCheckpoints(config: Config, record: RunRecord): Promise<void> {
+  if (!record.spec.supervision?.enabled) return;
+  const state = await supervisionSnapshot(config, record);
+  if (!state) return;
+  const plan = selectResumeCheckpoints(state);
+  if (plan.stopped) {
+    throw new Error(`Resume blocked by stopped checkpoint ${plan.stopped.id} (${plan.stopped.reason}). Inspect feature status and use checked feature repair for an applied stop; resume does not override it.`);
+  }
+  if (plan.waiting) {
+    record.supervisor_waiting = {checkpoint_id:plan.waiting.id,spec_revision:plan.waiting.spec_revision,
+      evidence_version:plan.waiting.evidence_version,question:plan.waiting.proposal?.decision.question};
+    save(record, config);
+    throw new AwaitingInput(`Checkpoint ${plan.waiting.id} still needs the human's exact answer. Inspect feature status and submit it with feature resolve before resuming.`);
+  }
+  if (plan.failed) {
+    throw new Error(`Resume blocked by failed checkpoint ${plan.failed.id} (${plan.failed.reason}). Inspect feature status and use feature repair to request a bounded assessment retry; no attempt was started.`);
+  }
+  const reconciliations = plan.reconcile.map(checkpoint => {
+    const lane = checkpoint.task_id ? Object.values(record.graph?.lanes ?? {}).find(l => l.task_id === checkpoint.task_id)
+      ?? record.comparison?.lanes.find(l => l.task_id === checkpoint.task_id)
+      ?? (record.task_id === checkpoint.task_id ? record : undefined) : undefined;
+    if (checkpoint.task_id && !lane) {
+      throw new Error(`Resume blocked: answered checkpoint ${checkpoint.id} names task ${checkpoint.task_id}, which has no controller lane. Explicit scope reconciliation is required.`);
+    }
+    return {checkpoint,lane};
+  });
+  for (const {checkpoint,lane} of reconciliations) {
+    const prefix = `${checkpoint.spec_revision}:`;
+    const key = checkpoint.key.startsWith(prefix) ? checkpoint.key.slice(prefix.length) : checkpoint.key;
+    await supervisorCheckpoint(config, record, key, checkpoint.reason, lane);
+  }
+}
+
 async function assignmentManifest(config: Config, record: RunRecord, worker: Worker, label: string, role: "coder" | "reviewer"): Promise<string> {
   const laneId = laneForWorker(record, label);
   const lane = record.graph?.lanes[laneId] ?? record.comparison?.lanes.find(l => l.task_id === laneId) ?? record;
@@ -1285,6 +1329,10 @@ async function finishAttempt(config: Config, record: RunRecord, label: string, w
   await recordAttemptResult(config, record, label, worker);
 }
 
+export function attemptDeadline(startedAt: string, seconds: number, runDeadline = Infinity, checkpointDeadline = Infinity): string {
+  return new Date(Math.min(Date.parse(startedAt) + seconds * 1000, runDeadline, checkpointDeadline)).toISOString();
+}
+
 async function launchWorker(record: RunRecord, config: Config, label: string, role: Worker["role"], cwd: string, credential: string | undefined, assignment: string, prompt: string,
                       profile?: Pick<WorkflowNode, "role" | "model">, choices?: string[], tools: WorkerTool[] = []): Promise<string> {
   let worker: Worker | undefined = record.workers[label];
@@ -1322,7 +1370,7 @@ async function launchWorker(record: RunRecord, config: Config, label: string, ro
     const checkpoint = role === "supervisor" ? (await supervisionSnapshot(config,record))?.checkpoints.find(c => label.includes(c.id)) : undefined;
     const checkpointDeadline = Math.min(checkpoint?.started_at ? Date.parse(checkpoint.started_at)+seconds*1000 : Infinity,
       checkpoint?.assessment_deadline_at ? Date.parse(checkpoint.assessment_deadline_at) : Infinity);
-    worker.attempt!.deadline_at = new Date(Math.min(Date.now() + seconds * 1000, runDeadline, checkpointDeadline)).toISOString();
+    worker.attempt!.deadline_at = attemptDeadline(worker.started_at!, seconds, runDeadline, checkpointDeadline);
     if (settings) {
       await supervisionCommand(config, record, {kind:"reserve_attempt", attempt:{id:worker.attempt!.id, label, role, started_at:worker.started_at,
         deadline_at:worker.attempt!.deadline_at, task_id:(role==="coder" || role==="reviewer")?(record.graph?.lanes[laneForWorker(record,label)] ?? record.comparison?.lanes.find(l=>l.task_id===laneForWorker(record,label)) ?? record).task_id:null, recovery:worker, outcome:"reserved", receipt:null}}, `reserve:${worker.attempt!.id}`);
@@ -2985,6 +3033,7 @@ export async function resumeRecord(config: Config, record: RunRecord, ui: UIOps,
     if (config.driver_credential_file || record.spec.supervision?.enabled) await driverDecision(config, record, "retry", reason);
     else if (!reason?.trim()) throw new Error("Supply a reason for retrying failed validation.");
   }
+  await reconcileResumeCheckpoints(config, record);
   for (const worker of cancelled) worker.attempt!.retry_authorized = true;
   // Clear the previous failure only once the run is ready to proceed; provisioning
   // can fail on its own, so record that new reason rather than leaving the old one
