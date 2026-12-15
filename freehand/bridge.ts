@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync, renameSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { AwaitingInput, attachDriver, approvePublish, awaitRun, continueWorkflow, isRunId, publishRun, reconcileRun, repoFor,
-  pruneRun, specificationChange, reviseSupervisorQuestion, resolveSpecificationPreview, resolveSupervisor, resumeFeature, startFeature, steerRun, workflowRecord, workflowSettings, workflowStatus } from "./tesselate.ts";
+  pruneRun, driverRepair, checkpointRecovery, specificationChange, reviseSupervisorQuestion, resolveSpecificationPreview, resolveSupervisor, resumeFeature, startFeature, steerRun, workflowRecord, workflowSettings, workflowStatus } from "./tesselate.ts";
 import type { Config, Spec, UIOps } from "./tesselate.ts";
 import { parseWorkflowGraph } from "./workflow.ts";
 import { ROLE_PRESETS } from "./roles.ts";
@@ -47,6 +47,8 @@ async function main(): Promise<void> {
   const allowed = {
     start: ["goal", "acceptance_criteria", "constraints", "base_branch", "validation_command", "graph", "template", "model",
       "accept_provisioning", "publish_branch", "supervision", "independent_work", "predecessor_run_id"],
+    repair:["run_id","reason","supersede_checkpoints","retry_checkpoints","import_probes","retry_probes"],
+    recover:["run_id","mode","checkpoint_id","assessment_seconds","preview_id","preview_hash"],
     question:["run_id","checkpoint_id","question","human_source"],
     amend:["alternative","batch","run_id","mode","specification","classification","preview_id","preview_hash"],
     adopt:["batch","run_id","mode","specification","classification","preview_id","preview_hash"],
@@ -121,6 +123,12 @@ async function main(): Promise<void> {
     if (!("graph" in workflow) || !workflow.graph) throw new Error("Template did not resolve to a workflow graph.");
     const record = await startFeature(config, repo, spec, ui, model, { graph: workflow.graph, source: "source" in workflow ? workflow.source : undefined });
     runId = record.run_id;
+  } else if(action==="repair") {
+    if (!id) throw new Error("Supply run_id for Driver repair.");
+    runId=id;print(await driverRepair(config,workflowRecord(config,repo,id),request as never));return;
+  } else if(action==="recover") {
+    if (!id || !["preview","apply"].includes(String(request.mode))) throw new Error("Supply run_id and mode preview/apply.");
+    runId=id;print(await checkpointRecovery(config,workflowRecord(config,repo,id),request as never));return;
   } else if(action==="question") {
     if(!id)throw new Error("A full run ID is required");runId=id;
     await reviseSupervisorQuestion(config,workflowRecord(config,repo,id),{checkpoint_id:string(request.checkpoint_id,"checkpoint_id")!,question:object(request.question),human_source:string(request.human_source,"human_source")!});

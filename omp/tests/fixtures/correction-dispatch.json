@@ -1,0 +1,145 @@
+{
+  "source_run": "20acaffd-cb39-4487-8510-c679ed508608",
+  "repository_id": "297ab4cc-a6a4-425c-836e-fcd1152f7bbb",
+  "task_id": "287a06a4-66d3-41e6-af0c-aa350b140654",
+  "spec_revision": 1,
+  "candidate": {
+    "commit_id": "0780e3842770d885683c4ee103dbaa5c231594a1",
+    "repository_id": "297ab4cc-a6a4-425c-836e-fcd1152f7bbb"
+  },
+  "action_id": "c37bbb8ad1ac912460f47f6a2362e15a0014724af36f353abb0dee9b7a203223",
+  "applied_correction": {
+    "checkpoint_id": "9fde25f9-8260-461e-85d8-e6069087d0bc",
+    "spec_revision": 1,
+    "evidence_version": "4c123e6b8306e2b1d736f1d8deadf963a5e2b84ea39f605e2fabc7b15e58d3db",
+    "candidate": {
+      "commit_id": "0780e3842770d885683c4ee103dbaa5c231594a1",
+      "repository_id": "297ab4cc-a6a4-425c-836e-fcd1152f7bbb"
+    },
+    "decision": {
+      "action": "correct",
+      "goal": "Correct Convoy overlay synchronization and retirement bookkeeping within the existing assignment, and resolve or explicitly escalate the service-free validation blocker without changing requirements, fixtures, or verification policy.",
+      "required_checks": [
+        "Add a service-free bridge regression using actual member slots and stateful queue behavior. Demonstrate fail-before/pass-after for Convoy snapshot hydration, intermediate cursor advancement updating entity target presentation, and root removal clearing only the matching overlay while preserving newer replacement overlays.",
+        "Add service-free failure-injection regressions for persistence and publication attempts that commit but lose their responses, followed by root completion or replacement before retry. Demonstrate fail-before/pass-after: root deletion and owner-scoped removal remain retryable until acknowledged, and detached members' newer rows remain untouched.",
+        "Run affected component tests and engine library tests after correction; record expected pre-fix failures and post-fix results without delivering failing tests.",
+        "Diagnose the LoginForm Zod type incompatibility under the pinned frozen-lockfile setup. Do not weaken typechecking, assertions, or generated-binding checks. Escalate if resolution requires a material dependency-policy change or ambiguous fixture change.",
+        "Run node scripts/validate-destination-chaining.mjs against the final committed candidate. It must pass dependency setup, schema drift checks, shared build, all required selected web tests, web typecheck, and cargo test -p rts-engine --lib. A skipped or unreached stage remains unverified.",
+        "Obtain both independent non-author passing reviews and controller validation on the exact final SHA within existing budgets. Explain any additional bookkeeping cost and retain the required baseline/candidate performance evidence; supplement it if the corrections materially change tick work."
+      ]
+    },
+    "finding_groups": [
+      {
+        "requirement_id": "acceptance",
+        "finding_ids": [
+          "0b83e726-088d-4303-b38f-03bc7a1f1365"
+        ],
+        "classification": "implementation_defect",
+        "resolution": "Include Convoy in the existing shared overlay synchronization update/hydration and removal paths. Preserve root identity matching and newer replacement overlays. Add stateful bridge coverage that checks entity identity and target values, not merely dispatch calls, across hydration, intermediate advance, and removal.",
+        "evidence_refs": [
+          "0b83e726-088d-4303-b38f-03bc7a1f1365"
+        ]
+      },
+      {
+        "requirement_id": "acceptance",
+        "finding_ids": [
+          "e640a358-73b4-4f55-9d1f-6e404182c588"
+        ],
+        "classification": "implementation_defect",
+        "resolution": "Retain sufficient attempted-root and owner bookkeeping to issue idempotent persistence deletions and publication removals after an ambiguously successful initial write, even when completion or replacement retires the live root before retry. Clear pending removal state only after the corresponding operation succeeds. Keep persistence and publication acknowledgements distinct and preserve newer member state. Cover completion and replacement with service-free lost-response regressions.",
+        "evidence_refs": [
+          "e640a358-73b4-4f55-9d1f-6e404182c588"
+        ]
+      }
+    ],
+    "summary": "No conflicting requirement or brief is established by this packet. Both unresolved findings describe engineering defects within acceptance: owner-visible Convoy route presentation becomes stale, and ambiguous write outcomes can leave retired roots published or persisted. Focused corrections remain within the existing assignment; this decision grants no new scope or budget and accepts neither finding as nonblocking. Independent exact-candidate validation also failed at LoginForm web typecheck because of incompatible Zod version types; this does not establish that destination chaining introduced the incompatibility. Engine tests were not reached by that validation run, so author-reported passes do not satisfy independent verification. Candidate 0780e3842770d885683c4ee103dbaa5c231594a1 is not ready. Corrections must return through Tesselate for independent review and exact-SHA controller validation. Native-browser, live-game, and cross-surface acceptance remain explicitly deferred to human user testing, not additional gates for this correction. If validation remediation requires a material scope or policy decision, escalate that decision rather than changing dependencies or fixtures speculatively."
+  },
+  "failed_dispatch": {
+    "checkpoint_id": "ffb8fee6-cb1c-4a1f-9e60-b115309925ce",
+    "spec_revision": 1,
+    "evidence_version": "5553ba728beb9ad960431cfcb579b0347a81311afd97499d04337f6be2366993",
+    "candidate": {
+      "commit_id": "0780e3842770d885683c4ee103dbaa5c231594a1",
+      "repository_id": "297ab4cc-a6a4-425c-836e-fcd1152f7bbb"
+    }
+  },
+  "failed_packet": {
+    "reason": "before-implementation",
+    "round": 2,
+    "unresolved_groups": [
+      {
+        "action_id": "c37bbb8ad1ac912460f47f6a2362e15a0014724af36f353abb0dee9b7a203223",
+        "classification": "implementation_defect",
+        "evidence_refs": [
+          "0b83e726-088d-4303-b38f-03bc7a1f1365"
+        ],
+        "finding_ids": [
+          "0b83e726-088d-4303-b38f-03bc7a1f1365"
+        ],
+        "requirement_id": "acceptance",
+        "resolution": "Include Convoy in the existing shared overlay synchronization update/hydration and removal paths. Preserve root identity matching and newer replacement overlays. Add stateful bridge coverage that checks entity identity and target values, not merely dispatch calls, across hydration, intermediate advance, and removal."
+      },
+      {
+        "action_id": "c37bbb8ad1ac912460f47f6a2362e15a0014724af36f353abb0dee9b7a203223",
+        "classification": "implementation_defect",
+        "evidence_refs": [
+          "e640a358-73b4-4f55-9d1f-6e404182c588"
+        ],
+        "finding_ids": [
+          "e640a358-73b4-4f55-9d1f-6e404182c588"
+        ],
+        "requirement_id": "acceptance",
+        "resolution": "Retain sufficient attempted-root and owner bookkeeping to issue idempotent persistence deletions and publication removals after an ambiguously successful initial write, even when completion or replacement retires the live root before retry. Clear pending removal state only after the corresponding operation succeeds. Keep persistence and publication acknowledgements distinct and preserve newer member state. Cover completion and replacement with service-free lost-response regressions."
+      }
+    ],
+    "reviews": [],
+    "evidence_refs": [
+      "65f2edd4-d4f5-160b-33f5-9af1df08f5ad",
+      "probe:e8263624b3aea546f960913839f0df83c1f57e427206baf2d42a416ddcc3ae1a"
+    ]
+  },
+  "rejected_proposal": {
+    "checkpoint_id": "ffb8fee6-cb1c-4a1f-9e60-b115309925ce",
+    "spec_revision": 1,
+    "evidence_version": "5553ba728beb9ad960431cfcb579b0347a81311afd97499d04337f6be2366993",
+    "candidate": {
+      "commit_id": "0780e3842770d885683c4ee103dbaa5c231594a1",
+      "repository_id": "297ab4cc-a6a4-425c-836e-fcd1152f7bbb"
+    },
+    "decision": {
+      "action": "correct",
+      "goal": "Correct Convoy overlay synchronization and retired-root cleanup after ambiguous writes within the existing acceptance scope and remaining workflow budgets.",
+      "required_checks": [
+        "Add stateful service-free bridge regressions for Convoy hydration, intermediate route advance, and removal. Assert entity identity and target values, and verify that stale-root updates or removals preserve newer replacement overlays. Record expected failures before correction and passing results afterward.",
+        "Add service-free lost-response regressions for both completion and replacement after an initial persistence or publication operation succeeds but its acknowledgement is lost. Verify idempotent cleanup, independently tracked persistence and publication acknowledgements, retry after cleanup failure, and preservation of newer member state. Record expected failures before correction and passing results afterward.",
+        "Run node scripts/validate-destination-chaining.mjs on the corrected exact candidate through controller validation. The recorded failed validation must not be treated as passing; the previously reported web typecheck failure and unreached engine checks remain unresolved until verified. Escalate any remediation requiring an ambiguous dependency, fixture, scope, or policy change.",
+        "Obtain passing independent non-author reviews of the corrected exact candidate, including resolution of both original finding IDs, without changing the approved review or retry budgets."
+      ]
+    },
+    "finding_groups": [
+      {
+        "requirement_id": "acceptance",
+        "finding_ids": [
+          "0b83e726-088d-4303-b38f-03bc7a1f1365"
+        ],
+        "classification": "implementation_defect",
+        "resolution": "Include Convoy in the existing shared overlay synchronization hydration, update, and removal paths. Match authoritative root identity, synchronize actual entity targets on intermediate advance, and prevent stale-root events from overwriting or removing newer replacement overlays. Demonstrate the correction with stateful fail-before/pass-after regressions rather than dispatch-only assertions.",
+        "evidence_refs": [
+          "0b83e726-088d-4303-b38f-03bc7a1f1365"
+        ]
+      },
+      {
+        "requirement_id": "acceptance",
+        "finding_ids": [
+          "e640a358-73b4-4f55-9d1f-6e404182c588"
+        ],
+        "classification": "implementation_defect",
+        "resolution": "Retain attempted-root and owner bookkeeping sufficient to delete persisted state and publish removals idempotently when an ambiguously successful initial write is followed by completion or replacement before retry. Track persistence and publication acknowledgements separately, retain each pending cleanup until its corresponding operation succeeds, and preserve newer member state. Cover completion and replacement with service-free lost-response regressions.",
+        "evidence_refs": [
+          "e640a358-73b4-4f55-9d1f-6e404182c588"
+        ]
+      }
+    ],
+    "summary": "No conflicting requirement or brief is established by the supplied packet. Both unresolved findings concern engineering defects within requirement acceptance, not product decisions: stale owner-visible Convoy presentation and incomplete retirement cleanup after ambiguous writes. The advisory summary (65f2edd4-d4f5-160b-33f5-9af1df08f5ad) is consistent with shared lifecycle reuse and authoritative owner publication; it supplies evidence, not authorization. Corrections must remain within the existing Tesselate assignment and budgets; this decision grants no new scope, retries, or verification exceptions. Candidate 0780e3842770d885683c4ee103dbaa5c231594a1 is not ready because validation is recorded as failed and both findings remain unresolved. Prior decision 9fde25f9-8260-461e-85d8-e6069087d0bc reports a LoginForm Zod typecheck incompatibility and engine checks not reached; neither establishes a passing gate or authorizes speculative dependency changes. Exact-commit independent reviews and controller validation remain required. Native-browser, live-game, and cross-surface acceptance remain explicitly deferred and unverified for later human user testing. No commands, edits, or implementation were performed at this checkpoint."
+  }
+}

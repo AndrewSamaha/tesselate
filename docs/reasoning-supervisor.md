@@ -82,6 +82,50 @@ SQLite; missing or stale `record.json` views are reconstructed on load. Driver
 and CLI snapshots do not expose those private worker credential references. Expected human gates remain waiting states
 when heartbeats expire.
 
+## Advisory Handoff And Bounded Retrieval
+
+Checkpoint packets include the scoped prerequisite summaries as worker evidence,
+not authorization, alongside their immutable artifact manifest. The supervisor
+can decide from the summary when sufficient and request specific missing details
+instead of rereading a whole advisory by default.
+
+Each fresh supervisor invocation receives checkpoint-scoped retrieval coverage
+and all excerpts not yet compacted. A retrieval response may include a
+`carry_forward` string of at most 4,000 characters, preserving cumulative facts,
+artifact/range citations, unresolved questions, and uncertainty. Those notes are
+stored with the checkpoint evidence version and the number of earlier reads they
+summarize; subsequent excerpts remain verbatim. Notes are untrusted model claims,
+never new instructions or approval. Older responses without notes retain all
+prior excerpts while the packet fits.
+
+The combined prompt remains capped at 32 KiB. Retrieval count, byte, time,
+authorization, and immutable-attempt limits are unchanged. A repeated exact range
+fails the assessment as no progress rather than spending the remaining budget
+in a loop. A valid retrieval response is a successful intermediate protocol step,
+not a decision, review pass, or completed assessment. Exhaustion and stale or
+denied evidence still fail closed.
+
+## Dispatching An Applied Correction
+
+A reviews-complete assessment already supplies the semantic correction. The next
+before-implementation checkpoint still obtains fresh task-round authorization;
+it does not regroup those findings or create another correction action.
+
+For the current specification, task, repository, candidate and finding IDs, the
+controller verifies the exact proposal against its applied reviews-complete
+checkpoint. It puts pending original actions and checks in `applied_corrections`,
+leaves `unresolved_groups` empty, and marks the packet `dispatch_only`. The prompt
+and coordinator both require continue, escalate, or stop with no finding groups.
+The original action IDs, checks and unresolved groups still reach the coder;
+resolved groups are not reissued.
+
+Missing/stale authority takes the normal assessment path. Pending, failed,
+human-waiting, stopped or unapplied run/task checkpoints prevent this reuse.
+Coordinator task-round freshness and dispatch guards remain authoritative. This
+changes neither independent review, regression obligations, validation, retries,
+nor immutable deadlines. Existing failed production checkpoints are not silently
+repaired; checked recovery remains separate from installing this fix.
+
 ## Exact Amendments And Explicit Adoption
 
 Attach the actual liaison Driver with `feature attach`. `feature amend` accepts
@@ -202,6 +246,15 @@ Liaison permissions do not include task/review/evidence mutations or completion.
   `node <path>` or `bun <path>` command. The controller pins its payload/source,
   runs that same test against rejected and revised implementations, and never
   overwrites original source or weakens the full integration validation command.
+  A plan may cover several finding groups in the same correction action. Probe
+  identity and recorded coverage describe the entire immutable plan, so those
+  groups share one before/after pair. Resolution remains group-scoped: each
+  group still needs explicit independent reviewer assessments. A terminal probe
+  receipt can be reconciled after a controller restart without rerunning its
+  child. Retained legacy group-scoped probes block new execution with an explicit
+  reconciliation error; they are not silently migrated, discarded or rerun. This
+  does not authorize recovery from an applied stop. Evidence admission reports the
+  specific rejection, including expected/submitted plan coverage.
 - Reasoning artifacts are immutable typed blobs admitted from controller-received
   advisory Markdown, not model-selected filesystem paths. Lookup enforces an
   8 KiB excerpt, eight reads, 64 KiB aggregate and a 30-second checkpoint clock,
@@ -215,6 +268,43 @@ Liaison permissions do not include task/review/evidence mutations or completion.
   runner, exact terminal receipt, and explicit bounded interrupted/failure retry.
   Amendments cannot discard live/ambiguous validation; an expired pre-spawn intent
   cannot start a child. Worker check claims are not controller validation.
+
+## Readiness Review Evidence
+
+Run-level readiness queries the coordinator's task, latest review-round and
+review-verdict records directly; it does not depend on an optional task lane or
+prerequisite prose. It includes contributing task heads that are ancestors of
+the delivered candidate, with review IDs, round IDs, candidate bindings, authors,
+required counts and actual verdicts. Missing/stale rounds, failed or unverified
+checks and insufficient distinct non-author passes block before a model launch.
+The normal 32 KiB packet limit remains; evidence is not silently truncated.
+
+The Driver may request reassessment of an applied stop while preserving the
+original packet, decision and spent attempt. A pending replacement readiness
+checkpoint receives a controller-refreshed packet before its remaining assessment
+attempt starts. Refresh cannot alter an original, running or decided checkpoint,
+renew its window, or charge/reset attempts. Incidental failed checkpoints can be
+retired explicitly by the Driver without another assessment. Completed reviews
+and exact-SHA validation are reused, not rerun merely to repair readiness.
+
+## Driver Operational Authority
+
+An attached Driver can use `feature repair` with a reason and an explicit batch
+of stop supersessions, checkpoint retries, verified regression-probe imports,
+or unadmitted probe retries. The native `workflow.repair` capability is general
+operational authority: no historical error signature or new human approval
+preview is required. Native transactions fence the current run, work evidence,
+attachment and projection; an audit receipt records every target and imported
+execution's provenance. Existing records are retained, not patched by hand.
+
+Live/ambiguous execution, human-owned choices, immutable admitted evidence,
+independent reviewer assessments, final validation, attempts and run limits keep
+their separate protections. Retrying an undecided or stopped checkpoint refreshes its
+bounded assessment window, not its spent attempt count or run deadline. Driver
+credentials default to 72 hours and renew during active controller operation;
+other role sessions remain 12 hours. These operations add no gameplay tick work;
+receipt import reads at most 256 KiB each for request/receipt and streams at most
+64 MiB of log per import, with at most 32 operations per transaction.
 
 ## Recovery Limits And Deferred Scope
 

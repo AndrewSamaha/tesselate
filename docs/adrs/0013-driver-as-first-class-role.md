@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed.
+Implemented, with the operational-authority amendment below.
 
 ## Context
 
@@ -97,6 +97,33 @@ driver may answer only `driver`-owned gates. It must relay a `human`-owned gate
 to the person verbatim and submit the person's answer; it may not substitute
 its own judgement. This makes the existing "never answer approvals yourself"
 norm a checked rule rather than a convention.
+
+## Operational-authority amendment (2026-12-14)
+
+Driver is now an empowered control-plane operator, not a relay that needs a new
+case-specific recovery API for each orchestration failure. The native
+`workflow.repair` capability permits the attached Driver to submit an audited,
+atomic `driver_repair` batch through `feature repair` (or `supervision.command`).
+A nonempty reason and explicit targets authorize routine operational recovery;
+there is no additional human preview/approval ceremony and no error-string
+allowlist. Drivers can release applied stops, retry undecided checkpoints using
+remaining attempts, admit actual retained regression-probe executions, and retry
+terminal unadmitted probes within their existing attempt budgets.
+
+Stop decisions and execution receipts remain in history. Imported evidence is
+bound to the durable controller intent, source/task/plan, actual request/receipt,
+log hash and recorded execution times. Importing a pre-fix failure does not turn
+it into a passing check. The operation cannot fabricate independent reviews,
+replace final integration validation, resolve human-owned choices, reset attempt
+counters, change run limits, or modify live/ambiguous work. Superseding an applied
+stop is a deliberate Driver decision recorded with actor, reason and event ID.
+This extends D2's operational permissions, not worker or reviewer authority.
+
+Driver credential lifetime is 72 hours from issuance/renewal. Other roles retain
+12-hour defaults and assignment leases retain their separate lifetime. A running
+controller renews the Driver too. Reinstallation renews a usable configured
+Driver without replacing its actor/session or attachment. Expiry/revocation
+checks remain mandatory; upgrading does not revive an expired credential.
 
 ## Consequences
 

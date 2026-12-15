@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 const BOOTSTRAP_RECORD_ID: &str = "bootstrap";
 const DEFAULT_SESSION_TTL_HOURS: i64 = 12;
+const DEFAULT_DRIVER_SESSION_TTL_HOURS: i64 = 72;
 const DEFAULT_LEASE_TTL_MINUTES: i64 = 2;
 const PAGE_SIZE: u32 = 500;
 
@@ -69,6 +70,7 @@ struct BootstrapIssuance {
 pub struct SessionManager {
     db: Database,
     session_ttl: Duration,
+    driver_session_ttl: Duration,
     lease_ttl: Duration,
 }
 
@@ -77,6 +79,7 @@ impl SessionManager {
         Self {
             db,
             session_ttl: Duration::hours(DEFAULT_SESSION_TTL_HOURS),
+            driver_session_ttl: Duration::hours(DEFAULT_DRIVER_SESSION_TTL_HOURS),
             lease_ttl: Duration::minutes(DEFAULT_LEASE_TTL_MINUTES),
         }
     }
@@ -90,8 +93,13 @@ impl SessionManager {
         Ok(Self {
             db,
             session_ttl,
+            driver_session_ttl: session_ttl,
             lease_ttl,
         })
+    }
+
+    fn ttl_for(&self, role: Role) -> Duration {
+        if role == Role::Driver { self.driver_session_ttl } else { self.session_ttl }
     }
 
     /// Creates the single-use initial supervisor bootstrap verifier and returns the material once.
@@ -215,7 +223,7 @@ impl SessionManager {
         {
             return Ok(prior);
         }
-        record.expires_at = Some(Utc::now() + self.session_ttl);
+        record.expires_at = Some(Utc::now() + self.ttl_for(ctx.role()));
         // The credential row update makes concurrent renewal/revocation serialize; the stored
         // result is the first committed expiry for this idempotency key.
         let event = NewEvent::from_context(
@@ -468,7 +476,7 @@ impl SessionManager {
             role: Some(role),
             verifier_hash: verifier_hash.clone(),
             status: CredentialStatus::Active,
-            expires_at: Some(Utc::now() + self.session_ttl),
+            expires_at: Some(Utc::now() + self.ttl_for(role)),
         };
         let request = CredentialIssuance {
             role,

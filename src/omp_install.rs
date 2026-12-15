@@ -290,8 +290,11 @@ fn select_driver_credential(app: &Application, state: &Path, supervisor: &Path, 
         let config: BridgeConfig = serde_json::from_slice(&config)?;
         if let Some(path) = config.driver_credential_file {
             let path = credential_path(&path)?;
-            if app.authenticate(fs::read_to_string(&path)?.trim()).is_ok_and(|ctx| ctx.role() == Role::Driver) {
-                return Ok(path);
+            if let Ok(ctx) = app.authenticate(fs::read_to_string(&path)?.trim()) {
+                if ctx.role() == Role::Driver {
+                    app.renew_session(&ctx, IdempotencyKey(format!("driver-install-renew:{}", Uuid::new_v4())))?;
+                    return Ok(path);
+                }
             }
         }
     }

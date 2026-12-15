@@ -848,3 +848,40 @@ fn driver_credential_is_distinct_and_secret_is_returned_once() {
     assert!(replay.secret.is_none());
     assert!(matches!(f.manager.issue_driver(&driver, "other", IdempotencyKey("other".into())), Err(CoreError::Forbidden)));
 }
+
+#[test]
+fn driver_sessions_last_72_hours_and_renew_without_changing_identity() {
+    let f = fixture();
+    let issued = f.manager.issue_driver(&f.supervisor, "long-lived-driver", IdempotencyKey("driver-72h".into())).unwrap();
+    let ctx = f.manager.authenticate(credential_secret(&issued)).unwrap();
+    let (_, original, _) = f.manager.find_session(ctx.session_id()).unwrap();
+    let remaining = original.expires_at.unwrap() - Utc::now();
+    assert!(remaining > Duration::hours(71) && remaining <= Duration::hours(72));
+    let renewed = f.manager.renew_session(&ctx, IdempotencyKey("driver-renew-72h".into())).unwrap();
+    let replay = f.manager.renew_session(&ctx, IdempotencyKey("driver-renew-72h".into())).unwrap();
+    assert_eq!(renewed.value, replay.value);
+    let after = f.manager.authenticate(credential_secret(&issued)).unwrap();
+    assert_eq!(after.session_id(), ctx.session_id());
+    assert_eq!(after.actor_id(), ctx.actor_id());
+    let remaining = renewed.value - Utc::now();
+    assert!(remaining > Duration::hours(71) && remaining <= Duration::hours(72));
+    for other in [&f.supervisor, &f.coder, &f.reviewer, &f.cli] {
+        let (_, record, _) = f.manager.find_session(other.session_id()).unwrap();
+        let remaining = record.expires_at.unwrap() - Utc::now();
+        assert!(remaining > Duration::hours(11) && remaining <= Duration::hours(12));
+    }
+}
+
+#[test]
+fn longer_driver_ttl_does_not_revive_expired_or_revoked_sessions() {
+    let f = fixture();
+    let short = SessionManager::with_ttls(f.db.clone(), Duration::milliseconds(100), Duration::minutes(2)).unwrap();
+    let issued = short.issue_driver(&f.supervisor, "expired-driver", IdempotencyKey("expired-driver".into())).unwrap();
+    let ctx = short.authenticate(credential_secret(&issued)).unwrap();
+    thread::sleep(StdDuration::from_millis(200));
+    assert!(matches!(f.manager.renew_session(&ctx, IdempotencyKey("cannot-revive".into())), Err(CoreError::Unauthenticated)));
+    let issued = f.manager.issue_driver(&f.supervisor, "revoked-driver", IdempotencyKey("revoked-driver".into())).unwrap();
+    let ctx = f.manager.authenticate(credential_secret(&issued)).unwrap();
+    f.manager.revoke(&f.supervisor, ctx.session_id(), IdempotencyKey("revoke-driver".into())).unwrap();
+    assert!(matches!(f.manager.renew_session(&ctx, IdempotencyKey("cannot-unrevoke".into())), Err(CoreError::Unauthenticated)));
+}

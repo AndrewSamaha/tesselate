@@ -1367,3 +1367,563 @@ fn legacy_startup_evidence_is_preserved_not_reinterpreted_as_a_prompt_launch() {
             && restored.has_launch_evidence()
     );
 }
+
+#[test]
+fn correction_dispatch_rejects_new_decisions_and_regrouping() {
+    let f = Fixture::new();
+    f.initialize(Phase::Implementation);
+    let state = f.command(Command::Open {
+        key: "correction-dispatch".into(),
+        reason: "before-implementation".into(),
+        task_id: None,
+        candidate: None,
+        retrieval_limits: None,
+        packet: json!({"dispatch_only": true}),
+    });
+    let c = state.checkpoints.last().unwrap().clone();
+    f.command(Command::Start { checkpoint_id: c.id });
+    let proposal = Proposal {
+        checkpoint_id: c.id,
+        spec_revision: c.spec_revision,
+        evidence_version: c.evidence_version,
+        candidate: None,
+        decision: Action::Continue {},
+        finding_groups: vec![],
+        summary: "Acknowledge the already approved correction".into(),
+    };
+    for decision in [
+        Action::Correct {
+            goal: "Do not create a second correction".into(),
+            required_checks: vec!["Preserve the original checks".into()],
+        },
+        Action::Ready {},
+    ] {
+        let mut rejected = proposal.clone();
+        rejected.decision = decision;
+        let error = f.command_as(&f.ctx, Command::Propose { proposal: rejected }).unwrap_err();
+        assert!(error.to_string().contains("correction dispatch acknowledges"));
+    }
+    let mut regrouped = proposal.clone();
+    regrouped.finding_groups.push(FindingGroup {
+        requirement_id: "acceptance".into(),
+        finding_ids: vec![FindingId::new()],
+        classification: FindingClass::ImplementationDefect,
+        resolution: "Existing instructions must not be regrouped".into(),
+        evidence_refs: vec![],
+    });
+    let error = f.command_as(&f.ctx, Command::Propose { proposal: regrouped }).unwrap_err();
+    assert!(error.to_string().contains("correction dispatch acknowledges"));
+    assert!(f.state().actions.is_empty());
+    f.command(Command::Propose { proposal });
+    f.command(Command::Apply { checkpoint_id: c.id });
+    assert_eq!(f.state().actions.len(), 1);
+}
+
+#[test]
+fn correction_dispatch_can_escalate_or_stop_without_waiving_scope() {
+    for action in [
+        Action::Stop {},
+        Action::Escalate {
+            question: Question {
+                question: "A new scope conflict needs a human decision".into(),
+                choices: vec!["preserve".into(), "amend".into()],
+                recommendation: "preserve".into(),
+                rationale: "Do not silently change the applied correction".into(),
+                blocked: "correction dispatch".into(),
+            },
+        },
+    ] {
+        let f = Fixture::new();
+        f.initialize(Phase::Implementation);
+        let state = f.command(Command::Open {
+            key: "dispatch-conflict".into(),
+            reason: "before-implementation".into(),
+            task_id: None,
+            candidate: None,
+            retrieval_limits: None,
+            packet: json!({"dispatch_only": true}),
+        });
+        let c = state.checkpoints.last().unwrap();
+        f.command(Command::Start { checkpoint_id: c.id });
+        f.command(Command::Propose {
+            proposal: Proposal {
+                checkpoint_id: c.id,
+                spec_revision: c.spec_revision,
+                evidence_version: c.evidence_version.clone(),
+                candidate: None,
+                decision: action,
+                finding_groups: vec![],
+                summary: "Preserve the human escalation and stop paths".into(),
+            },
+        });
+        assert!(f.state().actions.is_empty());
+    }
+}
+
+fn recovery_store(f: &Fixture, kind: EntityKind, id: String, value: Value) {
+    let run: Run = f.db.load(EntityKind::Run, &f.run.0.to_string()).unwrap().unwrap().0;
+    let scope = EntityScope { project_id: Some(run.project_id.0.to_string()), run_id: Some(f.run.0.to_string()), ..Default::default() };
+    let change = if let Some((_, revision)) = f.db.load::<Value>(kind, &id).unwrap() {
+        StateChange::update(kind, id, scope, revision, &value)
+    } else { StateChange::insert(kind, id, scope, &value) }.unwrap();
+    f.db.commit_mutation(MutationInput {
+        context: &f.ctx, operation: "fixture.recovery", idempotency_key: &IdempotencyKey(Uuid::new_v4().to_string()),
+        request: &(), preconditions: vec![], result: &(), changes: vec![change],
+        event: NewEvent::from_context(&f.ctx, "fixture", EventScope { project_id: None, run_id: Some(f.run), task_id: None }, "fixture.recovery", json!({})),
+    }).unwrap();
+}
+fn recovery_fixture() -> (Fixture, Checkpoint) {
+    let f = Fixture::new();
+    f.initialize(Phase::Implementation);
+    let task = f.task();
+    let data: Value = serde_json::from_str(include_str!("../../../omp/tests/fixtures/correction-dispatch.json")).unwrap();
+    let candidate: CommitRef = serde_json::from_value(data["candidate"].clone()).unwrap();
+    let (run, _): (Run, i64) = f.db.load(EntityKind::Run, &f.run.0.to_string()).unwrap().unwrap();
+    recovery_store(&f, EntityKind::Repository, candidate.repository_id.0.to_string(), json!(Repository {
+        id: candidate.repository_id, project_id: run.project_id, name: "fixture".into(), canonical_path: "/fixture".into(),
+    }));
+    let (mut record, _): (Value, i64) = f.db.load(EntityKind::Task, &task.0.to_string()).unwrap().unwrap();
+    record["task"]["status"] = json!(TaskStatus::RevisionRequired);
+    record["task"]["submitted_commits"] = json!([candidate]);
+    recovery_store(&f, EntityKind::Task, task.0.to_string(), record);
+    f.command(Command::RecordProjection { record: json!({"version":1,"run_id":f.run,"project_id":run.project_id,"spec":{"supervision":{"max_checkpoint_seconds":600}}}) });
+    let state = f.command(Command::Open { key: "reviews".into(), reason: "reviews-complete".into(), task_id: Some(task),
+        candidate: Some(candidate.clone()), packet: json!({}), retrieval_limits: None });
+    let mut state = state;
+    let mut proposal: Proposal = serde_json::from_value(data["applied_correction"].clone()).unwrap();
+    let source = state.checkpoints.last_mut().unwrap();
+    source.id = proposal.checkpoint_id;
+    source.status = CheckpointStatus::Applied;
+    source.proposal = Some(proposal.clone());
+    let intent = ActionIntent { id: data["action_id"].as_str().unwrap().into(), applied_event: Some(EventId::new()), checkpoint_id: source.id,
+        spec_revision: 1, task_id: Some(task), task_revision: Some(1), candidate: Some(candidate.clone()), decision: proposal.clone() };
+    state.actions.push(intent);
+    recovery_store(&f, EntityKind::Supervision, f.run.0.to_string(), json!(state));
+    let mut state = f.command(Command::Open { key: "1:dispatch:fixture:2".into(), reason: "before-implementation".into(),
+        task_id: Some(task), candidate: Some(candidate), packet: data["failed_packet"].clone(), retrieval_limits: None });
+    let c = state.checkpoints.last_mut().unwrap();
+    c.id = serde_json::from_value(data["failed_dispatch"]["checkpoint_id"].clone()).unwrap();
+    c.status = CheckpointStatus::Failed;
+    c.attempts = 1;
+    c.started_at = Some(Utc::now() - chrono::Duration::minutes(11));
+    c.error = Some("finding outside checkpoint scope or grouped twice".into());
+    let failed = c.clone();
+    recovery_store(&f, EntityKind::Supervision, f.run.0.to_string(), json!(state));
+    proposal.checkpoint_id = failed.id;
+    // The exact real failure remains scope-invalid; recovery does not relax Propose.
+    assert!(f.command_as(&f.ctx, Command::Propose { proposal }).is_err());
+    (f, failed)
+}
+fn recovery_preview(f: &Fixture, c: &Checkpoint) -> RecoveryPreview {
+    f.command_as(&f.driver, Command::PreviewRecovery { id: Uuid::new_v4(), checkpoint_id: c.id, assessment_seconds: 120 })
+        .unwrap().value.recovery_previews.last().unwrap().clone()
+}
+fn recovery_answer(p: &RecoveryPreview, approve: bool) -> Command {
+    Command::ResolveRecovery { preview_id: p.id, preview_hash: p.hash.clone(), approve, human_source: "Human approved the full exact test preview".into() }
+}
+fn recovery_apply(p: &RecoveryPreview) -> Command {
+    Command::ApplyRecovery { preview_id: p.id, preview_hash: p.hash.clone() }
+}
+#[test]
+fn recovery_preserves_real_failed_scope_and_requires_exact_attached_human_approval() {
+    let (f, failed) = recovery_fixture();
+    assert!(f.command_as(&f.ctx, Command::PreviewRecovery { id: Uuid::new_v4(), checkpoint_id: failed.id, assessment_seconds: 120 }).is_err());
+    let p = recovery_preview(&f, &failed);
+    assert!(p.original_assessment_deadline < Utc::now());
+    assert_eq!(p.attempts_spent, 1);
+    assert_eq!(p.attempts_remaining, 1);
+    assert_eq!(f.state().checkpoints.last().unwrap(), &failed);
+    assert!(f.command_as(&f.ctx, recovery_apply(&p)).is_err());
+    assert!(f.command_as(&f.ctx, recovery_answer(&p, true)).is_err());
+    let stranger = SessionContext::validated(SessionId::new(), ActorId::new(), Role::Driver);
+    assert!(f.command_as(&stranger, recovery_answer(&p, true)).is_err());
+    let mut mismatch = p.clone(); mismatch.hash = "wrong".into();
+    assert!(f.command_as(&f.driver, recovery_answer(&mismatch, true)).is_err());
+    f.command_as(&f.driver, recovery_answer(&p, true)).unwrap();
+    let before = f.state();
+    let result = f.command_as(&f.ctx, recovery_apply(&p)).unwrap();
+    let state = result.value;
+    let old = state.checkpoints.iter().find(|c| c.id == failed.id).unwrap();
+    let mut expected = failed.clone(); expected.status = CheckpointStatus::Superseded;
+    assert_eq!(old, &expected);
+    assert_eq!(state.revisions, before.revisions);
+    assert_eq!(state.actions, before.actions);
+    assert_eq!(state.attempts, before.attempts);
+    assert_eq!(state.resolutions, before.resolutions);
+    assert_eq!(state.evidence, before.evidence);
+    let c = state.checkpoints.last().unwrap();
+    assert_eq!(c.supersedes, Some(failed.id));
+    assert_eq!(c.candidate, failed.candidate);
+    assert_eq!(c.task_id, failed.task_id);
+    assert_eq!(c.attempts, 1);
+    assert_eq!(c.assessment_deadline_at, Some(p.replacement_window_deadline));
+    assert_eq!(c.packet["dispatch_only"], true);
+    assert_eq!(c.packet["unresolved_groups"], json!([]));
+    assert_eq!(c.packet["applied_corrections"][0]["correction"], json!(before.actions[0].decision.decision));
+    assert!(dispatch_guard(&f.db, f.run, c.task_id).is_err(), "recovery alone authorizes no coder");
+    f.command(Command::Start { checkpoint_id: c.id });
+    assert_eq!(f.state().checkpoints.last().unwrap().attempts, 2);
+    assert!(f.command_as(&f.ctx, Command::Start { checkpoint_id: c.id }).is_err(), "no third assessment attempt");
+    f.command(Command::Propose { proposal: Proposal { checkpoint_id: c.id, spec_revision: c.spec_revision,
+        evidence_version: c.evidence_version.clone(), candidate: c.candidate.clone(), decision: Action::Continue {},
+        finding_groups: vec![], summary: "Acknowledge original correction without accepting it".into() } });
+    f.command(Command::Apply { checkpoint_id: c.id });
+    assert!(dispatch_guard(&f.db, f.run, c.task_id).is_ok());
+    let replay = f.command_as(&f.ctx, recovery_apply(&p)).unwrap();
+    assert!(replay.replayed);
+    assert_eq!(replay.event_id, result.event_id);
+    assert_eq!(replay.value.checkpoints.len(), state.checkpoints.len());
+    let (run, _): (Run, i64) = f.db.load(EntityKind::Run, &f.run.0.to_string()).unwrap().unwrap();
+    assert_eq!(run.started_at, p.run_started_at);
+    assert_eq!(run.limits, p.limits);
+}
+#[test]
+fn recovery_decline_supersession_and_expired_windows_cannot_authorize_apply() {
+    let (f, c) = recovery_fixture();
+    let p = recovery_preview(&f, &c);
+    f.command_as(&f.driver, recovery_answer(&p, false)).unwrap();
+    assert!(f.command_as(&f.ctx, recovery_apply(&p)).is_err());
+    let next = recovery_preview(&f, &c);
+    assert!(f.command_as(&f.driver, recovery_answer(&p, true)).is_err());
+    let mut state = f.state();
+    state.recovery_previews.last_mut().unwrap().replacement_window_deadline = Utc::now() - chrono::Duration::seconds(1);
+    recovery_store(&f, EntityKind::Supervision, f.run.0.to_string(), json!(state));
+    assert!(f.command_as(&f.driver, recovery_answer(&next, true)).unwrap_err().to_string().contains("window expired"));
+    assert_eq!(f.state().checkpoints.last().unwrap(), &c);
+}
+#[test]
+fn recovery_rejects_changed_evidence_even_after_approval() {
+    let (f, c) = recovery_fixture();
+    let p = recovery_preview(&f, &c);
+    f.command_as(&f.driver, recovery_answer(&p, true)).unwrap();
+    let (mut task, _): (Value, i64) = f.db.load(EntityKind::Task, &c.task_id.unwrap().0.to_string()).unwrap().unwrap();
+    task["task"]["attempts"] = json!(2);
+    recovery_store(&f, EntityKind::Task, c.task_id.unwrap().0.to_string(), task);
+    assert!(f.command_as(&f.ctx, recovery_apply(&p)).unwrap_err().to_string().contains("evidence changed"));
+    assert_eq!(f.state().checkpoints.last().unwrap(), &c);
+}
+#[test]
+fn recovery_is_narrow_and_cannot_refill_budgets_or_skip_gates() {
+    for change in ["attempts", "error", "candidate", "findings", "stop", "unknown", "live_git", "live_validation", "resolved"] {
+        let (f, c) = recovery_fixture();
+        let mut state = f.state();
+        match change {
+            "attempts" => state.checkpoints.last_mut().unwrap().attempts = 2,
+            "error" => state.checkpoints.last_mut().unwrap().error = Some("Hard deadline exhausted".into()),
+            "candidate" => state.actions[0].candidate.as_mut().unwrap().commit_id = "a".repeat(40),
+            "findings" => state.checkpoints.last_mut().unwrap().packet["unresolved_groups"][0]["finding_ids"] = json!([FindingId::new()]),
+            "stop" => state.checkpoints[0].proposal.as_mut().unwrap().decision = Action::Stop {},
+            "unknown" => state.attempts.push(ExecutionAttempt { id: Uuid::new_v4(), label: "unknown".into(), role: "coder".into(), task_id: c.task_id,
+                recovery: None, started_at: Utc::now(), deadline_at: Utc::now() + chrono::Duration::seconds(30), outcome: AttemptOutcome::Unknown, receipt: None }),
+            "live_git" => recovery_store(&f, EntityKind::GitOperation, Uuid::new_v4().to_string(), json!({"checkpoint":"prepared"})),
+            "live_validation" => { f.command(Command::RecordProjection { record: json!({"version":1,"run_id":f.run,"project_id":f.db.load::<Run>(EntityKind::Run,&f.run.0.to_string()).unwrap().unwrap().0.project_id,"validation_execution":{"outcome":"running"}}) }); },
+            "resolved" => state.resolutions.push(FindingResolution { action_id: state.actions[0].id.clone(), finding_ids: vec![], candidate: c.candidate.clone().unwrap(), evidence_ids: vec![] }),
+            _ => unreachable!(),
+        }
+        recovery_store(&f, EntityKind::Supervision, f.run.0.to_string(), json!(state));
+        assert!(f.command_as(&f.driver, Command::PreviewRecovery { id: Uuid::new_v4(), checkpoint_id: c.id, assessment_seconds: 120 }).is_err(), "must reject {change}");
+    }
+    let (f, c) = recovery_fixture();
+    assert!(f.command_as(&f.driver, Command::PreviewRecovery { id: Uuid::new_v4(), checkpoint_id: c.id, assessment_seconds: 601 }).is_err());
+}
+
+#[test]
+fn expired_assessment_windows_cannot_be_started() {
+    // A legacy checkpoint has no explicit replacement deadline; its pinned start is the whole window.
+    let (f, c) = recovery_fixture();
+    let mut expired = f.state();
+    expired.checkpoints.last_mut().unwrap().started_at = Some(Utc::now() - chrono::Duration::seconds(601));
+    recovery_store(&f, EntityKind::Supervision, f.run.0.to_string(), json!(expired));
+    let error = f
+        .command_as(&f.ctx, Command::Start { checkpoint_id: c.id })
+        .unwrap_err();
+    assert!(error.to_string().contains("expired"), "{error}");
+    assert_eq!(f.state().checkpoints.last().unwrap().attempts, 1, "no attempt is spent");
+    // The recovery preview itself remains available for an exact human decision.
+    let p = recovery_preview(&f, &c);
+    f.command_as(&f.driver, recovery_answer(&p, true)).unwrap();
+    let state = f.command_as(&f.ctx, recovery_apply(&p)).unwrap().value;
+    assert_eq!(state.checkpoints.last().unwrap().attempts, 1);
+}
+
+fn shared_plan_evidence_fixture() -> (Fixture, RegressionPlan, CheckEvidence) {
+    let (f, checkpoint) = recovery_fixture();
+    let action = f.state().actions[0].clone();
+    let mut plan = RegressionPlan {
+        id: String::new(),
+        action_id: action.id,
+        finding_ids: action.decision.finding_groups.iter().flat_map(|g| g.finding_ids.clone()).collect(),
+        source: checkpoint.candidate.unwrap(),
+        path: ".tesselate-regressions/shared.cjs".into(),
+        command: "node .tesselate-regressions/shared.cjs".into(),
+        content: "process.exit(1);\n".into(),
+        payload_hash: String::new(),
+    };
+    plan.payload_hash = format!("{:x}", Sha256::digest(plan.content.as_bytes()));
+    plan.id = digest(&(&plan.action_id, &plan.source, &plan.command, &plan.path, &plan.payload_hash)).unwrap();
+    f.command(Command::RegisterRegression { plan: plan.clone() });
+    let now = Utc::now();
+    let evidence = CheckEvidence {
+        id: "shared-plan-before".into(),
+        candidate: plan.source.clone(),
+        spec_revision: 1,
+        regression_plan: Some(plan.id.clone()),
+        purpose: CheckPurpose::RegressionBefore,
+        finding_ids: plan.finding_ids.clone(),
+        command: plan.command.clone(),
+        worktree: "/fixture/probe".into(),
+        dirty: false,
+        started_at: now,
+        finished_at: now,
+        exit_code: 1,
+        log: "/fixture/probe.log".into(),
+    };
+    (f, plan, evidence)
+}
+
+#[test]
+fn shared_plan_evidence_requires_entire_plan_coverage() {
+    let (f, plan, evidence) = shared_plan_evidence_fixture();
+    assert_eq!(plan.finding_ids.len(), 2);
+    let mut partial = evidence.clone();
+    partial.finding_ids.truncate(1);
+    let before = f.state();
+    let error = f.command_as(&f.ctx, Command::Evidence { evidence: partial }).unwrap_err().to_string();
+    assert!(error.contains("regression-plan coverage mismatch"), "{error}");
+    for id in &plan.finding_ids {
+        assert!(error.contains(&id.0.to_string()), "expected IDs must be diagnostic: {error}");
+    }
+    assert_eq!(f.state(), before, "rejected evidence does not mutate history");
+    let state = f.command(Command::Evidence { evidence: evidence.clone() });
+    assert_eq!(state.evidence, vec![evidence]);
+    assert!(state.resolutions.is_empty(), "full-plan evidence alone resolves no finding");
+}
+
+#[test]
+fn validation_evidence_errors_identify_the_rejected_condition() {
+    for (change, expected) in [
+        ("revision", "stale validation evidence specification revision"),
+        ("plan", "unknown validation evidence regression plan"),
+        ("command", "command differs from regression plan"),
+        ("purpose", "cannot replace full validation"),
+        ("dirty", "dirty validation evidence worktree"),
+        ("time", "finished before it started"),
+        ("log", "requires log and worktree paths"),
+        ("worktree", "requires log and worktree paths"),
+        ("duplicate", "duplicate validation evidence ID"),
+        ("verification", "command differs from approved verification"),
+    ] {
+        let (f, _, mut evidence) = shared_plan_evidence_fixture();
+        match change {
+            "revision" => evidence.spec_revision += 1,
+            "plan" => evidence.regression_plan = Some("unknown-plan".into()),
+            "command" => evidence.command = "node another.cjs".into(),
+            "purpose" => evidence.purpose = CheckPurpose::Validation,
+            "dirty" => evidence.dirty = true,
+            "time" => evidence.finished_at = evidence.started_at - chrono::Duration::seconds(1),
+            "log" => evidence.log.clear(),
+            "worktree" => evidence.worktree.clear(),
+            "duplicate" => { f.command(Command::Evidence { evidence: evidence.clone() }); }
+            "verification" => evidence.regression_plan = None,
+            _ => unreachable!(),
+        }
+        let before = f.state();
+        let error = f.command_as(&f.ctx, Command::Evidence { evidence }).unwrap_err().to_string();
+        assert!(error.contains(expected), "{change}: {error}");
+        assert_eq!(f.state(), before, "{change}: rejection must be atomic");
+    }
+}
+
+#[test]
+fn shared_plan_registration_cannot_change_payload_or_claim_unknown_findings() {
+    let (f, plan, _) = shared_plan_evidence_fixture();
+    let before = f.state();
+    let mut changed = plan.clone();
+    changed.content.push_str("// changed\n");
+    assert!(f.command_as(&f.ctx, Command::RegisterRegression { plan: changed }).unwrap_err()
+        .to_string().contains("immutable regression plan identity conflict"));
+    let mut unknown = plan;
+    unknown.finding_ids.push(FindingId::new());
+    unknown.path = ".tesselate-regressions/unknown.cjs".into();
+    unknown.command = format!("node {}", unknown.path);
+    unknown.id = digest(&(&unknown.action_id, &unknown.source, &unknown.command, &unknown.path, &unknown.payload_hash)).unwrap();
+    assert!(f.command_as(&f.ctx, Command::RegisterRegression { plan: unknown }).is_err());
+    assert_eq!(f.state(), before);
+}
+
+fn driver_repair(reason: &str) -> DriverRepair {
+    DriverRepair { reason: reason.into(), supersede_checkpoints: vec![], retry_checkpoints: vec![], import_probes: vec![], retry_probes: vec![] }
+}
+
+#[test]
+fn attached_driver_can_release_arbitrary_operational_stops_without_an_extra_preview() {
+    let f = Fixture::new(); f.initialize(Phase::Implementation);
+    let c = f.checkpoint(Action::Stop {});
+    f.command(Command::Apply { checkpoint_id: c.id });
+    let run: Run = f.db.load(EntityKind::Run, &f.run.0.to_string()).unwrap().unwrap().0;
+    f.command(Command::RecordProjection { record: json!({"version":1,"run_id":f.run,"project_id":run.project_id,"phase":"coding","workers":{}}) });
+    let before = f.state();
+    let repair = DriverRepair { supersede_checkpoints: vec![c.id], ..driver_repair("Resume after an operational failure; no error-string allowlist") };
+    for role in [Role::Supervisor, Role::Coder, Role::Reviewer, Role::Cli] {
+        let ctx = SessionContext::validated(SessionId::new(), ActorId::new(), role);
+        assert!(matches!(f.command_as(&ctx, Command::DriverRepair { repair: repair.clone() }), Err(CoreError::Forbidden)));
+    }
+    let stale = SessionContext::validated(SessionId::new(), f.driver.actor_id(), Role::Driver);
+    assert!(matches!(f.command_as(&stale, Command::DriverRepair { repair: repair.clone() }), Err(CoreError::Forbidden)));
+    let state = f.command_as(&f.driver, Command::DriverRepair { repair }).unwrap().value;
+    assert_eq!(state.checkpoints.last().unwrap().status, CheckpointStatus::Superseded);
+    assert_eq!(state.checkpoints.last().unwrap().proposal, c.proposal);
+    assert_eq!(state.actions, before.actions);
+    assert_eq!(state.revisions, before.revisions);
+    assert_eq!(state.driver_repairs.last().unwrap().actor, f.driver.actor_id());
+    assert_eq!(f.db.load::<Run>(EntityKind::Run, &f.run.0.to_string()).unwrap().unwrap().0, run);
+}
+
+#[test]
+fn driver_checkpoint_retry_preserves_history_and_spent_attempts() {
+    let (f, c) = recovery_fixture();
+    let mut historical = f.state();
+    historical.checkpoints.last_mut().unwrap().error = Some("any operational error, not a known special case".into());
+    recovery_store(&f, EntityKind::Supervision, f.run.0.to_string(), json!(historical));
+    let repair = DriverRepair { retry_checkpoints: vec![c.id], ..driver_repair("Retry the remaining assessment attempt") };
+    let state = f.command_as(&f.driver, Command::DriverRepair { repair }).unwrap().value;
+    let next = state.checkpoints.last().unwrap();
+    assert_eq!(next.supersedes, Some(c.id)); assert_eq!(next.attempts, 1);
+    assert!(next.assessment_deadline_at.unwrap() <= Utc::now() + chrono::Duration::seconds(600));
+    let retry = f.command_as(&f.ctx, Command::Start { checkpoint_id: next.id }).unwrap().value;
+    assert_eq!(retry.checkpoints.last().unwrap().attempts, 2);
+    let exhausted = DriverRepair { retry_checkpoints: vec![next.id], ..driver_repair("Cannot grant a third attempt") };
+    assert!(f.command_as(&f.driver, Command::DriverRepair { repair: exhausted }).is_err());
+    let old = state.checkpoints.iter().find(|p| p.id == c.id).unwrap();
+    assert_eq!(old.packet, c.packet); assert_eq!(old.attempts, 1);
+}
+
+struct DriverProbeFixture {
+    f: Fixture,
+    root: std::path::PathBuf,
+    repair: DriverRepair,
+    original: Value,
+}
+impl Drop for DriverProbeFixture {
+    fn drop(&mut self) { let _ = std::fs::remove_dir_all(self.root.parent().unwrap()); }
+}
+fn driver_probe_fixture() -> DriverProbeFixture {
+    let (f, plan, _) = shared_plan_evidence_fixture();
+    let action = f.state().actions[0].clone();
+    let task = action.task_id.unwrap();
+    let mut ids = action.decision.finding_groups[0].finding_ids.clone(); ids.sort_by_key(|id| id.0);
+    let probe_id = format!("probe:{}", digest(&json!(["regression_before",task,action.candidate.as_ref().unwrap().commit_id,1,action.id,ids,plan.id])).unwrap());
+    let root = std::env::temp_dir().join(format!("tesselate-driver-probe-{}", Uuid::new_v4())).join(f.run.0.to_string());
+    std::fs::create_dir_all(&root).unwrap();
+    let id = Uuid::new_v4();
+    let log = root.join(format!("probe-regression_before-{id}.log"));
+    std::fs::write(&log, "expected pre-fix assertion failure\n").unwrap();
+    let request_path = format!("{}.request.json",log.display()); let receipt_path = format!("{}.receipt.json",log.display());
+    let started = Utc::now() - chrono::Duration::seconds(2); let finished = Utc::now(); let deadline = Utc::now() + chrono::Duration::seconds(60);
+    let cwd = root.join(format!("probe-{}", &probe_id[6..30]));
+    let receipt = json!({"id":id,"finished_at":finished,"code":1,"signal":null,"timed_out":false,"cancelled":false,"launched":true,
+        "log_hash":format!("{:x}",Sha256::digest(std::fs::read(&log).unwrap()))});
+    let request = json!({"binary":"/bin/sh","args":["-c",plan.command],"cwd":cwd,"prompt":null,"id":id,"deadline":deadline,"receipt":receipt_path,"log":log});
+    std::fs::write(&receipt_path,serde_json::to_vec(&receipt).unwrap()).unwrap();
+    std::fs::write(&request_path,serde_json::to_vec(&request).unwrap()).unwrap();
+    let probe = json!({"validation_attempts":1,"validation_started_at":started,"validation_finished_at":finished,"validation_log":log,"validation_failed":"Validation failed (1)",
+        "validation_execution":{"id":id,"sha":action.candidate.as_ref().unwrap().commit_id,"command":plan.command,"cwd":cwd,"deadline":deadline,"started_at":started,"log":log,
+            "receipt":receipt_path,"request":request_path,"spawn_requested":true,"outcome":"failed","terminal":receipt}});
+    let run: Run = f.db.load(EntityKind::Run,&f.run.0.to_string()).unwrap().unwrap().0;
+    let original = json!({"version":1,"run_id":f.run,"project_id":run.project_id,"repository_id":plan.source.repository_id,"phase":"coding","workers":{},"integration_dir":root.join("integration"),
+        "graph":{"lanes":{"fixture":{"task_id":task,"last_head":plan.source.commit_id}}},"probes":{probe_id.clone():probe}});
+    f.command(Command::RecordProjection { record: original.clone() });
+    let repair = DriverRepair { import_probes:vec![ProbeImport {probe_id,plan_id:plan.id,purpose:CheckPurpose::RegressionBefore}],..driver_repair("Adopt a retained controller receipt with complete plan coverage") };
+    DriverProbeFixture { f, root, repair, original }
+}
+
+#[test]
+fn driver_can_import_verified_probe_with_full_coverage_without_rewriting_old_execution() {
+    let fixture = driver_probe_fixture(); let f = &fixture.f;
+    let before = f.state();
+    let state = f.command_as(&f.driver, Command::DriverRepair { repair:fixture.repair.clone() }).unwrap().value;
+    assert_eq!(state.evidence.len(),1); assert_eq!(state.evidence[0].finding_ids.len(),2);
+    assert_eq!(state.evidence[0].exit_code,1); assert!(state.resolutions.is_empty());
+    assert_eq!(state.checkpoints,before.checkpoints); assert_eq!(state.attempts,before.attempts);
+    let record: ControllerRecord = f.db.load(EntityKind::ControllerRecord,&f.run.0.to_string()).unwrap().unwrap().0;
+    assert_eq!(record.record,fixture.original);
+    let provenance = &state.driver_repairs[0].imported_probes[0];
+    assert_eq!(provenance.probe_id,fixture.repair.import_probes[0].probe_id);
+    assert_eq!(provenance.evidence_id,state.evidence[0].id);
+}
+
+#[test]
+fn driver_probe_import_rejects_tampering_and_wrong_scope_atomically() {
+    for change in ["log","receipt","request","candidate","plan","live","unknown"] {
+        let fixture = driver_probe_fixture(); let f = &fixture.f; let mut record = fixture.original.clone(); let mut repair = fixture.repair.clone();
+        let id = repair.import_probes[0].probe_id.clone(); let e = &record["probes"][&id]["validation_execution"];
+        match change {
+            "log" => std::fs::write(e["log"].as_str().unwrap(),"changed log").unwrap(),
+            "receipt" => std::fs::write(e["receipt"].as_str().unwrap(),"{}").unwrap(),
+            "request" => std::fs::write(e["request"].as_str().unwrap(),"{}").unwrap(),
+            "candidate" => record["probes"][&id]["validation_execution"]["sha"] = json!("b".repeat(40)),
+            "plan" => repair.import_probes[0].plan_id = "unknown".into(),
+            "live" => record["probes"][&id]["validation_execution"]["terminal"] = Value::Null,
+            "unknown" => record["workers"] = json!({"worker":{"finished":false}}),
+            _ => unreachable!(),
+        }
+        f.command(Command::RecordProjection { record });
+        let before = f.state();
+        assert!(f.command_as(&f.driver, Command::DriverRepair { repair }).is_err(),"{change}");
+        assert_eq!(f.state(),before,"{change}: rejected repair must be atomic");
+    }
+}
+
+#[test]
+fn driver_probe_retry_archives_execution_without_resetting_retry_accounting() {
+    let fixture = driver_probe_fixture(); let f = &fixture.f;
+    let id = fixture.repair.import_probes[0].probe_id.clone();
+    let repair = DriverRepair {retry_probes:vec![id.clone()],..driver_repair("Authorize one retained probe retry")};
+    f.command_as(&f.driver,Command::DriverRepair {repair}).unwrap();
+    let record: ControllerRecord = f.db.load(EntityKind::ControllerRecord,&f.run.0.to_string()).unwrap().unwrap().0;
+    let probe = &record.record["probes"][&id];
+    assert_eq!(probe["validation_attempts"],1);assert!(probe.get("validation_execution").is_none());
+    assert_eq!(probe["validation_history"][0],fixture.original["probes"][&id]["validation_execution"]);
+}
+
+#[test]
+fn driver_repairs_do_not_answer_human_questions_or_overlap_unknown_attempts() {
+    let f = Fixture::new(); f.initialize(Phase::Implementation);
+    let c = f.checkpoint(Action::Escalate { question: Question { question:"A product decision".into(),choices:vec!["keep".into(),"change".into()],
+        recommendation:"keep".into(),rationale:"The person owns it".into(),blocked:"implementation".into() } });
+    let run: Run = f.db.load(EntityKind::Run,&f.run.0.to_string()).unwrap().unwrap().0;
+    f.command(Command::RecordProjection {record:json!({"version":1,"run_id":f.run,"project_id":run.project_id,"phase":"coding","workers":{}})});
+    let before = f.state();
+    assert!(f.command_as(&f.driver,Command::DriverRepair {repair:DriverRepair {supersede_checkpoints:vec![c.id],..driver_repair("Cannot substitute for the person's answer")}}).is_err());
+    assert_eq!(f.state(),before);
+    let mut pending = before;
+    pending.attempts.push(ExecutionAttempt {id:Uuid::new_v4(),label:"unknown".into(),role:"coder".into(),task_id:None,recovery:None,
+        started_at:Utc::now(),deadline_at:Utc::now()+chrono::Duration::minutes(1),outcome:AttemptOutcome::Unknown,receipt:None});
+    recovery_store(&f,EntityKind::Supervision,f.run.0.to_string(),json!(pending));
+    let error = f.command_as(&f.driver,Command::DriverRepair {repair:DriverRepair {retry_checkpoints:vec![c.id],..driver_repair("Cannot overlap unknown work")}}).unwrap_err();
+    assert!(error.to_string().contains("live or ambiguous"),"{error}");
+}
+
+#[test]
+fn driver_can_request_fresh_stop_assessment_without_erasing_history_or_refilling_attempts() {
+    let f = Fixture::new(); f.initialize(Phase::Implementation);
+    let stopped = f.checkpoint(Action::Stop {});
+    f.command(Command::Apply {checkpoint_id:stopped.id});
+    let run: Run = f.db.load(EntityKind::Run,&f.run.0.to_string()).unwrap().unwrap().0;
+    f.command(Command::RecordProjection {record:json!({"version":1,"run_id":f.run,"project_id":run.project_id,"phase":"integrating","workers":{},"spec":{"supervision":{"max_checkpoint_seconds":600}}})});
+    let before=f.state().checkpoints.last().unwrap().clone();
+    let repair=DriverRepair {retry_checkpoints:vec![stopped.id],..driver_repair("Reassess with current recorded evidence")};
+    let state=f.command_as(&f.driver,Command::DriverRepair {repair}).unwrap().value;
+    let next=state.checkpoints.last().unwrap();
+    assert_eq!(next.supersedes,Some(before.id));assert_eq!(next.attempts,before.attempts);assert!(next.proposal.is_none());
+    let deadline=next.assessment_deadline_at;
+    assert!(f.command_as(&f.driver,Command::RefreshCheckpoint {checkpoint_id:next.id,packet:json!({})}).is_err());
+    assert!(f.command_as(&f.ctx,Command::RefreshCheckpoint {checkpoint_id:before.id,packet:json!({})}).is_err());
+    let state=f.command(Command::RefreshCheckpoint {checkpoint_id:next.id,packet:json!({"reviews":[{"passed":true}]})});
+    assert_eq!(state.checkpoints.last().unwrap().assessment_deadline_at,deadline);
+    let mut historical=before.clone();historical.status=CheckpointStatus::Superseded;
+    assert_eq!(state.checkpoints.iter().find(|c|c.id==before.id).unwrap(),&historical);
+    let state=f.command(Command::Start {checkpoint_id:next.id});
+    assert_eq!(state.checkpoints.last().unwrap().attempts,2);
+    assert!(f.command_as(&f.ctx,Command::RefreshCheckpoint {checkpoint_id:next.id,packet:json!({})}).is_err());
+}

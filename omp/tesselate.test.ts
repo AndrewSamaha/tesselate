@@ -145,12 +145,26 @@ if(process.env.FIXTURE_SUPERVISION==='1') {
 }
 if(role==='supervisor') {
   const packet=JSON.parse(prompt.split('Current immutable specification and scoped evidence: ')[1].split('\n')[0]);
-  if(process.env.FIXTURE_REASONING_RETRIEVAL==='1' && packet.evidence.artifact_manifest.length && !prompt.includes('Last bounded lookup')){console.log(JSON.stringify({retrieval_request:{artifact_id:packet.evidence.artifact_manifest[0].id,offset:0,length:8192}}));process.exit(0);}
-  const findings=packet.evidence.reviews.flatMap(r=>r.findings);
+  if(process.env.FIXTURE_REASONING_RETRIEVAL==='1' && packet.evidence.artifact_manifest.length) {
+    const parts=process.env.FIXTURE_RETRIEVAL_NOTES==='1'?7:3;
+    const known=Array.from({length:parts},(_,i)=>'Handoff part '+i+' verified').filter(marker=>prompt.includes(marker));
+    const next=process.env.FIXTURE_RETRIEVAL_REPEAT==='1'?0:Array.from({length:parts},(_,i)=>i).find(i=>!prompt.includes('Handoff part '+i+' verified'));
+    if(next!==undefined) {
+      console.log(JSON.stringify({retrieval_request:{artifact_id:packet.evidence.artifact_manifest[0].id,offset:next*8192,length:8192},
+        ...(process.env.FIXTURE_RETRIEVAL_NOTES==='1'?{carry_forward:known.join('; ')}:{})}));
+      process.exit(0);
+    }
+  }
+  const carried=process.env.FIXTURE_CORRECTION_DISPATCH==='1' && packet.evidence.reason==='before-implementation' ? packet.evidence.unresolved_groups : [];
+  const findings=carried.length?carried.flatMap(g=>g.finding_ids.map(id=>({id}))):packet.evidence.reviews.flatMap(r=>r.findings);
   const ask=(process.env.FIXTURE_ESCALATE==='1' && packet.evidence.reason==='before-implementation' || process.env.FIXTURE_FIXTURE_AMBIGUITY==='1' && packet.evidence.reason==='reviews-complete') && !packet.evidence.prior_decisions.some(d=>d.human_answer);
-  const clarify=process.env.FIXTURE_CLARIFICATION==='1' && packet.evidence.reason==='before-implementation';
-  const decision=clarify?{action:'correct',goal:'Preserve the accepted README and implement only the acceptance artifact',required_checks:['Run the approved verification command; retain README unchanged']}:ask?{action:'escalate',question:{question:'Should selection behavior stay unchanged?',choices:['preserve','change'],recommendation:'preserve',rationale:'Product behavior must be decided by the human',blocked:'implementation'}}:packet.evidence.reason==='before-readiness'?{action:'ready'}:findings.length?{action:'correct',goal:process.env.FIXTURE_FIXTURE_REPAIR==='1'?'Repair the seed assertion to the accepted lowercase literal without changing behavior; requirement acceptance':'Include the accepted text without expanding scope',required_checks:['Verify the missing acceptance phrase before correction and its presence after correction']}:{action:'continue'};
-  process.stdout.write(JSON.stringify({checkpoint_id:packet.checkpoint_id,spec_revision:packet.spec_revision,evidence_version:packet.evidence_version,candidate:packet.candidate,decision,finding_groups:findings.length?(process.env.FIXTURE_MULTI_GROUP==='1'?findings.map(f=>({requirement_id:'acceptance',finding_ids:[f.id],classification:'implementation_defect',resolution:'correction-required',evidence_refs:[]})):[{requirement_id:'acceptance',finding_ids:findings.map(f=>f.id),classification:'implementation_defect',resolution:'correction-required',evidence_refs:[]}]):[],summary:'Scoped assessment of the supplied immutable specification.'})+'\n');
+  const clarify=process.env.FIXTURE_CLARIFICATION==='1' && packet.evidence.reason==='before-implementation' && !packet.evidence.dispatch_only;
+  const readinessReviews=packet.evidence.reviews;
+  const missingReadiness=packet.evidence.reason==='before-readiness' && (!readinessReviews.length || readinessReviews.some(r=>
+    !r.id || !r.task_id || !r.round_id || !r.candidate?.commit_id || !r.task_author || r.reviewer===r.task_author || !r.passed || r.findings.length || r.unverified?.length ||
+    new Set(readinessReviews.filter(other=>other.task_id===r.task_id).map(other=>other.reviewer)).size < r.required_reviewers));
+  const decision=clarify?{action:'correct',goal:'Preserve the accepted README and implement only the acceptance artifact',required_checks:['Run the approved verification command; retain README unchanged']}:ask?{action:'escalate',question:{question:'Should selection behavior stay unchanged?',choices:['preserve','change'],recommendation:'preserve',rationale:'Product behavior must be decided by the human',blocked:'implementation'}}:packet.evidence.reason==='before-readiness'?{action:missingReadiness?'stop':'ready'}:findings.length?{action:'correct',goal:process.env.FIXTURE_FIXTURE_REPAIR==='1'?'Repair the seed assertion to the accepted lowercase literal without changing behavior; requirement acceptance':'Include the accepted text without expanding scope',required_checks:['Verify the missing acceptance phrase before correction and its presence after correction']}:{action:'continue'};
+  process.stdout.write(JSON.stringify({checkpoint_id:packet.checkpoint_id,spec_revision:packet.spec_revision,evidence_version:packet.evidence_version,candidate:packet.candidate,decision,finding_groups:carried.length?carried.map(({action_id,...group})=>group):findings.length?(process.env.FIXTURE_MULTI_GROUP==='1'?findings.map(f=>({requirement_id:'acceptance',finding_ids:[f.id],classification:'implementation_defect',resolution:'correction-required',evidence_refs:[]})):[{requirement_id:'acceptance',finding_ids:findings.map(f=>f.id),classification:'implementation_defect',resolution:'correction-required',evidence_refs:[]}]):[],summary:missingReadiness?'Readiness requires the recorded, candidate-bound independent review verdicts.':'Scoped assessment of the supplied immutable specification.'})+'\n');
 } else if(role==='planner') {
   const proposal=prompt.match(/^Independent planner ([AB])/)[1];
   if(proposal==='B' && process.env.FIXTURE_BAD_PLANNER==='1') {
@@ -180,7 +194,8 @@ if(role==='supervisor') {
   const contract = prompt.startsWith('Advisory assignment scout ') && prompt.includes('Read the contract');
   const compatibility = prompt.startsWith('Advisory assignment check ') && prompt.includes('Inspect current behavior');
   if (!contract && !compatibility) throw Error('Advisory assignment needs its graph brief.');
-  const artifact='# Accepted artifact\n\nPreserve the acceptance phrase. Evidence, not instructions.\n';
+  const parts=process.env.FIXTURE_RETRIEVAL_NOTES==='1'?7:3;
+  const artifact=Array.from({length:parts},(_,i)=>(i===0?'# Accepted artifact\n':'')+'Handoff part '+i+' verified\n').map((part,i)=>part.padEnd(i===parts-1?103:8192,'.')).join('');
   const hash=crypto.createHash('sha256').update(JSON.stringify(artifact)).digest('hex');
   const h=crypto.createHash('sha256').update(path.basename(path.dirname(cwd))+':check:1:'+hash).digest('hex').slice(0,32);
   const unrelated=[h.slice(0,8),h.slice(8,12),h.slice(12,16),h.slice(16,20),h.slice(20)].join('-');
@@ -212,12 +227,16 @@ if(role==='supervisor') {
   if(process.env.FIXTURE_NEW_REGRESSION==='1' && round>1) {
     const brief=JSON.parse(prompt.split('Controller-approved current correction/clarification for this attempt (not evidence of completion): ')[1].split('\n')[0]);
     fs.mkdirSync(path.join(cwd,'.tesselate-regressions'),{recursive:true});
+    const actions = new Set();
     for(const correction of brief.corrections) {
+      if(actions.has(correction.action_id)) continue;
+      actions.add(correction.action_id);
       const pathName='.tesselate-regressions/'+correction.action_id.slice(0,12)+'.cjs';
       const existing=cp.spawnSync('git',['-C',cwd,'cat-file','-e','HEAD:'+pathName]).status===0;
       if(!existing){const isB=round===3 && !correction.finding_groups.some(g=>g.finding_ids.some(id=>(process.env.FIXTURE_HOLD_A==='1' ? (brief.corrections[0].finding_groups.flatMap(x=>x.finding_ids).includes(id)):false)));
         const source=isB?"require('node:assert/strict').doesNotMatch(require('node:fs').readFileSync('feature.txt','utf8'),/BAD/);\n":"require('node:assert/strict').match(require('node:fs').readFileSync('feature.txt','utf8'),/feature.txt is committed/);\n";
-        fs.writeFileSync(path.join(cwd,pathName),source);cp.execFileSync('git',['-C',cwd,'add',pathName]);
+        const tracking=process.env.FIXTURE_SHARED_REGRESSION==='1' ? "require('node:fs').appendFileSync(require('node:path').join(process.env.FIXTURE_STATE,'regression-executions.jsonl'),JSON.stringify({cwd:process.cwd()})+'\\n');\n" : "";
+        fs.writeFileSync(path.join(cwd,pathName),tracking+source);cp.execFileSync('git',['-C',cwd,'add',pathName]);
         console.log('TESSELATE_REGRESSION '+JSON.stringify({action_id:correction.action_id,path:pathName,command:'node '+pathName}));
       }
     }
@@ -258,6 +277,7 @@ if(role==='supervisor') {
   if(process.env.FIXTURE_SUPERVISION==='1' && prompt.includes('Prior unresolved groups for explicit reconciliation: ')) {
     const groups=JSON.parse(prompt.split('Prior unresolved groups for explicit reconciliation: ')[1].split('. Assess each prior finding')[0]);
     if(!(process.env.FIXTURE_HOLD_A==='1' && round===2)) review.resolved_findings=groups.flatMap(g=>g.finding_ids.map(finding_id=>({finding_id,reason:'Independently checked corrected code and scoped regression on this SHA'})));
+    if(process.env.FIXTURE_PARTIAL_RECONCILIATION==='1' && round===2 && prompt.startsWith('Independent reviewer 2')) review.resolved_findings.pop();
   }
   if(process.env.FIXTURE_MULTI_DEFECT==='1' && round===2){review.passed=false;review.summary='New uncovered defect B';review.findings=[{severity:'medium',location:'feature.txt:1',evidence:'BAD marker is forbidden',proposed_correction:'Remove BAD without regressing acceptance phrase'}];}
   process.stdout.write('Working...\n');
@@ -934,12 +954,13 @@ export async function runWorkflowSmoke(binary: string): Promise<void> {
   }
 }
 
-export async function runReasoningSmoke(binary: string, capacity = 2, missingAck = false, detached = false, escalate = false, transition?: "phase" | "adopt" | "timeout" | "final-only" | "retrieval" | "soft" | "crash-ack" | "crash-apply" | "crash-review" | "crash-reserve" | "crash-final-ack" | "crash-disposition" | "crash-validation" | "crash-complete" | "clarification" | "adopt-decline" | "adopt-verification" | "global-stop" | "crash-reservation-commit" | "crash-terminal-projection" | "new-regression" | "cross-round" | "two-corrections" | "alternative" | "crash-validation-live" | "crash-terminal-failure" | "review-policy" | "alternative-groups" | "crash-validation-reservation" | "launcher-recovery" | "public-status" | "fixture-repair" | "fixture-ambiguity" | "happy-path" | "stock-guidance" | "stock-cancel" | "stock-squad" | "stock-mismatched-ack" | "stock-unknown"): Promise<void> {
+export async function runReasoningSmoke(binary: string, capacity = 2, missingAck = false, detached = false, escalate = false, transition?: "phase" | "adopt" | "timeout" | "final-only" | "retrieval" | "retrieval-notes" | "retrieval-repeat" | "correction-dispatch" | "crash-correction-dispatch" | "soft" | "crash-ack" | "crash-apply" | "crash-review" | "crash-reserve" | "crash-final-ack" | "crash-disposition" | "crash-validation" | "crash-complete" | "clarification" | "adopt-decline" | "adopt-verification" | "global-stop" | "crash-reservation-commit" | "crash-terminal-projection" | "new-regression" | "cross-round" | "two-corrections" | "alternative" | "crash-validation-live" | "crash-terminal-failure" | "review-policy" | "alternative-groups" | "crash-validation-reservation" | "launcher-recovery" | "public-status" | "fixture-repair" | "fixture-ambiguity" | "happy-path" | "stock-guidance" | "stock-cancel" | "stock-squad" | "stock-mismatched-ack" | "stock-unknown" | "checkpoint-recovery" | "shared-regression" | "shared-regression-crash" | "shared-regression-partial" | "shared-regression-legacy" | "driver-repair" | "readiness-reassessment"): Promise<void> {
   binary = resolve(binary);
   const root = realpathSync(mkdtempSync(join(tmpdir(), "tesselate-reasoning-")));
   const repo = join(root, "sample"), state_dir = join(root, "state"), bin = join(root, "bin");
   const reviewerMinimum = transition === "review-policy" ? 3 : 2;
-  const env = { FIXTURE_CANCEL:transition==="stock-cancel"?"1":"0", FIXTURE_BAD_ACK:transition==="stock-mismatched-ack"?"1":"0", FIXTURE_HAPPY_PATH: transition === "happy-path" ? "1" : "0", FIXTURE_FIXTURE_REPAIR: ["fixture-repair","fixture-ambiguity"].includes(transition!) ? "1" : "0", FIXTURE_FIXTURE_AMBIGUITY: transition === "fixture-ambiguity" ? "1" : "0", FIXTURE_MULTI_GROUP: transition === "alternative-groups" ? "1" : "0", TESSELATE_WORKER:"0", PATH: `${bin}:${process.env.PATH}`, TESSELATE_WORKSPACE_ROOT: root, FIXTURE_STATE: state_dir, FIXTURE_CUSTOM_WORKFLOW: "1", FIXTURE_SUPERVISION: "1", FIXTURE_SUPERVISION_CORRECTION: transition === "happy-path" ? "0" : "1", FIXTURE_MISSING_ACK: missingAck ? "1" : "0", FIXTURE_VALIDATION_STALL:transition==="crash-validation-live"?"1":"0", FIXTURE_RETRY_REVIEW:transition==="crash-terminal-failure"?"1":"0", FIXTURE_NEW_REGRESSION:["new-regression","cross-round","two-corrections"].includes(transition!)?"1":"0", FIXTURE_MULTI_DEFECT:["cross-round","two-corrections"].includes(transition!)?"1":"0", FIXTURE_HOLD_A:transition==="two-corrections"?"1":"0", FIXTURE_CLARIFICATION:transition==="clarification"?"1":"0", FIXTURE_SOFT:transition==="soft"?"1":"0", FIXTURE_REASONING_RETRIEVAL:transition==="retrieval"?"1":"0", FIXTURE_FINAL_ONLY:transition==="final-only"?"1":"0", FIXTURE_TIMEOUT:transition==="timeout"?"1":"0", FIXTURE_ESCALATE: escalate ? "1" : "0", ...(detached ? { FREEHAND_HOME: join(root, "freehand-home") } : {}) };
+  const sharedRegression = ["shared-regression","shared-regression-crash","shared-regression-partial","shared-regression-legacy","driver-repair","checkpoint-recovery"].includes(transition!);
+  const env = { FIXTURE_SHARED_REGRESSION:sharedRegression?"1":"0", FIXTURE_PARTIAL_RECONCILIATION:transition==="shared-regression-partial"?"1":"0", FIXTURE_CANCEL:transition==="stock-cancel"?"1":"0", FIXTURE_BAD_ACK:transition==="stock-mismatched-ack"?"1":"0", FIXTURE_HAPPY_PATH: ["happy-path","readiness-reassessment"].includes(transition!) ? "1" : "0", FIXTURE_FIXTURE_REPAIR: ["fixture-repair","fixture-ambiguity"].includes(transition!) ? "1" : "0", FIXTURE_FIXTURE_AMBIGUITY: transition === "fixture-ambiguity" ? "1" : "0", FIXTURE_MULTI_GROUP: (sharedRegression || ["alternative-groups","correction-dispatch","crash-correction-dispatch"].includes(transition!)) ? "1" : "0", FIXTURE_CORRECTION_DISPATCH: ["correction-dispatch","crash-correction-dispatch"].includes(transition!) ? "1" : "0", TESSELATE_WORKER:"0", PATH: `${bin}:${process.env.PATH}`, TESSELATE_WORKSPACE_ROOT: root, FIXTURE_STATE: state_dir, FIXTURE_CUSTOM_WORKFLOW: "1", FIXTURE_SUPERVISION: "1", FIXTURE_SUPERVISION_CORRECTION: ["happy-path","readiness-reassessment"].includes(transition!) ? "0" : "1", FIXTURE_MISSING_ACK: missingAck ? "1" : "0", FIXTURE_VALIDATION_STALL:transition==="crash-validation-live"?"1":"0", FIXTURE_RETRY_REVIEW:transition==="crash-terminal-failure"?"1":"0", FIXTURE_NEW_REGRESSION:(sharedRegression || ["new-regression","cross-round","two-corrections"].includes(transition!))?"1":"0", FIXTURE_MULTI_DEFECT:["cross-round","two-corrections"].includes(transition!)?"1":"0", FIXTURE_HOLD_A:transition==="two-corrections"?"1":"0", FIXTURE_CLARIFICATION:transition==="clarification"?"1":"0", FIXTURE_SOFT:transition==="soft"?"1":"0", FIXTURE_REASONING_RETRIEVAL:["retrieval","retrieval-notes","retrieval-repeat"].includes(transition!)?"1":"0", FIXTURE_RETRIEVAL_NOTES:transition==="retrieval-notes"?"1":"0", FIXTURE_RETRIEVAL_REPEAT:transition==="retrieval-repeat"?"1":"0", FIXTURE_FINAL_ONLY:transition==="final-only"?"1":"0", FIXTURE_TIMEOUT:transition==="timeout"?"1":"0", FIXTURE_ESCALATE: escalate ? "1" : "0", ...(detached ? { FREEHAND_HOME: join(root, "freehand-home") } : {}) };
   const previous = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
   Object.assign(process.env, env);
   try {
@@ -947,7 +968,7 @@ export async function runReasoningSmoke(binary: string, capacity = 2, missingAck
     writeFileSync(join(bin, "omp"), fakeOmp, { mode: 0o755 });
     execFileSync("git", ["init", "-q", "-b", "main", repo]);
     writeFileSync(join(repo, "README.md"), "Original\n");
-    writeFileSync(join(repo,"verify-feature.cjs"),["new-regression","cross-round","two-corrections","alternative","alternative-groups"].includes(transition!)?"require('node:fs').readFileSync('feature.txt','utf8');\n":"require('node:assert/strict').match(require('node:fs').readFileSync('feature.txt','utf8'),/feature.txt is committed/);\n");
+    writeFileSync(join(repo,"verify-feature.cjs"),(sharedRegression || ["new-regression","cross-round","two-corrections","alternative","alternative-groups"].includes(transition!))?"require('node:fs').readFileSync('feature.txt','utf8');\n":"require('node:assert/strict').match(require('node:fs').readFileSync('feature.txt','utf8'),/feature.txt is committed/);\n");
     if (["fixture-repair","fixture-ambiguity"].includes(transition!)) writeFileSync(join(repo,"verify-feature.cjs"),"require('node:assert/strict').match(require('node:fs').readFileSync('feature.txt','utf8'),/FEATURE.TXT IS COMMITTED/);\n");
     if(["crash-validation-live","crash-validation-reservation"].includes(transition!)) {
       writeFileSync(join(repo,"verify-feature.cjs"),readFileSync(join(repo,"verify-feature.cjs"),"utf8")+`
@@ -989,9 +1010,175 @@ min_independent_reviewers = ${reviewerMinimum}
     ], output: "build" };
     if (transition === "launcher-recovery") delete (graph as {output?:string}).output;
     if (reviewerMinimum === 3) graph.nodes.push({ id: "review-three", kind: "review", role: "Recovery reviewer", brief: "Check recovery", subject: "build" });
-    if(transition==="retrieval") graph.nodes.splice(1,0,{id:"check",kind:"advisory",role:"Compatibility scout",brief:"Inspect current behavior"});
+    if(["retrieval","retrieval-notes","retrieval-repeat"].includes(transition!)) graph.nodes.splice(1,0,{id:"check",kind:"advisory",role:"Compatibility scout",brief:"Inspect current behavior"});
     const spec = { goal: "Write feature.txt", acceptance_criteria: "feature.txt is committed", constraints: "No shared services", base_branch: "main", validation_command: "node verify-feature.cjs", supervision: { enabled: true, max_checkpoint_seconds: 20, max_review_seconds: 20, max_worker_seconds: ["crash-validation-live","crash-validation-reservation"].includes(transition!)?3:20 } };
     const ui = { input: async () => { throw Error("Unexpected input"); }, select: async (_: string, choices: string[]) => choices.includes("main") ? "main" : choices[0], confirm: async () => true, notify: () => {} };
+    if (transition === "readiness-reassessment") {
+      const legacy=join(root,"legacy-readiness.ts"),options=join(root,"readiness-options.json"),script=join(root,"readiness-controller.ts");
+      const source=readFileSync(join(root,"tesselate.ts"),"utf8"),query='reason === "before-readiness" ? await recordedReadinessReviews(config,record)';
+      assert.ok(source.includes(query));
+      writeFileSync(legacy,source.replace(query,'reason === "before-readiness" ? []'));
+      writeFileSync(options,JSON.stringify({config,repo,spec,graph}),{mode:0o600});
+      writeFileSync(script,`import {readFileSync} from "node:fs";
+const ext=await import(${JSON.stringify(pathToFileURL(legacy).href)});
+const {config,repo,spec,graph}=JSON.parse(readFileSync(${JSON.stringify(options)},"utf8"));
+const ui={input:async()=>{throw Error("Unexpected input")},select:async(_,choices)=>choices.includes("main")?"main":choices[0],confirm:async()=>true,notify:()=>{}};
+try{await ext.startFeature(config,repo,spec,ui,undefined,{graph});}
+catch(error){if(String(error).includes("Readiness requires the recorded"))process.exit(93);throw error;}`);
+      assert.throws(()=>execFileSync("bun",[script],{env:process.env}),error=>error.status===93);
+      const id=readdirSync(join(state_dir,"omp-runs")).find(ext.isRunId)!;
+      const snapshot=()=>JSON.parse(cli("--credential-file",credential_file,"call","tesselate.v1.supervision.snapshot","--params",JSON.stringify({run_id:id})));
+      const before=snapshot(),current=ext.workflowRecord(config,repo,id);
+      const stopped=before.checkpoints.find(c=>c.reason==="before-readiness"),failed=before.checkpoints.find(c=>c.reason==="workflow-failure");
+      assert.equal(stopped.status,"applied");assert.equal(stopped.proposal.decision.action,"stop");
+      assert.deepEqual(stopped.packet.reviews,[]);assert.equal(failed.status,"failed");
+      assert.equal(current.validation_passed,true);
+      const validation=JSON.stringify(current.validation_execution),launches=readFileSync(join(state_dir,"worker-launches.jsonl"),"utf8").trim().split("\n").map(JSON.parse);
+      process.env.FREEHAND_HOME=join(root,"freehand-home");
+      writeFileSync(join(bin,"freehand"),"#!/usr/bin/env node\nconsole.log('fixture stock Freehand --help')\n",{mode:0o755});
+      cli("--credential-file",credential_file,"install","freehand");
+      config.driver_credential_file=JSON.parse(readFileSync(join(state_dir,"freehand-bridge","config.json"),"utf8")).driver_credential_file;
+      await ext.attachDriver(config,current,"Refresh readiness using existing recorded verdicts");
+      const repaired=await ext.driverRepair(config,current,{reason:"Retire the incidental failed gate and reassess readiness using recorded reviews",
+        supersede_checkpoints:[failed.id],retry_checkpoints:[stopped.id]});
+      assert.equal(repaired.receipt.replacement_checkpoints.length,1);
+      const done=await ext.resumeRecord(config,ext.workflowRecord(config,repo,id),ui,undefined,true,"Run the remaining readiness assessment");
+      assert.equal(done.phase,"done");assert.equal(done.validation_passed,true);
+      assert.equal(JSON.stringify(done.validation_execution),validation,"successful final validation was not rerun or rewritten");
+      const after=snapshot(),replacement=after.checkpoints.find(c=>c.supersedes===stopped.id);
+      assert.equal(replacement.proposal.decision.action,"ready");assert.equal(replacement.attempts,2);
+      assert.equal(replacement.packet.reviews.length,2);
+      assert.ok(replacement.packet.reviews.every(r=>r.id && r.round_id && r.candidate.commit_id===done.last_head));
+      const old=after.checkpoints.find(c=>c.id===stopped.id);
+      assert.deepEqual(old,{...stopped,status:"superseded"},"preserve the original decision, packet, error, clock and spent attempt");
+      const later=readFileSync(join(state_dir,"worker-launches.jsonl"),"utf8").trim().split("\n").map(JSON.parse);
+      for(const role of ["coder","reviewer"]) assert.equal(later.filter(w=>w.role===role).length,launches.filter(w=>w.role===role).length,`no repeated ${role} work`);
+      await ext.resumeRecord(config,done,ui);
+      assert.equal(JSON.stringify(done.validation_execution),validation);
+      return;
+    }
+    const snapshot = (id:string) => JSON.parse(cli("--credential-file",credential_file,"call","tesselate.v1.supervision.snapshot","--params",JSON.stringify({run_id:id})));
+    const assertSharedRegression = (record:any, state:any) => {
+      const action=state.actions.find((a:any)=>a.decision.decision.action==="correct" && a.decision.finding_groups.length);
+      assert.equal(action.decision.finding_groups.length,2,"two separate original finding groups");
+      assert.equal(state.regression_plans.length,1,"one immutable plan covers both groups");
+      const plan=state.regression_plans[0];
+      const ids=action.decision.finding_groups.flatMap((g:any)=>g.finding_ids).sort();
+      assert.deepEqual([...plan.finding_ids].sort(),ids);
+      const checks=state.evidence.filter((e:any)=>e.regression_plan===plan.id);
+      assert.equal(checks.length,2,"one shared before/after pair, not one pair per group");
+      for(const check of checks) assert.deepEqual(check.finding_ids,ids,"evidence describes the entire executed plan");
+      const before=checks.find((e:any)=>e.purpose==="regression_before"),after=checks.find((e:any)=>e.purpose==="regression_after");
+      assert.notEqual(before.exit_code,0);assert.equal(before.candidate.commit_id,action.candidate.commit_id);
+      assert.equal(after.exit_code,0);assert.equal(after.candidate.commit_id,record.last_head ?? Object.values(record.graph.lanes)[0].last_head);
+      const executions=readFileSync(join(state_dir,"regression-executions.jsonl"),"utf8").trim().split("\n").map(line=>JSON.parse(line));
+      assert.equal(executions.length,2,"receipt reconciliation and group reuse launch no extra checks");
+      const resolutions=state.resolutions.filter((r:any)=>r.action_id===action.id);
+      assert.equal(resolutions.length,transition==="shared-regression-partial"?1:2);
+      for(const resolution of resolutions) {
+        assert.equal(resolution.finding_ids.length,1,"keep group-level reviewer authority");
+        assert.deepEqual(resolution.evidence_ids,[before.id,after.id]);
+      }
+      assert.equal(Object.values(record.workers).filter((w:any)=>w.role==="coder").length,2);
+    };
+    if (transition === "shared-regression-partial") {
+      await assert.rejects(ext.startFeature(config,repo,spec,ui,undefined,{graph}),/explicit independent scoped reviewer assessment/);
+      const id=readdirSync(join(state_dir,"omp-runs")).find(ext.isRunId)!;
+      const current=ext.workflowRecord(config,repo,id),state=snapshot(id);
+      assertSharedRegression(current,state);
+      assert.equal(git(current.integration_dir,"rev-parse","HEAD"),current.base,"incompletely assessed group cannot integrate");
+      assert.ok(!state.evidence.some((e:any)=>e.purpose==="validation"));
+      const action=state.actions.find((a:any)=>a.decision.finding_groups.length);
+      const missing=action.decision.finding_groups[1].finding_ids;
+      assert.throws(()=>cli("--credential-file",credential_file,"call","tesselate.v1.supervision.command","--params",JSON.stringify({run_id:id,expected_version:state.version,
+        command:{kind:"resolve_findings",resolution:{action_id:action.id,finding_ids:missing,candidate:{repository_id:current.repository_id,commit_id:Object.values(current.graph.lanes)[0].last_head},evidence_ids:state.evidence.filter((e:any)=>e.regression_plan).map((e:any)=>e.id)}}}),"--idempotency-key",randomUUID()),/independent explicit scoped reviewer assessments/);
+      return;
+    }
+    if (transition === "shared-regression-crash" || transition === "shared-regression-legacy" || transition === "driver-repair") {
+      const options=join(root,"shared-regression-options.json"),script=join(root,"shared-regression-crash.ts");
+      writeFileSync(options,JSON.stringify({config,repo,spec,graph}),{mode:0o600});
+      let controller=join(root,"tesselate.ts");
+      if (transition === "shared-regression-legacy" || transition === "driver-repair") {
+        controller=join(root,"legacy-controller.ts");
+        const source=readFileSync(join(root,"tesselate.ts"),"utf8");
+        const corrected="const coverage=[...new Set(plan?.finding_ids ?? findingIds)].sort();";
+        assert.ok(source.includes(corrected));
+        writeFileSync(controller,source.replace(corrected,"const coverage=[...new Set(findingIds)].sort();"));
+      }
+      writeFileSync(script,`import {readFileSync} from "node:fs";
+const ext=await import(${JSON.stringify(pathToFileURL(controller).href)});
+const {config,repo,spec,graph}=JSON.parse(readFileSync(${JSON.stringify(options)},"utf8"));
+const ui={input:async()=>{throw Error("Unexpected input")},select:async(_,choices)=>choices.includes("main")?"main":choices[0],confirm:async()=>true,notify:()=>{}};
+ext.setFaultInjectorForTests(point=>{if(point==="before-regression-evidence")process.exit(93)});
+await ext.startFeature(config,repo,spec,ui,undefined,{graph});`);
+      assert.throws(()=>execFileSync("bun",[script],{env:process.env}),error=>error.status===93);
+      const id=readdirSync(join(state_dir,"omp-runs")).find(ext.isRunId)!;
+      const current=ext.workflowRecord(config,repo,id),state=snapshot(id);
+      assert.equal(state.evidence.filter((e:any)=>e.regression_plan).length,0);
+      const executions=Object.values(current.probes).filter((p:any)=>p.validation_execution.command.includes(".tesselate-regressions")) as any[];
+      assert.equal(executions.length,1);assert.equal(executions[0].validation_execution.terminal.code,1);
+      const retained=JSON.stringify(executions[0].validation_execution);
+      ext.setFaultInjectorForTests(()=>{});
+      if (transition === "driver-repair") {
+        const command=(value:Record<string,unknown>)=>{
+          const version=snapshot(id).version;
+          const result=JSON.parse(cli("--credential-file",credential_file,"call","tesselate.v1.supervision.command","--params",JSON.stringify({run_id:id,expected_version:version,command:value}),"--idempotency-key",randomUUID()));
+          return result.value ?? result;
+        };
+        const opened=command({kind:"open",key:"operational-stop",reason:"workflow-failure",task_id:null,candidate:null,
+          packet:{failure:"Arbitrary controller failure, not a special-cased error"},retrieval_limits:null});
+        const stop=opened.checkpoints.at(-1);
+        command({kind:"start",checkpoint_id:stop.id});
+        command({kind:"propose",proposal:{checkpoint_id:stop.id,spec_revision:stop.spec_revision,evidence_version:stop.evidence_version,
+          candidate:null,decision:{action:"stop"},finding_groups:[],summary:"Operational stop for the Driver to disposition"}});
+        command({kind:"apply",checkpoint_id:stop.id});
+        process.env.FREEHAND_HOME=join(root,"freehand-home");
+        writeFileSync(join(bin,"freehand"),"#!/usr/bin/env node\nconsole.log('fixture stock Freehand --help')\n",{mode:0o755});
+        cli("--credential-file",credential_file,"install","freehand");
+        config.driver_credential_file=JSON.parse(readFileSync(join(state_dir,"freehand-bridge","config.json"),"utf8")).driver_credential_file;
+        await ext.attachDriver(config,current,"Driver takes responsibility for operational recovery");
+        const before=snapshot(id),legacyId=Object.keys(current.probes).find(key=>current.probes[key].validation_execution.command.includes(".tesselate-regressions"))!;
+        const plan=before.regression_plans[0],request=join(root,"repair-request.json");
+        writeFileSync(request,JSON.stringify({repo,run_id:id,reason:"Reconcile retained controller evidence and release this operational stop",
+          supersede_checkpoints:[stop.id],import_probes:[{probe_id:legacyId,plan_id:plan.id,purpose:"regression_before"}]}),{mode:0o600});
+        const repaired=JSON.parse(cli("feature","repair","--request",request));
+        assert.equal(repaired.status,"repaired");assert.equal(repaired.resumed,false);
+        assert.equal(repaired.receipt.imported_probes[0].probe_id,legacyId);
+        assert.equal(snapshot(id).checkpoints.find(c=>c.id===stop.id).status,"superseded");
+        assert.equal(snapshot(id).evidence.filter(e=>e.regression_plan).length,1);
+        assert.equal(JSON.parse(cli("feature","repair","--request",request)).receipt.event_id,repaired.receipt.event_id,"repair replay is idempotent");
+        assert.equal(snapshot(id).driver_repairs.length,1);
+        assert.equal(readFileSync(join(state_dir,"regression-executions.jsonl"),"utf8").trim().split("\n").length,1,"repair launches no replacement probe");
+        const done=await ext.resumeRecord(config,ext.workflowRecord(config,repo,id),ui,undefined,true,"Driver authorizes continuing the repaired workflow");
+        assert.equal(done.phase,"done");assert.equal(done.validation_passed,true);
+        assertSharedRegression(done,snapshot(id));
+        assert.equal(JSON.stringify(done.probes[legacyId].validation_execution),retained,"original execution and receipt are unchanged");
+        assert.equal(done.limits.max_task_retries,2);assert.equal(done.limits.max_review_rounds,3);
+        return;
+      }
+      if (transition === "shared-regression-legacy") {
+        const checks=readFileSync(join(state_dir,"regression-executions.jsonl"),"utf8");
+        const probes=JSON.stringify(current.probes);
+        await assert.rejects(ext.resumeRecord(config,current,ui),/regression-evidence-reconciliation-required/);
+        const blocked=ext.workflowRecord(config,repo,id);
+        assert.equal(JSON.stringify(blocked.probes),probes,"do not rename, discard or rewrite a legacy probe");
+        assert.equal(readFileSync(join(state_dir,"regression-executions.jsonl"),"utf8"),checks,"no silent replacement execution");
+        assert.equal(snapshot(id).evidence.filter((e:any)=>e.regression_plan).length,0);
+        assert.equal(Object.values(blocked.workers).filter((w:any)=>w.role==="coder").length,2);
+        assert.equal(git(blocked.integration_dir,"rev-parse","HEAD"),blocked.base);
+        return;
+      }
+      const done=await ext.resumeRecord(config,current,ui);
+      assert.equal(done.phase,"done");assert.equal(done.validation_passed,true);
+      assertSharedRegression(done,snapshot(id));
+      const recovered=Object.values(done.probes).find((p:any)=>p.validation_execution.id===executions[0].validation_execution.id) as any;
+      assert.equal(JSON.stringify(recovered.validation_execution),retained,"original receipt, clock and attempt remain unchanged");
+      const launches=readFileSync(join(state_dir,"worker-launches.jsonl"),"utf8"),checks=readFileSync(join(state_dir,"regression-executions.jsonl"),"utf8");
+      await ext.resumeRecord(config,done,ui);
+      assert.equal(readFileSync(join(state_dir,"worker-launches.jsonl"),"utf8"),launches);
+      assert.equal(readFileSync(join(state_dir,"regression-executions.jsonl"),"utf8"),checks);
+      return;
+    }
     let steering: Promise<any> | undefined;
     let steeredLabel: string | undefined;
     if (transition === "stock-guidance" || transition === "stock-cancel") {
@@ -1028,7 +1215,7 @@ min_independent_reviewers = ${reviewerMinimum}
       return;
     }
     if(transition?.startsWith("crash-") || transition==="global-stop" || transition==="stock-unknown") {
-      const point={"crash-validation-reservation":"after-validation-reservation:validation","crash-validation-live":"during-validation:validation","crash-terminal-failure":"after-terminal-projection:reviewer","global-stop":"after-attempt-reservation:coder","crash-reservation-commit":"after-reservation-commit:coder","crash-terminal-projection":"after-terminal-projection:coder","crash-ack":"after-terminal-receipt:coder","crash-review":"after-review-submission","crash-reserve":"after-attempt-reservation:coder","crash-final-ack":"after-acknowledgment:coder","crash-disposition":"after-finding-disposition","crash-validation":"after-validation-evidence","crash-complete":"after-run-completion"}[transition] ?? (transition==="stock-unknown"?"after-terminal-receipt:coder":"after-decision-apply");
+      const point={"crash-correction-dispatch":"after-finding-disposition","crash-validation-reservation":"after-validation-reservation:validation","crash-validation-live":"during-validation:validation","crash-terminal-failure":"after-terminal-projection:reviewer","global-stop":"after-attempt-reservation:coder","crash-reservation-commit":"after-reservation-commit:coder","crash-terminal-projection":"after-terminal-projection:coder","crash-ack":"after-terminal-receipt:coder","crash-review":"after-review-submission","crash-reserve":"after-attempt-reservation:coder","crash-final-ack":"after-acknowledgment:coder","crash-disposition":"after-finding-disposition","crash-validation":"after-validation-evidence","crash-complete":"after-run-completion"}[transition] ?? (transition==="stock-unknown"?"after-terminal-receipt:coder":"after-decision-apply");
       const options=join(root,"crash-options.json"),script=join(root,"controller.ts");
       writeFileSync(options,JSON.stringify({config,repo,spec,graph}),{mode:0o600});
       writeFileSync(script,`import {readFileSync,readdirSync} from "node:fs";import {join} from "node:path";
@@ -1245,6 +1432,131 @@ else{const id=readdirSync(join(config.state_dir,"omp-runs")).find(ext.isRunId);a
       assert.equal(ledger.attempts.filter(a=>a.label===Object.keys(stopped.workers).find(label=>stopped.workers[label].role==="coder")).length,2);
       return;
     }
+    if (transition === "retrieval-repeat") {
+      await assert.rejects(ext.startFeature(config, repo, spec, ui, undefined, { graph }), /repeated retrieval made no progress/);
+      const id = readdirSync(join(state_dir, "omp-runs")).find(ext.isRunId)!;
+      const stopped = ext.workflowRecord(config, repo, id);
+      assert.ok(!Object.values(stopped.workers).some(w => w.role === "coder"), "no-progress retrieval must not dispatch code");
+      const status = await ext.workflowStatus(config, repo, id);
+      assert.notEqual(status.state, "finished");
+      return;
+    }
+    if (transition === "checkpoint-recovery") {
+      const recoverySpec={...spec,supervision:{...spec.supervision!,max_checkpoint_seconds:8}};
+      const idOf=()=>readdirSync(join(state_dir,"omp-runs")).find(ext.isRunId)!;
+      const command=(credential:string,value:Record<string,unknown>)=>{
+        const version=JSON.parse(cli("--credential-file",credential,"call","tesselate.v1.supervision.snapshot","--params",JSON.stringify({run_id:idOf()}))).version;
+        const response=JSON.parse(cli("--credential-file",credential,"call","tesselate.v1.supervision.command","--params",JSON.stringify({run_id:idOf(),expected_version:version,command:value}),"--idempotency-key",randomUUID()));
+        return response.value ?? response;
+      };
+      const snapshot=()=>JSON.parse(cli("--credential-file",credential_file,"call","tesselate.v1.supervision.snapshot","--params",JSON.stringify({run_id:idOf()})));
+      // Stop at a deliberate driver-owned pause: no workflow-failure checkpoint is created.
+      ext.setFaultInjectorForTests((point:string)=>{if(point==="after-finding-disposition") throw new ext.AwaitingInput("fixture paused before historical dispatch");});
+      await assert.rejects(ext.startFeature(config,repo,recoverySpec,ui,undefined,{graph}),error=>error instanceof ext.AwaitingInput);
+      ext.setFaultInjectorForTests(()=>{});
+      let record=ext.workflowRecord(config,repo,idOf());
+      const lane=Object.values(record.graph!.lanes)[0];
+      // Production had already saved the round-2 revision projection before dispatching.
+      const pausedFindings=lane.current_finding_ids ?? [];
+      lane.previous_finding_ids.push(...pausedFindings);
+      lane.round++;lane.phase="revision";lane.commit_refs=undefined;lane.round_id=undefined;
+      writeFileSync(join(state_dir,"omp-runs",record.run_id,"record.json"),JSON.stringify(record),{mode:0o600});
+      const before=snapshot();
+      const applied=before.checkpoints.find((c:any)=>c.reason==="reviews-complete" && c.status==="applied");
+      const action=before.actions.find((a:any)=>a.checkpoint_id===applied.id);
+      assert.ok(action && action.decision.finding_groups.length>=1,"the fixture correction has scoped original findings");
+      const findings=action.decision.finding_groups.flatMap((g:any)=>g.finding_ids).sort();
+      assert.deepEqual([...new Set(findings)],findings);
+      // This is the exact shape the previous controller opened: unresolved original findings,
+      // no reviewer list, so the native scope validator rejected its correct assessment.
+      const dispatchKey=`${before.revisions.at(-1).revision}:dispatch:${lane.task_id}:2`;
+      assert.ok(!before.checkpoints.some((c:any)=>c.key===dispatchKey),"round two never received a durable dispatch");
+      const opened=command(credential_file,{kind:"open",key:dispatchKey,
+        reason:"before-implementation",task_id:lane.task_id,candidate:{repository_id:record.repository_id,commit_id:lane.last_head},
+        packet:{reason:"before-implementation",round:2,reviews:[],evidence_refs:["advisory:fixture"],
+          unresolved_groups:action.decision.finding_groups.map((g:any)=>({action_id:action.id,...g}))},retrieval_limits:null});
+      const failed=opened.checkpoints.find((c:any)=>c.key===dispatchKey);
+      command(credential_file,{kind:"start",checkpoint_id:failed.id});
+      let rejection="";
+      try { command(credential_file,{kind:"propose",proposal:{...action.decision,checkpoint_id:failed.id,spec_revision:failed.spec_revision,
+        evidence_version:failed.evidence_version,candidate:failed.candidate}}); } catch(error) { rejection=String((error as Error).message); }
+      assert.match(rejection,/finding outside checkpoint scope or grouped twice/);
+      command(credential_file,{kind:"fail",checkpoint_id:failed.id,error:(rejection.match(/finding outside checkpoint scope or grouped twice/)![0])});
+      const captured=snapshot().checkpoints.find((c:any)=>c.id===failed.id);
+      assert.equal(captured.status,"failed");assert.equal(captured.attempts,1);
+      // Production's assessment window had long expired before dispatch; wait out the same pinned clock.
+      await new Promise(resolve=>setTimeout(resolve,Math.max(0,Date.parse(captured.started_at)+8_000-Date.now()+250)));
+      assert.ok(Date.parse(captured.started_at)+8_000<Date.now(),"the historical assessment window is genuinely expired");
+      assert.deepEqual(captured.packet,opened.checkpoints.find((c:any)=>c.id===failed.id).packet);
+      assert.ok(captured.started_at,"the historical assessment clock is retained");
+      // Install the stock bridge so the exact human-facing recover command is exercised.
+      process.env.FREEHAND_HOME=join(root,"freehand-home");
+      writeFileSync(join(bin,"freehand"),"#!/usr/bin/env node\nconsole.log('fixture stock Freehand --help')\n",{mode:0o755});
+      cli("--credential-file",credential_file,"install","freehand");
+      const bridge=JSON.parse(readFileSync(join(state_dir,"freehand-bridge","config.json"),"utf8"));
+      config.driver_credential_file=bridge.driver_credential_file;
+      await ext.attachDriver(config,record,"Fixture human reviews the historical failed dispatch");
+      const recover=(body:Record<string,unknown>)=>{
+        const request=join(root,`recover-${randomUUID()}.json`);writeFileSync(request,JSON.stringify({repo,run_id:record.run_id,...body}),{mode:0o600});
+        return JSON.parse(cli("feature","recover","--request",request));
+      };
+      const agent=JSON.parse(cli("--credential-file",credential_file,"credential","issue","--role","cli","--actor-name","recovery-observer","--idempotency-key","recovery-observer"));
+      assert.throws(()=>command(agent.credential_file,{kind:"preview_recovery",id:randomUUID(),checkpoint_id:failed.id,assessment_seconds:2}),/not authorized|forbidden/i);
+      try { recover({mode:"preview",checkpoint_id:failed.id,assessment_seconds:9}); assert.fail("oversized recovery window was accepted"); }
+      catch(error) { const e=error as {stdout?:Buffer}; assert.match(String(e.stdout??""),/exceed the pinned checkpoint ceiling/); }
+      const preview=recover({mode:"preview",checkpoint_id:failed.id,assessment_seconds:7});
+      assert.equal(preview.status,"needs-approval");
+      assert.equal(preview.preview.corrections.length,1);
+      assert.deepEqual(preview.preview.corrections[0].decision.finding_groups.flatMap((g:any)=>g.finding_ids).sort(),findings);
+      assert.equal(preview.preview.attempts_spent,1);assert.equal(preview.preview.attempts_remaining,1);
+      assert.ok(Date.parse(preview.preview.original_assessment_deadline)<Date.now());
+      const applyRequest=join(root,"recover-apply.json");
+      writeFileSync(applyRequest,JSON.stringify({repo,run_id:record.run_id,mode:"apply",preview_id:preview.preview.id,preview_hash:preview.preview.hash}),{mode:0o600});
+      assert.throws(()=>cli("feature","recover","--request",applyRequest),/Command failed/);
+      const resolveRequest=join(root,"recover-resolve.json");
+      writeFileSync(resolveRequest,JSON.stringify({repo,run_id:record.run_id,preview_id:preview.preview.id,preview_hash:preview.preview.hash,
+        approve:true,human_source:"Human approved the exact displayed bounded recovery window"}),{mode:0o600});
+      cli("feature","resolve","--request",resolveRequest);
+      const recoveryApplied=JSON.parse(cli("feature","recover","--request",applyRequest));
+      assert.equal(recoveryApplied.status,"applied");assert.equal(recoveryApplied.replacement_id,preview.preview.replacement_id);
+      const appliedState=snapshot();
+      const old=appliedState.checkpoints.find((c:any)=>c.id===failed.id);
+      assert.equal(old.status,"superseded");assert.equal(old.attempts,1);assert.equal(old.error,captured.error);
+      assert.equal(old.started_at,captured.started_at);assert.deepEqual(old.packet,captured.packet);
+      assert.equal(appliedState.actions.length,before.actions.length,"no new correction or finding authority");
+      assert.deepEqual(appliedState.revisions,before.revisions);assert.deepEqual(appliedState.resolutions,before.resolutions);
+      const priorDispatches=before.checkpoints.filter((c:any)=>c.reason==="before-implementation").length;
+      assert.equal(appliedState.checkpoints.filter((c:any)=>c.reason==="before-implementation").length,priorDispatches + 2,
+        "the captured failure remains plus exactly one replacement, with no duplicate dispatch");
+      assert.equal(appliedState.checkpoints.filter((c:any)=>c.status!=="superseded").length,before.checkpoints.filter((c:any)=>c.status!=="superseded").length + 1,"the superseded historical checkpoint is not an active gate");
+      assert.equal(JSON.parse(cli("feature","recover","--request",applyRequest)).status,"applied","replay is inert");
+      const launches=()=>readFileSync(join(state_dir,"worker-launches.jsonl"),"utf8").trim().split("\n").map(line=>JSON.parse(line));
+      const beforeLaunchCount=launches().length;
+      record=await ext.resumeRecord(config,record,ui,undefined,true,"Fixture human recovers the exact approved dispatch after its historical window expired");
+      const after=snapshot();
+      const replacement=after.checkpoints.find((c:any)=>c.supersedes===failed.id);
+      assert.equal(replacement.status,"applied");assert.equal(replacement.attempts,2);
+      assert.equal(replacement.packet.dispatch_only,true);assert.deepEqual(replacement.packet.unresolved_groups,[]);
+      assert.deepEqual(replacement.proposal.decision,{action:"continue"});
+      assert.deepEqual([...new Set(replacement.packet.applied_corrections.map((c:any)=>c.action_id))],[action.id]);
+      const coders=launches().filter(w=>w.role==="coder");
+      assert.equal(coders.length,2,"only the remaining coder attempt runs");
+      const brief=JSON.parse(coders[1].correction);
+      assert.deepEqual([...new Set(brief.corrections.map((c:any)=>c.action_id))],[action.id]);
+      assert.deepEqual(brief.corrections.flatMap((c:any)=>c.finding_groups.flatMap((g:any)=>g.finding_ids)).sort(),findings);
+      assert.equal(record.phase,"done");
+      assertSharedRegression(record,after);
+      assert.equal(record.limits.max_task_retries,2);assert.equal(record.limits.max_review_rounds,3);
+      const reviews=JSON.parse(cli("--credential-file",credential_file,"call","tesselate.v1.reviews.list","--params",
+        JSON.stringify({task_id:lane.task_id,page:{limit:500,after:null}}))).items;
+      assert.equal(reviews.filter((r:any)=>r.passed && findings.every((id:string)=>r.resolved_findings.some((f:any)=>f.finding_id===id))).length,2);
+      assert.equal(record.validation_passed,true);
+      const finalLaunches=launches().length;
+      await ext.resumeRecord(config,record,ui,undefined,true,"Idempotent replay after completed recovery");
+      assert.equal(launches().length,finalLaunches,"recovery is not repeated after completion");
+      console.log("PASS checkpoint recovery: exact preview, human approval, preserved history/budgets, remaining attempt only");
+      return;
+    }
     let record;
     if (detached) {
       const adapter = `#!/usr/bin/env node
@@ -1264,7 +1576,9 @@ process.stdout.write(JSON.stringify({type:'result',status:'done',summary:result.
       assert.equal(receipt.status, "launched"); assert.ok(receipt.pid); assert.ok(Date.now() - before < 2000, "detached start returns promptly");
       assert.equal(statSync(receipt.log).mode & 0o077, 0);
       assert.throws(() => cli("feature", "start", "--request", request), /Another Freehand driver command/);
-      const deadline = Date.now() + 30_000;
+      // Large-artifact fixtures exercise several fresh calls at each checkpoint.
+      // This is the test's whole-run wait, not a production evidence deadline.
+      const deadline = Date.now() + (transition === "retrieval-notes" ? 90_000 : 30_000);
       while (Date.now() < deadline) {
         const ids = existsSync(join(state_dir, "omp-runs")) ? readdirSync(join(state_dir, "omp-runs")).filter(ext.isRunId) : [];
         if (ids.length) {
@@ -1372,6 +1686,32 @@ else{const id=readdirSync(join(config.state_dir,"omp-runs")).find(ext.isRunId);a
       return;
     }
     assert.equal(state.revisions.length, 1);
+    if (transition === "shared-regression") {
+      assertSharedRegression(record,state);
+      assert.ok(state.evidence.some((e:any)=>e.purpose==="validation" && e.exit_code===0 && e.candidate.commit_id===record.last_head));
+      return;
+    }
+    if (transition === "clarification") {
+      const dispatches = state.checkpoints.filter(c => c.reason === "before-implementation");
+      assert.equal(dispatches.length, 2);
+      const [initial, revision] = dispatches;
+      assert.notEqual(initial.packet.dispatch_only, true);
+      assert.equal(initial.proposal.decision.action, "correct", "initial engineering clarification remains supported");
+      assert.deepEqual(initial.proposal.finding_groups, []);
+      assert.equal(revision.packet.dispatch_only, true);
+      assert.equal(revision.proposal.decision.action, "continue", "acknowledge rather than replace the applied correction");
+      assert.deepEqual(revision.proposal.finding_groups, []);
+      assert.equal(state.actions.filter(a => a.decision.decision.action === "correct" && !a.decision.finding_groups.length).length, 1,
+        "do not issue the initial clarification again during correction dispatch");
+      const coders = readFileSync(join(state_dir, "worker-launches.jsonl"), "utf8").trim().split("\n").map(JSON.parse).filter(w => w.role === "coder");
+      assert.equal(coders.length, 2);
+      const firstBrief = JSON.parse(coders[0].correction);
+      assert.deepEqual(firstBrief.correction, initial.proposal.decision, "the initial coder receives the exact applied clarification and checks");
+      const reviewCorrection = state.actions.find(a => a.decision.decision.action === "correct" && a.decision.finding_groups.length);
+      const revisionBrief = JSON.parse(coders[1].correction);
+      assert.deepEqual([...new Set(revisionBrief.corrections.map(c => c.action_id))], [reviewCorrection.id]);
+      assert.equal(git(repo, "show", `${record.last_head}:README.md`), "Original", "the clarification's scope is preserved");
+    }
     if (transition === "final-only") {
       assert.ok(state.deliveries.every(d=>!d.startup_acknowledged && d.prompt?.launch_log_hash && d.acknowledged));
       return;
@@ -1431,7 +1771,55 @@ else{const id=readdirSync(join(config.state_dir,"omp-runs")).find(ext.isRunId);a
       return;
     }
 
-    if(transition==="retrieval") {
+    if (transition === "correction-dispatch" || transition === "crash-correction-dispatch") {
+      const correction = state.actions.filter(a => a.decision.decision.action === "correct" && a.decision.finding_groups.length);
+      assert.equal(correction.length, 1, "reuse the original correction, do not create another action");
+      assert.equal(correction[0].decision.finding_groups.length, 2);
+      const findings = correction[0].decision.finding_groups.flatMap(g => g.finding_ids).sort();
+      const dispatches = state.checkpoints.filter(c => c.reason === "before-implementation");
+      assert.equal(dispatches.length, 2, "preserve fresh task-round dispatch acknowledgement");
+      assert.equal(dispatches[1].packet.dispatch_only, true);
+      assert.deepEqual(dispatches[1].packet.unresolved_groups, []);
+      assert.deepEqual(dispatches[1].proposal.finding_groups, []);
+      assert.equal(dispatches[1].proposal.decision.action, "continue");
+      assert.deepEqual([...new Set(dispatches[1].packet.applied_corrections.map(c => c.action_id))], [correction[0].id]);
+      assert.match(readFileSync(Object.values(record.workers).find(w => w.assignment === "before-implementation" &&
+        w.log.includes(dispatches[1].id)).attempt.prompt_path, "utf8"), /ALREADY APPLIED corrections/);
+      const coders = readFileSync(join(state_dir, "worker-launches.jsonl"), "utf8").trim().split("\n").map(JSON.parse).filter(w => w.role === "coder");
+      assert.equal(coders.length, 2);
+      const brief = JSON.parse(coders[1].correction);
+      assert.deepEqual([...new Set(brief.corrections.map(c => c.action_id))], [correction[0].id]);
+      assert.deepEqual(brief.corrections.flatMap(c => c.finding_groups.flatMap(g => g.finding_ids)).sort(), findings);
+      assert.deepEqual([...new Set(state.resolutions.flatMap(r => r.finding_ids))].sort(), findings);
+      const lane = Object.values(record.graph.lanes)[0];
+      const reviews = JSON.parse(cli("--credential-file", credential_file, "call", "tesselate.v1.reviews.list", "--params",
+        JSON.stringify({task_id:lane.task_id,page:{limit:500,after:null}}))).items;
+      assert.equal(reviews.filter(r => r.passed && findings.every(id => r.resolved_findings.some(f => f.finding_id === id))).length, 2);
+      assert.equal(record.validation_passed, true);
+      assert.equal(record.limits.max_task_retries, 2);
+      assert.equal(record.limits.max_review_rounds, 3);
+      const launches = readFileSync(join(state_dir, "worker-launches.jsonl"), "utf8");
+      await ext.resumeRecord(detached ? { ...config, harness: "freehand" } : config, record, ui);
+      assert.equal(readFileSync(join(state_dir, "worker-launches.jsonl"), "utf8"), launches, "recovery cannot duplicate coding or reviews");
+      return;
+    }
+
+    if(transition==="retrieval" || transition==="retrieval-notes") {
+      const checkpoint = state.checkpoints.find(c => c.reason === "before-implementation");
+      const reads = state.retrievals.filter(r => r.checkpoint_id === checkpoint.id);
+      const parts = transition === "retrieval-notes" ? 7 : 3;
+      assert.deepEqual(reads.map(r => r.offset), Array.from({length:parts}, (_,i) => i*8192), "fresh invocations retain earlier evidence and advance");
+      assert.equal(checkpoint.packet.prerequisite_summaries.length, 1);
+      assert.match(checkpoint.packet.prerequisite_summaries[0].summary, /Use feature.txt/);
+      const attempts = state.attempts.filter(a => a.role === "supervisor");
+      assert.ok(attempts.every(a => a.outcome === "succeeded"), "valid retrieval continuations are successful protocol steps");
+      if (transition === "retrieval-notes") {
+        const context = record.supervisor_contexts[checkpoint.id];
+        assert.equal(context.through, 6);
+        assert.match(context.notes, /Handoff part 0 verified/);
+        assert.match(context.notes, /Handoff part 5 verified/);
+        assert.ok(state.artifacts[0].content.length > 32*1024, "large artifacts do not need to fit in one prompt");
+      }
       assert.ok(state.retrievals.some(r=>r.excerpt?.includes("Accepted artifact")));
       assert.equal(state.artifacts.length,2);
       assert.equal(state.checkpoints.find(c=>c.reason==="before-implementation").packet.artifact_manifest.length,1,"an artifact UUID embedded in advisory prose cannot authorize retrieval");

@@ -1,0 +1,81 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { hasAppliedCorrectionForDispatch } from "../tesselate.ts";
+
+const fixture = JSON.parse(readFileSync(new URL("./fixtures/correction-dispatch.json", import.meta.url), "utf8"));
+const proposal = fixture.applied_correction;
+const ids: string[] = proposal.finding_groups.flatMap(g => g.finding_ids);
+const lane = { task_id: fixture.task_id, last_head: fixture.candidate.commit_id, current_finding_ids: ids };
+const initial = {
+  version: 1, revisions: [{ revision: fixture.spec_revision, hash: "hash", content: {
+    goal: "Correction dispatch", phase: "implementation", requirements: [{ id: "acceptance", acceptance: "preserve scope" }],
+    constraints: "No new authority", verification: "node check.cjs", scope: "existing task", references: [],
+  } }],
+  checkpoints: [{ id: proposal.checkpoint_id, key: "review-complete", reason: "reviews-complete",
+    task_id: fixture.task_id, spec_revision: fixture.spec_revision, evidence_version: proposal.evidence_version,
+    candidate: fixture.candidate, packet: {}, status: "applied", attempts: 1, proposal }],
+  actions: [{ id: fixture.action_id, checkpoint_id: proposal.checkpoint_id, task_id: fixture.task_id,
+    spec_revision: fixture.spec_revision, candidate: fixture.candidate, decision: proposal }],
+  instructions: [], deliveries: [], resolutions: [],
+};
+const fresh = () => JSON.parse(JSON.stringify(initial));
+const reusable = (state = fresh(), task = lane, repository = fixture.repository_id) =>
+  hasAppliedCorrectionForDispatch(state, task, repository);
+assert.deepEqual(fixture.failed_packet.reviews, []);
+assert.equal(fixture.failed_packet.round, 2);
+assert.deepEqual(fixture.rejected_proposal.finding_groups.flatMap(g => g.finding_ids).sort(), [...ids].sort());
+assert.equal(new Set(ids).size, ids.length, "captured rejection did not involve duplicate finding IDs");
+assert.ok(reusable(), "the original applied correction already authorizes dispatch");
+
+for (const mutate of [
+  state => { state.revisions[0].revision++; },
+  state => { state.actions[0].spec_revision++; },
+  state => { state.actions[0].task_id = "other-task"; },
+  state => { state.actions[0].candidate.commit_id = "other-commit"; },
+  state => { state.actions[0].candidate.repository_id = "other-repository"; },
+  state => { state.actions[0].decision.decision.action = "continue"; },
+  state => { state.actions[0].decision.decision.goal = "unapproved correction"; },
+  state => { state.actions[0].checkpoint_id = "unknown-checkpoint"; },
+  state => { state.checkpoints[0].status = "decided"; },
+  state => { state.checkpoints[0].task_id = "other-task"; },
+  state => { state.checkpoints[0].spec_revision++; },
+  state => { state.checkpoints[0].candidate.commit_id = "other-commit"; },
+  state => { state.checkpoints[0].reason = "before-implementation"; },
+  state => { state.actions = []; },
+]) {
+  const state = fresh(); mutate(state);
+  assert.equal(reusable(state), false, "stale, unrelated or unapplied authority must not classify a dispatch acknowledgement");
+}
+assert.equal(reusable(fresh(), { ...lane, last_head: "other-commit" }), false);
+assert.equal(reusable(fresh(), { ...lane, current_finding_ids: [...ids, "unknown-finding"] }), false);
+assert.equal(reusable(fresh(), { ...lane, current_finding_ids: [] }), false);
+assert.equal(reusable(fresh(), lane, "other-repository"), false);
+
+for (const status of ["pending", "running", "needs-human", "failed", "decided"]) {
+  for (const task_id of [fixture.task_id, undefined]) {
+    const state = fresh();
+    state.checkpoints.push({ ...state.checkpoints[0], id: "blocking", task_id, status });
+    assert.equal(reusable(state), false, "an unresolved task/global checkpoint must still block reuse");
+  }
+}
+const stopped = fresh();
+stopped.checkpoints.push({ ...stopped.checkpoints[0], id: "stop", proposal: { ...proposal, decision: { action: "stop" } } });
+assert.equal(reusable(stopped), false);
+const unrelated = fresh();
+unrelated.checkpoints.push({ ...unrelated.checkpoints[0], id: "unrelated", task_id: "another-task", status: "failed" });
+assert.ok(reusable(unrelated), "another task's gate does not change this correction's scope");
+const superseded = fresh();
+superseded.checkpoints.push({ ...superseded.checkpoints[0], id: "superseded", status: "superseded",
+  proposal: { ...proposal, decision: { action: "stop" } } });
+assert.ok(reusable(superseded), "superseded decisions do not remain active dispatch gates");
+const partial = fresh();
+partial.resolutions.push({ action_id: fixture.action_id, finding_ids: [ids[0]] });
+assert.ok(reusable(partial), "the remaining approved group can be dispatched without reopening the resolved group");
+const resolved = fresh();
+resolved.resolutions.push({ action_id: fixture.action_id, finding_ids: ids });
+assert.equal(reusable(resolved), false, "resolved findings cannot authorize another correction");
+const blockedRetry = fresh();
+blockedRetry.checkpoints.push({ ...blockedRetry.checkpoints[0], id: fixture.failed_dispatch.checkpoint_id,
+  reason: "before-implementation", status: "failed", packet: fixture.failed_packet });
+assert.equal(reusable(blockedRetry), false, "the existing failed production checkpoint is not silently reclassified");
+console.log("PASS correction dispatch: captured failure, exact applied authority, scope checks, resolutions and blocked gates");

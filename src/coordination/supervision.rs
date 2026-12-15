@@ -13,6 +13,10 @@ use uuid::Uuid;
 
 mod authority;
 mod retrieval;
+mod recovery;
+mod driver;
+pub use driver::{DriverRepair, DriverRepairReceipt, ProbeImport};
+pub use recovery::RecoveryPreview;
 pub use authority::*;
 pub use retrieval::*;
 
@@ -160,6 +164,8 @@ pub struct Checkpoint {
     pub started_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub request_revision: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assessment_deadline_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub supersedes: Option<Uuid>,
     #[serde(default)]
@@ -282,6 +288,10 @@ pub struct SupervisionState {
     pub verification_alternatives: Vec<VerificationAlternative>,
     #[serde(default)]
     pub previews: Vec<Preview>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recovery_previews: Vec<RecoveryPreview>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub driver_repairs: Vec<DriverRepairReceipt>,
     #[serde(default)]
     pub actions: Vec<ActionIntent>,
     #[serde(default)]
@@ -339,6 +349,23 @@ pub struct CommandRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
+    DriverRepair { repair: DriverRepair },
+    RefreshCheckpoint { checkpoint_id: Uuid, packet: Value },
+    PreviewRecovery {
+        id: Uuid,
+        checkpoint_id: Uuid,
+        assessment_seconds: u32,
+    },
+    ResolveRecovery {
+        preview_id: Uuid,
+        preview_hash: String,
+        approve: bool,
+        human_source: String,
+    },
+    ApplyRecovery {
+        preview_id: Uuid,
+        preview_hash: String,
+    },
     PreviewAlternative {
         alternative: AlternativeRequest,
     },
@@ -734,17 +761,26 @@ pub fn execute(
         Command::Resolve { .. }
             | Command::ResolvePreview { .. }
             | Command::ResolveAlternative { .. }
+            | Command::ResolveRecovery { .. }
     );
     let presenting = matches!(
         request.command,
         Command::Preview { .. }
             | Command::ReviseQuestion { .. }
             | Command::PreviewAlternative { .. }
+            | Command::PreviewRecovery { .. }
     );
-    if (!resolving && !(presenting && ctx.role() == Role::Driver) && ctx.role() != Role::Supervisor)
+    let repairing = matches!(request.command, Command::DriverRepair { .. });
+    if (!repairing && !resolving && !(presenting && ctx.role() == Role::Driver) && ctx.role() != Role::Supervisor)
         || (resolving && ctx.role() != Role::Driver)
     {
         return Err(CoreError::Forbidden);
+    }
+    if matches!(request.command, Command::PreviewRecovery { .. }) && ctx.role() != Role::Driver {
+        return Err(CoreError::Forbidden);
+    }
+    if repairing {
+        super::capabilities::require(ctx, "workflow.repair")?;
     }
     let identity = (request.run_id, &request.command);
     if let Some(prior) = db
@@ -840,7 +876,7 @@ pub fn execute(
     {
         return Err(invalid("run is not active"));
     }
-    if (resolving || (presenting && ctx.role() == Role::Driver))
+    if (repairing || resolving || (presenting && ctx.role() == Role::Driver))
         && !run.driver.as_ref().is_some_and(|d| {
             d.actor_id == ctx.actor_id()
                 && d.session_id == ctx.session_id()
@@ -863,6 +899,8 @@ pub fn execute(
         regression_plans: vec![],
         verification_alternatives: vec![],
         previews: vec![],
+        recovery_previews: vec![],
+        driver_repairs: vec![],
         actions: vec![],
         attempts: vec![],
         artifacts: vec![],
@@ -873,6 +911,9 @@ pub fn execute(
         controller_record: None,
     });
     let replay_event = match &request.command {
+        Command::ApplyRecovery { preview_id, preview_hash } => state.recovery_previews.iter()
+            .find(|p| p.id == *preview_id && p.hash == *preview_hash)
+            .and_then(|p| p.applied_event),
         Command::Apply { checkpoint_id } => state
             .actions
             .iter()
@@ -933,6 +974,7 @@ pub fn execute(
             .iter()
             .find(|a| a.id == resolution.action_id)
             .map(|a| a.task_id),
+        Command::RefreshCheckpoint { checkpoint_id, .. } => state.checkpoints.iter().find(|c| c.id == *checkpoint_id).map(|c| c.task_id),
         Command::Propose { proposal } => state
             .checkpoints
             .iter()
@@ -978,6 +1020,12 @@ pub fn execute(
     let mut extra_changes = vec![];
     match &request.command {
         Command::RecordProjection { .. } => unreachable!(),
+        Command::DriverRepair { repair } => {
+            driver::apply(db, ctx, &run, &mut state, repair, &mut guards, &mut extra_changes, mutation_event)?;
+        }
+        Command::PreviewRecovery { .. } | Command::ResolveRecovery { .. } | Command::ApplyRecovery { .. } => {
+            recovery::apply(db, ctx, &run, &mut state, &request.command, &mut guards, mutation_event)?;
+        }
         Command::DeliverIntegration { candidate } => {
             validate_candidate(db, &run, None, candidate)?;
             let tasks: Page<Value> = db
@@ -1205,9 +1253,25 @@ pub fn execute(
                 attempts: 0,
                 started_at: None,
                 request_revision: 1,
+                assessment_deadline_at: None,
                 supersedes: None,
                 retrieval_limits,
             });
+        }
+        Command::RefreshCheckpoint { checkpoint_id, packet } => {
+            let c = state.checkpoints.iter().find(|c| c.id == *checkpoint_id).ok_or(CoreError::NotFound)?.clone();
+            if c.status != CheckpointStatus::Pending || c.supersedes.is_none() || c.proposal.is_some()
+                || c.spec_revision != state.current().revision {
+                return Err(invalid("only a pending replacement checkpoint can receive a refreshed packet"));
+            }
+            if serde_json::to_vec(&(state.current(), packet)).map_err(serialization)?.len() > MAX_PACKET_BYTES {
+                return Err(invalid("checkpoint packet exceeds 32 KiB; no evidence was truncated"));
+            }
+            if let Some(candidate) = &c.candidate { validate_candidate(db, &run, c.task_id, candidate)?; }
+            let evidence_version = evidence_version(db, &state, c.task_id, &c.candidate, Some(c.id))?;
+            let cutoff = db.latest_run_sequence(run.id).map_err(storage)?;
+            let c = checkpoint_mut(&mut state, *checkpoint_id)?;
+            c.packet = packet.clone(); c.evidence_version = evidence_version; c.event_sequence_cutoff = cutoff;
         }
         Command::Start { checkpoint_id } => {
             let c = checkpoint_mut(&mut state, *checkpoint_id)?;
@@ -1219,6 +1283,16 @@ pub fn execute(
                 return Err(invalid(
                     "checkpoint retry budget exhausted or decision already recorded",
                 ));
+            }
+            if c.assessment_deadline_at.is_some_and(|deadline| Utc::now() >= deadline) {
+                return Err(invalid("approved replacement assessment window expired; no clock may be refreshed"));
+            }
+            if c.assessment_deadline_at.is_none() {
+                if let (Some(started), Some(seconds)) = (c.started_at, recovery::assessment_ceiling(db, &run)?) {
+                    if Utc::now() >= started + chrono::Duration::seconds(seconds as i64) {
+                        return Err(invalid("checkpoint assessment window expired; explicit checked recovery requires human approval"));
+                    }
+                }
             }
             c.started_at.get_or_insert_with(Utc::now);
             c.attempts += 1;
@@ -1236,6 +1310,9 @@ pub fn execute(
                 .find(|c| c.id == proposal.checkpoint_id)
                 .ok_or(CoreError::NotFound)?;
             check_fresh(db, &state, c)?;
+            if c.assessment_deadline_at.is_some_and(|deadline| Utc::now() >= deadline) {
+                return Err(invalid("approved replacement assessment window expired"));
+            }
             if c.status != CheckpointStatus::Running
                 || c.spec_revision != proposal.spec_revision
                 || c.evidence_version != proposal.evidence_version
@@ -1249,6 +1326,18 @@ pub fn execute(
                     id: task.0.to_string(),
                     expected_revision: require_task(db, run.id, task)?,
                 });
+            }
+            if c.reason == "before-implementation"
+                && c.packet["dispatch_only"].as_bool() == Some(true)
+                && (!proposal.finding_groups.is_empty()
+                    || !matches!(
+                        proposal.decision,
+                        Action::Continue {} | Action::Escalate { .. } | Action::Stop {}
+                    ))
+            {
+                return Err(invalid(
+                    "correction dispatch acknowledges applied instructions; continue, escalate or stop without regrouping findings",
+                ));
             }
             let mut findings = std::collections::HashSet::new();
             for group in &proposal.finding_groups {
@@ -1748,31 +1837,7 @@ pub fn execute(
             d.acknowledged = true;
         }
         Command::Evidence { evidence } => {
-            validate_commit(&evidence.candidate)?;
-            bounded(&evidence.id, 200, "evidence ID")?;
-            if evidence.spec_revision != state.current().revision
-                || (if let Some(id) = &evidence.regression_plan {
-                    !state.regression_plans.iter().any(|p| {
-                        &p.id == id
-                            && p.command == evidence.command
-                            && p.finding_ids
-                                .iter()
-                                .all(|id| evidence.finding_ids.contains(id))
-                    }) || evidence.purpose == CheckPurpose::Validation
-                } else {
-                    evidence.command != state.current().content.verification
-                })
-                || evidence.dirty
-                || evidence.finished_at < evidence.started_at
-                || evidence.log.is_empty()
-                || evidence.worktree.is_empty()
-                || state.evidence.iter().any(|e| e.id == evidence.id)
-            {
-                return Err(invalid(
-                    "invalid, duplicate, dirty or stale validation evidence",
-                ));
-            }
-            state.evidence.push(evidence.clone());
+            admit_check_evidence(&mut state, evidence)?;
         }
     }
     if matches!(
@@ -1801,8 +1866,13 @@ pub fn execute(
     }
     state.version += 1;
     let milestone = match &request.command {
+        Command::DriverRepair { .. } => Some("driver-workflow-repaired"),
+        Command::RefreshCheckpoint { .. } => Some("checkpoint-packet-refreshed"),
         Command::Apply { .. } => Some("checkpoint-applied"),
         Command::ApplyPreview { .. } => Some("specification-reconciled"),
+        Command::PreviewRecovery { .. } => Some("checkpoint-recovery-previewed"),
+        Command::ResolveRecovery { .. } => Some("checkpoint-recovery-answered"),
+        Command::ApplyRecovery { .. } => Some("checkpoint-recovered"),
         Command::Resolve { .. } | Command::ResolvePreview { .. } => Some("human-response-recorded"),
         Command::ReviseQuestion { .. } => Some("human-request-revised"),
         Command::Startup { .. } => Some("startup-acknowledged"),
@@ -1877,6 +1947,46 @@ pub fn execute(
     })
     .map_err(storage)
 }
+pub(super) fn admit_check_evidence(state: &mut SupervisionState, evidence: &CheckEvidence) -> CoreResult<()> {
+validate_commit(&evidence.candidate)?;
+bounded(&evidence.id, 200, "evidence ID")?;
+if evidence.spec_revision != state.current().revision {
+    return Err(invalid("stale validation evidence specification revision"));
+}
+if let Some(id) = &evidence.regression_plan {
+    let plan = state.regression_plans.iter().find(|p| &p.id == id)
+        .ok_or_else(|| invalid("unknown validation evidence regression plan"))?;
+    if plan.command != evidence.command {
+        return Err(invalid("validation evidence command differs from regression plan"));
+    }
+    if !plan.finding_ids.iter().all(|id| evidence.finding_ids.contains(id)) {
+        return Err(invalid(format!(
+            "regression-plan coverage mismatch: expected {}, submitted {}",
+            json!(plan.finding_ids), json!(evidence.finding_ids)
+        )));
+    }
+    if evidence.purpose == CheckPurpose::Validation {
+        return Err(invalid("regression-plan evidence cannot replace full validation"));
+    }
+} else if evidence.command != state.current().content.verification {
+    return Err(invalid("validation evidence command differs from approved verification"));
+}
+if evidence.dirty {
+    return Err(invalid("dirty validation evidence worktree"));
+}
+if evidence.finished_at < evidence.started_at {
+    return Err(invalid("validation evidence finished before it started"));
+}
+if evidence.log.is_empty() || evidence.worktree.is_empty() {
+    return Err(invalid("validation evidence requires log and worktree paths"));
+}
+if state.evidence.iter().any(|e| e.id == evidence.id) {
+    return Err(invalid("duplicate validation evidence ID"));
+}
+state.evidence.push(evidence.clone());
+    Ok(())
+}
+
 fn audit_command(command: &Command) -> CoreResult<Value> {
     let mut public = serde_json::to_value(command).map_err(serialization)?;
     if matches!(command, Command::ReserveAttempt { .. }) {
