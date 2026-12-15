@@ -24,8 +24,12 @@ pub struct RecoveryPreview {
 /// The pinned controller ceiling used for both the historical and replacement clocks.
 pub(super) fn assessment_ceiling(db: &Database, run: &Run) -> CoreResult<Option<u32>> {
     let Some((projection, _)) = db.load::<ControllerRecord>(EntityKind::ControllerRecord, &run.id.0.to_string()).map_err(storage)? else { return Ok(None) };
-    let Some(seconds) = projection.record.pointer("/spec/supervision/max_checkpoint_seconds").and_then(Value::as_u64) else { return Ok(None) };
-    if !(1..=7200).contains(&seconds) { return Err(invalid("invalid pinned checkpoint ceiling")); }
+    let seconds = match projection.record.pointer("/spec/supervision/max_checkpoint_seconds") {
+        Some(value) => value.as_u64().ok_or_else(|| invalid("invalid checkpoint ceiling"))?,
+        None if projection.record.pointer("/spec/supervision/enabled") == Some(&json!(true)) => 120,
+        None => return Ok(None),
+    };
+    if !(1..=7200).contains(&seconds) { return Err(invalid("invalid checkpoint ceiling")); }
     Ok(Some(seconds as u32))
 }
 

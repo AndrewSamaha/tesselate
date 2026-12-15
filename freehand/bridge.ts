@@ -47,13 +47,13 @@ async function main(): Promise<void> {
   const allowed = {
     start: ["goal", "acceptance_criteria", "constraints", "base_branch", "validation_command", "graph", "template", "model",
       "accept_provisioning", "publish_branch", "supervision", "independent_work", "predecessor_run_id"],
-    repair:["run_id","reason","supersede_checkpoints","retry_checkpoints","import_probes","retry_probes"],
+    repair:["run_id","reason","human_source","release_holds","supersede_checkpoints","retry_checkpoints","import_probes","retry_probes"],
     recover:["run_id","mode","checkpoint_id","assessment_seconds","preview_id","preview_hash"],
     question:["run_id","checkpoint_id","question","human_source"],
     amend:["alternative","batch","run_id","mode","specification","classification","preview_id","preview_hash"],
     adopt:["batch","run_id","mode","specification","classification","preview_id","preview_hash"],
     resolve: ["preview_id", "preview_hash", "approve", "run_id", "checkpoint_id", "spec_revision", "evidence_version", "choice", "human_source"],
-    status: ["run_id"], templates: ["reference"], resume: ["run_id", "model", "retry", "reason"],
+    status: ["run_id"], templates: ["reference"], resume: ["run_id", "model", "retry", "reason", "human_source"],
     attach: ["run_id", "reason"], detach: ["run_id", "reason"],
     continue: ["run_id", "batch", "decision", "reason"],
     publish: ["run_id", "branch", "title", "body", "draft", "accept", "reason"],
@@ -149,7 +149,7 @@ async function main(): Promise<void> {
     });
   } else if (action === "resume") {
     if (id) runId = id;
-    const record = await resumeFeature(config, repo, ui, id, model, request.retry === true, string(request.reason, "reason", true));
+    const record = await resumeFeature(config, repo, ui, id, model, request.retry === true, string(request.reason, "reason", true), string(request.human_source, "human_source", true));
     runId = record.run_id;
   } else if (action === "attach" || action === "detach") {
     if (!id) throw new Error("A full run UUID is required.");

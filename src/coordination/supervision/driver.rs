@@ -19,6 +19,10 @@ pub struct ProbeImport {
 pub struct DriverRepair {
     pub reason: String,
     #[serde(default)]
+    pub human_source: Option<String>,
+    #[serde(default)]
+    pub release_holds: Vec<Uuid>,
+    #[serde(default)]
     pub supersede_checkpoints: Vec<Uuid>,
     #[serde(default)]
     pub retry_checkpoints: Vec<Uuid>,
@@ -42,6 +46,10 @@ pub struct DriverRepairReceipt {
     pub actor: ActorId,
     pub at: DateTime<Utc>,
     pub reason: String,
+    #[serde(default)]
+    pub human_source: Option<String>,
+    #[serde(default)]
+    pub released_holds: Vec<Uuid>,
     pub superseded_checkpoints: Vec<Uuid>,
     pub replacement_checkpoints: Vec<Uuid>,
     pub imported_probes: Vec<ImportedProbe>,
@@ -203,7 +211,13 @@ pub(super) fn apply(
     event: EventId,
 ) -> CoreResult<()> {
     bounded(&repair.reason, 4000, "driver repair reason")?;
-    let count = repair.supersede_checkpoints.len()
+    if let Some(source) = &repair.human_source {
+        bounded(source, 2000, "human continuation source")?;
+    }
+    if !repair.release_holds.is_empty() && repair.human_source.is_none() {
+        return Err(invalid("releasing an answered operational hold requires the human continuation source"));
+    }
+    let count = repair.release_holds.len() + repair.supersede_checkpoints.len()
         + repair.retry_checkpoints.len()
         + repair.import_probes.len()
         + repair.retry_probes.len();
@@ -235,12 +249,27 @@ pub(super) fn apply(
         actor: ctx.actor_id(),
         at: Utc::now(),
         reason: repair.reason.clone(),
+        human_source: repair.human_source.clone(),
+        released_holds: vec![],
         superseded_checkpoints: vec![],
         replacement_checkpoints: vec![],
         imported_probes: vec![],
         retried_probes: vec![],
     };
     let mut checkpoints = std::collections::HashSet::new();
+    for id in &repair.release_holds {
+        if !checkpoints.insert(*id) { return Err(invalid("duplicate driver checkpoint operation")); }
+        let c = state.checkpoints.iter_mut().find(|c| c.id == *id).ok_or(CoreError::NotFound)?;
+        if c.spec_revision != state.revisions.last().unwrap().revision
+            || c.reason != "workflow-failure" || c.task_id.is_some() || c.answer.is_none()
+            || !matches!(c.status, CheckpointStatus::Decided | CheckpointStatus::Applied)
+            || !c.proposal.as_ref().is_some_and(|p| matches!(p.decision, Action::Escalate { .. })) {
+            return Err(invalid("only an answered run-level operational pause can be released; pending or product questions still require their exact answer"));
+        }
+        c.status = CheckpointStatus::Superseded;
+        receipt.released_holds.push(*id);
+        receipt.superseded_checkpoints.push(*id);
+    }
     for id in &repair.supersede_checkpoints {
         if !checkpoints.insert(*id) {
             return Err(invalid("duplicate driver checkpoint operation"));
@@ -294,18 +323,20 @@ pub(super) fn apply(
                 "checkpoint retry requires an undecided assessment or applied stop with attempts remaining",
             ));
         }
-        check_fresh(db, state, &old)?;
+        if let Some(task) = old.task_id { require_task(db, run.id, task)?; }
+        if let Some(candidate) = &old.candidate { validate_candidate(db, run, old.task_id, candidate)?; }
         let seconds = recovery::assessment_ceiling(db, run)?
-            .ok_or_else(|| invalid("checkpoint retry requires pinned assessment limits"))?;
+            .ok_or_else(|| invalid("checkpoint retry requires supervised controller configuration or an explicit assessment timeout"))?;
         let mut next = old.clone();
         next.id = Uuid::new_v4();
         next.status = CheckpointStatus::Pending;
         next.error = None;
         next.proposal = None;
         next.answer = None;
-        next.started_at = Some(Utc::now());
+        let started = Utc::now();
+        next.started_at = Some(started);
         next.assessment_deadline_at = Some(
-            (Utc::now() + chrono::Duration::seconds(seconds as i64)).min(
+            (started + chrono::Duration::seconds(seconds as i64)).min(
                 run.started_at + chrono::Duration::hours(run.limits.max_duration_hours as i64),
             ),
         );

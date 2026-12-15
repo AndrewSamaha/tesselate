@@ -210,24 +210,37 @@ Liaison permissions do not include task/review/evidence mutations or completion.
 
 ### Resume Reconciliation
 
-Resume checks current, non-superseded checkpoints before provisioning, resetting
-validation for retry, or dispatching work. Pending human questions return their
-exact checkpoint identity and the `feature resolve` next step. Applied stops and
-failed global assessments remain blocked with a `feature repair` diagnostic;
-a retry reason cannot supersede a stop or answer a human question.
+Ordinary resume checks active checkpoints before provisioning, resetting validation
+or dispatching work. `retry: true` with a Driver reason now performs audited
+operational recovery automatically: redundant failure stops are retired, stopped
+review/readiness assessments and failed assessments receive bounded replacements,
+and expired unstarted replacements can be prepared again within their remaining
+attempts. No historical error signature, manual checkpoint list, separately pinned
+default timeout, or extra recovery-preview approval is required. Explicit timeouts
+remain in force; explicitly supervised runs that omit the field use the same
+120-second default as normal execution. Unknown legacy configuration is not guessed.
 
-Answered global checkpoints and unapplied task answers use the existing
-apply/after-human path. The controller requests fresh reasoning from the recorded
-answer and reuses the same durable followup on restart. A human hold can therefore
-produce another explicit question; work does not start just because the old answer
-was applied. A later exact answer to that followup reaches subsequent supervisor
-packets through existing checkpoint history, without rewriting the earlier hold.
-Unknown task scope, stale answers and missing authorization are not inferred or
-silently repaired. Reconciliation does not replenish attempts or deadlines.
+An answered run-level workflow-failure pause can be released when the Driver
+supplies `human_source` attributing the person's explicit continuation request.
+The original answer and proposal remain unchanged in a superseded checkpoint;
+the native recovery receipt records the source and released IDs. Supervisor
+packets mark that answer as inactive history and include the release provenance.
+A free-text retry reason alone cannot release a human pause. Pending questions
+and product decisions still require their exact answer through `feature resolve`.
 
-This is controller recovery within the existing checkpoint model, not a new
-hold/release schema or an interpretation of natural-language retry reasons.
+Every pending replacement assessment refreshes its packet and evidence version
+from current coordinator facts before its remaining attempt starts, including
+review reconciliation rather than readiness alone. A stale historical packet is
+not grounds to deny reassessment, but task/candidate ownership, live/unknown work,
+independent reviews and exact-SHA final validation remain protected. Refresh does
+not rewrite the old packet, renew the replacement clock, or reset attempts.
 
+Recorded answers that are not explicitly released still follow the existing
+apply/after-human reasoning path. Resume reports the specific unresolved question,
+unknown task scope or exhausted assessment rather than dispatching past it. Neither
+normal resume nor automatic repair changes the specification, run clock, task/review
+budgets, or an admitted execution receipt. Recovery is one operator request, not a
+new implementation run and not permission to fabricate a pass.
 
 ## Controller Guarantees
 

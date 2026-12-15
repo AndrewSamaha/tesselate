@@ -1786,7 +1786,7 @@ fn shared_plan_registration_cannot_change_payload_or_claim_unknown_findings() {
 }
 
 fn driver_repair(reason: &str) -> DriverRepair {
-    DriverRepair { reason: reason.into(), supersede_checkpoints: vec![], retry_checkpoints: vec![], import_probes: vec![], retry_probes: vec![] }
+    DriverRepair { reason: reason.into(), human_source: None, release_holds: vec![], supersede_checkpoints: vec![], retry_checkpoints: vec![], import_probes: vec![], retry_probes: vec![] }
 }
 
 #[test]
@@ -1960,4 +1960,116 @@ fn driver_can_request_fresh_stop_assessment_without_erasing_history_or_refilling
     let state=f.command(Command::Start {checkpoint_id:next.id});
     assert_eq!(state.checkpoints.last().unwrap().attempts,2);
     assert!(f.command_as(&f.ctx,Command::RefreshCheckpoint {checkpoint_id:next.id,packet:json!({})}).is_err());
+}
+
+
+fn default_recovery_projection(f: &Fixture, supervision: Value) -> Run {
+    let run: Run = f.db.load(EntityKind::Run, &f.run.0.to_string()).unwrap().unwrap().0;
+    f.command(Command::RecordProjection { record: json!({"version":1,"run_id":f.run,"project_id":run.project_id,
+        "phase":"coding","workers":{},"spec":{"supervision":supervision}}) });
+    run
+}
+
+#[test]
+fn recovery_resolves_default_timeout_without_raising_original_limits() {
+    let f = Fixture::new();
+    f.initialize(Phase::Implementation);
+    let stopped = f.checkpoint(Action::Stop {});
+    f.command(Command::Apply {checkpoint_id:stopped.id});
+    let run = default_recovery_projection(&f, json!({"enabled":true}));
+    assert_eq!(recovery::assessment_ceiling(&f.db, &run).unwrap(), Some(120));
+    let state = f.command_as(&f.driver, Command::DriverRepair {repair:DriverRepair {
+        retry_checkpoints:vec![stopped.id],..driver_repair("Use the existing default, not an extra recovery approval")
+    }}).unwrap().value;
+    let next = state.checkpoints.last().unwrap();
+    assert_eq!(next.attempts, stopped.attempts);
+    assert_eq!(next.assessment_deadline_at.unwrap() - next.started_at.unwrap(), chrono::Duration::seconds(120));
+    assert_eq!(f.db.load::<Run>(EntityKind::Run,&f.run.0.to_string()).unwrap().unwrap().0,run);
+}
+
+#[test]
+fn recovery_timeout_defaults_do_not_guess_invalid_or_legacy_configuration() {
+    let f = Fixture::new();
+    f.initialize(Phase::Implementation);
+    for config in [json!(null), json!({}), json!({"enabled":false})] {
+        let run = default_recovery_projection(&f, config);
+        assert_eq!(recovery::assessment_ceiling(&f.db,&run).unwrap(),None);
+    }
+    for value in [json!(0),json!(7201),json!(-1),json!("120"),json!(null)] {
+        let run = default_recovery_projection(&f,json!({"enabled":true,"max_checkpoint_seconds":value}));
+        assert!(recovery::assessment_ceiling(&f.db,&run).is_err());
+    }
+    for seconds in [1,600,7200] {
+        let run = default_recovery_projection(&f,json!({"max_checkpoint_seconds":seconds}));
+        assert_eq!(recovery::assessment_ceiling(&f.db,&run).unwrap(),Some(seconds));
+    }
+}
+
+#[test]
+fn recovery_reassesses_stale_evidence_without_rewriting_history_or_resetting_attempts() {
+    let f = Fixture::new();
+    f.initialize(Phase::Implementation);
+    let stopped = f.checkpoint(Action::Stop {});
+    f.command(Command::Apply {checkpoint_id:stopped.id});
+    default_recovery_projection(&f,json!({"enabled":true}));
+    let mut state = f.state();
+    state.checkpoints.last_mut().unwrap().evidence_version = "historical-stale-evidence".into();
+    let old = state.checkpoints.last().unwrap().clone();
+    recovery_store(&f,EntityKind::Supervision,f.run.0.to_string(),json!(state));
+    let state = f.command_as(&f.driver,Command::DriverRepair {repair:DriverRepair {
+        retry_checkpoints:vec![old.id],..driver_repair("A stale packet requires fresh assessment, not a refusal to recover")
+    }}).unwrap().value;
+    let next = state.checkpoints.last().unwrap().clone();
+    assert_eq!(next.attempts,old.attempts);
+    let mut superseded = old.clone();
+    superseded.status = CheckpointStatus::Superseded;
+    assert_eq!(state.checkpoints.iter().find(|c|c.id==old.id).unwrap(),&superseded);
+    let state = f.command(Command::RefreshCheckpoint {checkpoint_id:next.id,packet:json!({"reviews":[]})});
+    let refreshed = state.checkpoints.last().unwrap();
+    assert_ne!(refreshed.evidence_version,"historical-stale-evidence");
+    assert_eq!(refreshed.started_at,next.started_at);
+    assert_eq!(refreshed.assessment_deadline_at,next.assessment_deadline_at);
+    assert_eq!(refreshed.attempts,next.attempts);
+}
+
+#[test]
+fn human_authorized_recovery_releases_only_answered_operational_pauses_atomically() {
+    let f = Fixture::new();
+    f.initialize(Phase::Implementation);
+    default_recovery_projection(&f,json!({"enabled":true}));
+    let state = f.command(Command::Open {key:"operational-pause".into(),reason:"workflow-failure".into(),task_id:None,candidate:None,
+        packet:json!({}),retrieval_limits:None});
+    let id = state.checkpoints.last().unwrap().id;
+    f.command(Command::Start {checkpoint_id:id});
+    let c = f.state().checkpoints.last().unwrap().clone();
+    f.command(Command::Propose {proposal:Proposal {checkpoint_id:id,spec_revision:c.spec_revision,evidence_version:c.evidence_version.clone(),
+        candidate:None,decision:Action::Escalate {question:Question {question:"Pause for controller diagnosis?".into(),
+            choices:vec!["hold".into(),"end".into()],recommendation:"hold".into(),rationale:"Operational failure".into(),blocked:"implementation".into()}},
+        finding_groups:vec![],summary:"Wait for operational diagnosis".into()}});
+    let pending = f.state();
+    let request = DriverRepair {human_source:Some("The human explicitly requested continuation after diagnosis".into()),
+        release_holds:vec![id],..driver_repair("Resume the same run")};
+    assert!(f.command_as(&f.driver,Command::DriverRepair {repair:request.clone()}).is_err());
+    assert_eq!(f.state(),pending);
+    f.command_as(&f.driver,Command::Resolve {checkpoint_id:id,spec_revision:c.spec_revision,evidence_version:c.evidence_version,
+        choice:"hold".into(),human_source:"The human selected hold".into()}).unwrap();
+    let before = f.state();
+    let without_source = DriverRepair {human_source:None,..request.clone()};
+    assert!(f.command_as(&f.driver,Command::DriverRepair {repair:without_source}).is_err());
+    let invalid_batch = DriverRepair {retry_checkpoints:vec![Uuid::new_v4()],..request.clone()};
+    assert!(f.command_as(&f.driver,Command::DriverRepair {repair:invalid_batch}).is_err());
+    assert_eq!(f.state(),before);
+    let state = f.command_as(&f.driver,Command::DriverRepair {repair:request.clone()}).unwrap().value;
+    let released = state.checkpoints.iter().find(|c|c.id==id).unwrap();
+    assert_eq!(released.status,CheckpointStatus::Superseded);
+    assert_eq!(released.answer,before.checkpoints.last().unwrap().answer);
+    assert_eq!(released.proposal,before.checkpoints.last().unwrap().proposal);
+    assert_eq!(released.attempts,before.checkpoints.last().unwrap().attempts);
+    assert_eq!(state.driver_repairs.last().unwrap().released_holds,vec![id]);
+    assert_eq!(state.driver_repairs.last().unwrap().human_source,request.human_source);
+    let product = f.checkpoint(Action::Escalate {question:Question {question:"Change product behavior?".into(),choices:vec!["keep".into(),"change".into()],
+        recommendation:"keep".into(),rationale:"Human owns behavior".into(),blocked:"implementation".into()}});
+    f.command_as(&f.driver,Command::Resolve {checkpoint_id:product.id,spec_revision:product.spec_revision,evidence_version:product.evidence_version,
+        choice:"keep".into(),human_source:"The human selected keep".into()}).unwrap();
+    assert!(f.command_as(&f.driver,Command::DriverRepair {repair:DriverRepair {release_holds:vec![product.id],..request}}).is_err());
 }

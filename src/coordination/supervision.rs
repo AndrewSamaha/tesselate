@@ -731,6 +731,7 @@ fn evidence_version(
             })
             .collect::<Vec<_>>(),
         &state.delivered_candidate,
+        &state.driver_repairs,
         &state.regression_plans,
         &state.verification_alternatives,
         state

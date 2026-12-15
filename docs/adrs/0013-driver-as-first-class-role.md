@@ -117,7 +117,12 @@ it into a passing check. The operation cannot fabricate independent reviews,
 replace final integration validation, resolve human-owned choices, reset attempt
 counters, change run limits, or modify live/ambiguous work. Superseding an applied
 stop is a deliberate Driver decision recorded with actor, reason and event ID.
-This extends D2's operational permissions, not worker or reviewer authority.
+This extends D2's operational permissions, not worker or reviewer authority. An explicitly attributed later human continuation can release an
+answered run-level operational pause through the same audited repair capability;
+the old answer remains in history and the native receipt records its release.
+This is not authority to answer a pending question or override a product choice.
+`resume` can assemble these operational repairs automatically; the human need not
+approve a new recovery ceremony or identify controller checkpoint IDs.
 
 Driver credential lifetime is 72 hours from issuance/renewal. Other roles retain
 12-hour defaults and assignment leases retain their separate lifetime. A running
