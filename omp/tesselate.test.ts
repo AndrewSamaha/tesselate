@@ -172,7 +172,7 @@ if(role==='supervisor') {
   const missingReadiness=packet.evidence.reason==='before-readiness' && (!readinessReviews.length || readinessReviews.some(r=>
     !r.id || !r.task_id || !r.round_id || !r.candidate?.commit_id || !r.task_author || r.reviewer===r.task_author || !r.passed || r.findings.length || r.unverified?.length ||
     new Set(readinessReviews.filter(other=>other.task_id===r.task_id).map(other=>other.reviewer)).size < r.required_reviewers));
-  const decision=repeatFailure?{action:'stop'}:resumeReconciliation && (packet.evidence.reason==='workflow-failure' || (packet.evidence.reason==='after-human' && humanChoices.at(-1)==='hold'))?recoveryQuestion:resumeReconciliation && packet.evidence.reason==='after-human'?{action:'continue'}:resumeReconciliation && packet.evidence.reason==='reviews-complete' && humanChoices.at(-1)!=='continue-after-diagnosis' && !releasedPause?{action:'stop'}:clarify?{action:'correct',goal:'Preserve the accepted README and implement only the acceptance artifact',required_checks:['Run the approved verification command; retain README unchanged']}:ask?{action:'escalate',question:{question:'Should selection behavior stay unchanged?',choices:['preserve','change'],recommendation:'preserve',rationale:'Product behavior must be decided by the human',blocked:'implementation'}}:packet.evidence.reason==='before-readiness'?{action:missingReadiness?'stop':'ready'}:findings.length?{action:'correct',goal:process.env.FIXTURE_FIXTURE_REPAIR==='1'?'Repair the seed assertion to the accepted lowercase literal without changing behavior; requirement acceptance':'Include the accepted text without expanding scope',required_checks:['Verify the missing acceptance phrase before correction and its presence after correction']}:{action:'continue'};
+  const decision=process.env.FIXTURE_DELEGATED_POLICY==='1' && packet.evidence.reason==='workflow-failure'?{action:'stop'}:repeatFailure?{action:'stop'}:resumeReconciliation && (packet.evidence.reason==='workflow-failure' || (packet.evidence.reason==='after-human' && humanChoices.at(-1)==='hold'))?recoveryQuestion:resumeReconciliation && packet.evidence.reason==='after-human'?{action:'continue'}:resumeReconciliation && packet.evidence.reason==='reviews-complete' && humanChoices.at(-1)!=='continue-after-diagnosis' && !releasedPause?{action:'stop'}:clarify?{action:'correct',goal:'Preserve the accepted README and implement only the acceptance artifact',required_checks:['Run the approved verification command; retain README unchanged']}:ask?{action:'escalate',question:{question:'Should selection behavior stay unchanged?',choices:['preserve','change'],recommendation:'preserve',rationale:'Product behavior must be decided by the human',blocked:'implementation'}}:packet.evidence.reason==='before-readiness'?{action:missingReadiness?'stop':'ready'}:findings.length?{action:'correct',goal:process.env.FIXTURE_FIXTURE_REPAIR==='1'?'Repair the seed assertion to the accepted lowercase literal without changing behavior; requirement acceptance':'Include the accepted text without expanding scope',required_checks:['Verify the missing acceptance phrase before correction and its presence after correction']}:{action:'continue'};
   process.stdout.write(JSON.stringify({checkpoint_id:packet.checkpoint_id,spec_revision:packet.spec_revision,evidence_version:packet.evidence_version,candidate:packet.candidate,decision,finding_groups:carried.length?carried.map(({action_id,...group})=>group):findings.length?(process.env.FIXTURE_MULTI_GROUP==='1'?findings.map(f=>({requirement_id:'acceptance',finding_ids:[f.id],classification:'implementation_defect',resolution:'correction-required',evidence_refs:[]})):[{requirement_id:'acceptance',finding_ids:findings.map(f=>f.id),classification:'implementation_defect',resolution:'correction-required',evidence_refs:[]}]):[],summary:missingReadiness?'Readiness requires the recorded, candidate-bound independent review verdicts.':process.env.FIXTURE_LOOSE_RECOVERY==='1' && decision.action==='stop'?'Operational clearance missing from review packet.':'Scoped assessment of the supplied immutable specification.'})+'\n');
 } else if(role==='planner') {
   const proposal=prompt.match(/^Independent planner ([AB])/)[1];
@@ -964,14 +964,14 @@ export async function runWorkflowSmoke(binary: string): Promise<void> {
   }
 }
 
-export async function runReasoningSmoke(binary: string, capacity = 2, missingAck = false, detached = false, escalate = false, transition?: "phase" | "adopt" | "timeout" | "final-only" | "retrieval" | "retrieval-notes" | "retrieval-repeat" | "correction-dispatch" | "crash-correction-dispatch" | "soft" | "crash-ack" | "crash-apply" | "crash-review" | "crash-reserve" | "crash-final-ack" | "crash-disposition" | "crash-validation" | "crash-complete" | "clarification" | "adopt-decline" | "adopt-verification" | "global-stop" | "crash-reservation-commit" | "crash-terminal-projection" | "new-regression" | "cross-round" | "two-corrections" | "alternative" | "crash-validation-live" | "crash-terminal-failure" | "review-policy" | "alternative-groups" | "crash-validation-reservation" | "launcher-recovery" | "public-status" | "fixture-repair" | "fixture-ambiguity" | "happy-path" | "stock-guidance" | "stock-cancel" | "stock-squad" | "stock-mismatched-ack" | "stock-unknown" | "checkpoint-recovery" | "shared-regression" | "shared-regression-crash" | "shared-regression-partial" | "shared-regression-legacy" | "driver-repair" | "readiness-reassessment" | "default-worker-deadline" | "resume-reconciliation" | "resume-pending-checkpoints" | "resume-auto-recovery" | "resume-malformed-recovery" | "resume-malformed-bound"): Promise<void> {
+export async function runReasoningSmoke(binary: string, capacity = 2, missingAck = false, detached = false, escalate = false, transition?: "delegated-policy" | "phase" | "adopt" | "timeout" | "final-only" | "retrieval" | "retrieval-notes" | "retrieval-repeat" | "correction-dispatch" | "crash-correction-dispatch" | "soft" | "crash-ack" | "crash-apply" | "crash-review" | "crash-reserve" | "crash-final-ack" | "crash-disposition" | "crash-validation" | "crash-complete" | "clarification" | "adopt-decline" | "adopt-verification" | "global-stop" | "crash-reservation-commit" | "crash-terminal-projection" | "new-regression" | "cross-round" | "two-corrections" | "alternative" | "crash-validation-live" | "crash-terminal-failure" | "review-policy" | "alternative-groups" | "crash-validation-reservation" | "launcher-recovery" | "public-status" | "fixture-repair" | "fixture-ambiguity" | "happy-path" | "stock-guidance" | "stock-cancel" | "stock-squad" | "stock-mismatched-ack" | "stock-unknown" | "checkpoint-recovery" | "shared-regression" | "shared-regression-crash" | "shared-regression-partial" | "shared-regression-legacy" | "driver-repair" | "readiness-reassessment" | "default-worker-deadline" | "resume-reconciliation" | "resume-pending-checkpoints" | "resume-auto-recovery" | "resume-malformed-recovery" | "resume-malformed-bound"): Promise<void> {
   binary = resolve(binary);
   const root = realpathSync(mkdtempSync(join(tmpdir(), "tesselate-reasoning-")));
   const repo = join(root, "sample"), state_dir = join(root, "state"), bin = join(root, "bin");
   const reviewerMinimum = transition === "review-policy" ? 3 : 2;
   const sharedRegression = ["shared-regression","shared-regression-crash","shared-regression-partial","shared-regression-legacy","driver-repair","checkpoint-recovery"].includes(transition!);
   const defaultWorkerDeadline = transition === "default-worker-deadline";
-  const env = { FIXTURE_RECOVERY_ALWAYS_MALFORMED:transition==="resume-malformed-bound"?"1":"0", FIXTURE_RECOVERY_MALFORMED:["resume-malformed-recovery","resume-malformed-bound"].includes(transition!)?"1":"0", FIXTURE_LOOSE_RECOVERY:["resume-auto-recovery","resume-malformed-recovery","resume-malformed-bound"].includes(transition!)?"1":"0", FIXTURE_RESUME_RECONCILIATION:["resume-reconciliation","resume-pending-checkpoints","resume-auto-recovery","resume-malformed-recovery","resume-malformed-bound"].includes(transition!)?"1":"0", FIXTURE_SHARED_REGRESSION:sharedRegression?"1":"0", FIXTURE_PARTIAL_RECONCILIATION:transition==="shared-regression-partial"?"1":"0", FIXTURE_CANCEL:transition==="stock-cancel"?"1":"0", FIXTURE_BAD_ACK:transition==="stock-mismatched-ack"?"1":"0", FIXTURE_HAPPY_PATH: ["happy-path","readiness-reassessment","default-worker-deadline"].includes(transition!) ? "1" : "0", FIXTURE_FIXTURE_REPAIR: ["fixture-repair","fixture-ambiguity"].includes(transition!) ? "1" : "0", FIXTURE_FIXTURE_AMBIGUITY: transition === "fixture-ambiguity" ? "1" : "0", FIXTURE_MULTI_GROUP: (sharedRegression || ["alternative-groups","correction-dispatch","crash-correction-dispatch"].includes(transition!)) ? "1" : "0", FIXTURE_CORRECTION_DISPATCH: ["correction-dispatch","crash-correction-dispatch"].includes(transition!) ? "1" : "0", TESSELATE_WORKER:"0", PATH: `${bin}:${process.env.PATH}`, TESSELATE_WORKSPACE_ROOT: root, FIXTURE_STATE: state_dir, FIXTURE_CUSTOM_WORKFLOW: "1", FIXTURE_SUPERVISION: "1", FIXTURE_SUPERVISION_CORRECTION: ["happy-path","readiness-reassessment","default-worker-deadline"].includes(transition!) ? "0" : "1", FIXTURE_MISSING_ACK: missingAck ? "1" : "0", FIXTURE_VALIDATION_STALL:transition==="crash-validation-live"?"1":"0", FIXTURE_RETRY_REVIEW:transition==="crash-terminal-failure"?"1":"0", FIXTURE_NEW_REGRESSION:(sharedRegression || ["new-regression","cross-round","two-corrections"].includes(transition!))?"1":"0", FIXTURE_MULTI_DEFECT:["cross-round","two-corrections"].includes(transition!)?"1":"0", FIXTURE_HOLD_A:transition==="two-corrections"?"1":"0", FIXTURE_CLARIFICATION:transition==="clarification"?"1":"0", FIXTURE_SOFT:transition==="soft"?"1":"0", FIXTURE_REASONING_RETRIEVAL:["retrieval","retrieval-notes","retrieval-repeat"].includes(transition!)?"1":"0", FIXTURE_RETRIEVAL_NOTES:transition==="retrieval-notes"?"1":"0", FIXTURE_RETRIEVAL_REPEAT:transition==="retrieval-repeat"?"1":"0", FIXTURE_FINAL_ONLY:transition==="final-only"?"1":"0", FIXTURE_TIMEOUT:transition==="timeout"?"1":"0", FIXTURE_ESCALATE: escalate ? "1" : "0", ...(detached ? { FREEHAND_HOME: join(root, "freehand-home") } : {}) };
+  const env = { FIXTURE_DELEGATED_POLICY:transition==="delegated-policy"?"1":"0", FIXTURE_RECOVERY_ALWAYS_MALFORMED:transition==="resume-malformed-bound"?"1":"0", FIXTURE_RECOVERY_MALFORMED:["resume-malformed-recovery","resume-malformed-bound"].includes(transition!)?"1":"0", FIXTURE_LOOSE_RECOVERY:["resume-auto-recovery","resume-malformed-recovery","resume-malformed-bound"].includes(transition!)?"1":"0", FIXTURE_RESUME_RECONCILIATION:["resume-reconciliation","resume-pending-checkpoints","resume-auto-recovery","resume-malformed-recovery","resume-malformed-bound"].includes(transition!)?"1":"0", FIXTURE_SHARED_REGRESSION:sharedRegression?"1":"0", FIXTURE_PARTIAL_RECONCILIATION:transition==="shared-regression-partial"?"1":"0", FIXTURE_CANCEL:transition==="stock-cancel"?"1":"0", FIXTURE_BAD_ACK:transition==="stock-mismatched-ack"?"1":"0", FIXTURE_HAPPY_PATH: ["delegated-policy","happy-path","readiness-reassessment","default-worker-deadline"].includes(transition!) ? "1" : "0", FIXTURE_FIXTURE_REPAIR: ["fixture-repair","fixture-ambiguity"].includes(transition!) ? "1" : "0", FIXTURE_FIXTURE_AMBIGUITY: transition === "fixture-ambiguity" ? "1" : "0", FIXTURE_MULTI_GROUP: (sharedRegression || ["alternative-groups","correction-dispatch","crash-correction-dispatch"].includes(transition!)) ? "1" : "0", FIXTURE_CORRECTION_DISPATCH: ["correction-dispatch","crash-correction-dispatch"].includes(transition!) ? "1" : "0", TESSELATE_WORKER:"0", PATH: `${bin}:${process.env.PATH}`, TESSELATE_WORKSPACE_ROOT: root, FIXTURE_STATE: state_dir, FIXTURE_CUSTOM_WORKFLOW: "1", FIXTURE_SUPERVISION: "1", FIXTURE_SUPERVISION_CORRECTION: ["delegated-policy","happy-path","readiness-reassessment","default-worker-deadline"].includes(transition!) ? "0" : "1", FIXTURE_MISSING_ACK: missingAck ? "1" : "0", FIXTURE_VALIDATION_STALL:transition==="crash-validation-live"?"1":"0", FIXTURE_RETRY_REVIEW:transition==="crash-terminal-failure"?"1":"0", FIXTURE_NEW_REGRESSION:(sharedRegression || ["new-regression","cross-round","two-corrections"].includes(transition!))?"1":"0", FIXTURE_MULTI_DEFECT:["cross-round","two-corrections"].includes(transition!)?"1":"0", FIXTURE_HOLD_A:transition==="two-corrections"?"1":"0", FIXTURE_CLARIFICATION:transition==="clarification"?"1":"0", FIXTURE_SOFT:transition==="soft"?"1":"0", FIXTURE_REASONING_RETRIEVAL:["retrieval","retrieval-notes","retrieval-repeat"].includes(transition!)?"1":"0", FIXTURE_RETRIEVAL_NOTES:transition==="retrieval-notes"?"1":"0", FIXTURE_RETRIEVAL_REPEAT:transition==="retrieval-repeat"?"1":"0", FIXTURE_FINAL_ONLY:transition==="final-only"?"1":"0", FIXTURE_TIMEOUT:["timeout","delegated-policy"].includes(transition!)?"1":"0", FIXTURE_ESCALATE: escalate ? "1" : "0", ...(detached ? { FREEHAND_HOME: join(root, "freehand-home") } : {}) };
   const previous = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
   Object.assign(process.env, env);
   try {
@@ -1044,40 +1044,6 @@ min_independent_reviewers = ${reviewerMinimum}
       const issued = JSON.parse(cli("--credential-file", credential_file, "credential", "issue", "--role", "driver", "--actor-name", "recovery-driver", "--idempotency-key", "recovery-driver"));
       config.driver_credential_file = issued.credential_file;
       await ext.attachDriver(config, record, "Relay the fixture human's scoped recovery answers");
-      if (transition === "delegated-policy") {
-        const before = nativeRun();
-        await assert.rejects((ext as any).extendPolicy(config, record, {review_seconds: 86_401, human_source: "Human", reason: "Too long"}), /duration/);
-        const extended = await (ext as any).extendPolicy(config, record, {
-          reason: "Reviewers need more time", human_source: "The human authorized four-hour reviews, retries and a 48-hour run extension",
-          extend_run_hours: 48, review_seconds: 14_400, attempts_per_label: 3,
-          retry_timed_out: ["reviewer-a", "reviewer-b"],
-        });
-        assert.equal(extended.status, "applied");
-        const after = nativeRun();
-        assert.equal(after.started_at, before.started_at);
-        assert.deepEqual(after.limits, before.limits, "pinned task/review limits unchanged");
-        assert.equal(after.deadline_extensions.reduce((sum: number, item: any) => sum + item.hours, 0), 48);
-        const state = snapshot();
-        assert.equal(state.authorization_grants.length, 1);
-        assert.equal(state.attempts.filter((a: any) => a.retry_authorized === true).length, 2);
-        assert.ok(state.attempts.every((a: any) => a.outcome !== "timed_out" || a.retry_authorized !== true || a.outcome === "interrupted"));
-        assert.equal(record.review_seconds_override, 14_400);
-        const retry = JSON.parse(cli("--credential-file", credential_file, "call", "tesselate.v1.supervision.command", "--params", JSON.stringify({
-          run_id: id, expected_version: state.version,
-          command: {kind: "reserve_attempt", attempt: {id: randomUUID(), label: "reviewer-a", role: "reviewer", task_id: null,
-            started_at: new Date().toISOString(), deadline_at: new Date(Date.now() + 4 * 3600_000).toISOString(),
-            outcome: "reserved", receipt: null}},
-        }), "--idempotency-key", "long-review"));
-        assert.ok(retry.value, "granted four-hour reviewer attempt is admitted");
-        assert.throws(() => cli("--credential-file", credential_file, "call", "tesselate.v1.supervision.command", "--params", JSON.stringify({
-          run_id: id, expected_version: retry.value.version,
-          command: {kind: "reserve_attempt", attempt: {id: randomUUID(), label: "coder-too-long", role: "coder", task_id: null,
-            started_at: new Date().toISOString(), deadline_at: new Date(Date.now() + 4 * 3600_000).toISOString(),
-            outcome: "reserved", receipt: null}},
-        }), "--idempotency-key", "long-coder"));
-        console.log("PASS delegated policy: attributed grant extends run and review budgets, admits four-hour reviews, retries only timed-out attempts");
-        return;
-      }
       const hold = snapshot().checkpoints.find(c => c.status === "needs-human");
       const answer = (checkpoint, choice) => ({checkpoint_id:checkpoint.id,spec_revision:checkpoint.spec_revision,evidence_version:checkpoint.evidence_version,choice,human_source:`Fixture human explicitly selected ${choice} for ${checkpoint.id}`});
       const noCode = () => {
@@ -1576,11 +1542,37 @@ else{const id=readdirSync(join(config.state_dir,"omp-runs")).find(ext.isRunId);a
       assert.equal(reviews.length,2);assert.ok(reviews.every(r=>!r.passed && r.unverified.length===1));
       return;
     }
-    if(transition==="timeout") {
+    if(transition==="timeout" || transition==="delegated-policy") {
       const testedSpec={...spec,supervision:{...spec.supervision,max_review_seconds:1}};
       await assert.rejects(ext.startFeature(config,repo,testedSpec,ui,undefined,{graph}),/hard execution budget/);
       const id=readdirSync(join(state_dir,"omp-runs")).find(ext.isRunId)!;
       const record=ext.workflowRecord(config,repo,id);
+      if (transition === "delegated-policy") {
+        const snapshot = () => JSON.parse(cli("--credential-file",credential_file,"call","tesselate.v1.supervision.snapshot","--params",JSON.stringify({run_id:id})));
+        const before = snapshot().attempts.filter(a => a.outcome === "timed_out");
+        assert.equal(before.length,2);
+        const issued = JSON.parse(cli("--credential-file",credential_file,"credential","issue","--role","driver","--actor-name","policy-driver","--idempotency-key","policy-driver"));
+        config.driver_credential_file = issued.credential_file;
+        await ext.attachDriver(config,record,"Human approved retrying the timed-out reviewers");
+        await ext.extendPolicy(config,record,{human_source:"Human approved four-hour reviews, three attempts and a 48-hour extension",reason:"Retry incomplete reviews",extend_run_hours:48,review_seconds:14_400,attempts_per_label:3,retry_timed_out:before.map(a=>a.label)});
+        assert.equal(record.review_seconds_override,14_400);
+        process.env.FIXTURE_TIMEOUT="0";
+        record.review_seconds_override=undefined;
+        await ext.resumeRecord(config,record,ui,undefined,true,"Retry the two timed-out reviews with the human-approved policy");
+        assert.equal(record.phase,"done");
+        const after=snapshot();
+        for (const prior of before) {
+          const retained=after.attempts.find(a=>a.id===prior.id);
+          assert.equal(retained.outcome,"timed_out");assert.equal(retained.receipt,prior.receipt);
+          const retry=after.attempts.find(a=>a.label===prior.label && a.id!==prior.id);
+          assert.equal(retry.outcome,"succeeded");
+          assert.equal(Date.parse(retry.deadline_at)-Date.parse(retry.started_at),14_400_000);
+          const receipt=JSON.parse(readFileSync(record.workers[retry.label].attempt.receipt,"utf8"));
+          assert.equal(receipt.launched,true);assert.equal(receipt.timed_out,false);
+        }
+        console.log("PASS delegated policy: real timed-out reviewers retry with fresh IDs, retained receipts and applied four-hour budgets");
+        return;
+      }
       const launches=readFileSync(join(state_dir,"worker-launches.jsonl"),"utf8").trim().split("\n").length;
       if(transition==="timeout") {
         const state=JSON.parse(cli("--credential-file",credential_file,"call","tesselate.v1.supervision.snapshot","--params",JSON.stringify({run_id:id})));
@@ -1785,6 +1777,8 @@ else{const id=readdirSync(join(config.state_dir,"omp-runs")).find(ext.isRunId);a
       assert.equal(replacement.packet.dispatch_only,true);assert.deepEqual(replacement.packet.unresolved_groups,[]);
       assert.deepEqual(replacement.proposal.decision,{action:"continue"});
       assert.deepEqual([...new Set(replacement.packet.applied_corrections.map((c:any)=>c.action_id))],[action.id]);
+      assert.deepEqual(replacement.packet.applied_corrections[0].finding_ids,[finding.id]);
+      assert.equal(replacement.packet.applied_corrections[0].correction,undefined,"authoritative prose is referenced, not duplicated");
       const coders=launches().filter(w=>w.role==="coder");
       assert.equal(coders.length,2,"only the remaining coder attempt runs");
       const brief=JSON.parse(coders[1].correction);

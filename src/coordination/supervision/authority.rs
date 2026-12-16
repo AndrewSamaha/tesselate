@@ -697,9 +697,9 @@ pub(super) fn apply(
                 .iter()
                 .filter(|a| a.label == attempt.label)
                 .count()
-                >= 2
+                >= state.attempts_per_label.unwrap_or(2) as usize
             {
-                return Err(invalid("two-attempt hard retry budget exhausted"));
+                return Err(invalid("hard retry budget exhausted"));
             }
             if state
                 .attempts
@@ -1063,16 +1063,11 @@ pub(super) fn resolve_findings(
     Ok(())
 }
 
-/// Granted reviewer budgets may exceed the default two-hour hard cap; the run
-/// deadline still bounds every attempt, and no grant extends another role's cap.
-fn attempt_ceiling(state: &SupervisionState, run: &Run, attempt: &ExecutionAttempt) -> chrono::Duration {
-    let granted = state
-        .authorization_grants
-        .iter()
-        .filter(|grant| grant.revoked_at.is_none() && grant.expires_at > Utc::now() && grant.scope.actions.contains(&GrantAction::BudgetChange))
-        .filter_map(|grant| grant.scope.review_seconds_max)
-        .max()
-        .unwrap_or(0);
-    let seconds = if attempt.role == "reviewer" { granted.max(7_200) } else { 7_200 };
+/// Applied budgets survive consumption or expiry of the grant that authorized them.
+fn attempt_ceiling(_state: &SupervisionState, run: &Run, attempt: &ExecutionAttempt) -> chrono::Duration {
+    let seconds = match attempt.role.as_str() {
+        "reviewer" => run.review_seconds.unwrap_or(7_200).max(7_200),
+        _ => 7_200,
+    };
     chrono::Duration::seconds(seconds as i64).min(run.effective_deadline() - attempt.started_at)
 }

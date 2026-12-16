@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { attemptDeadline } from "../tesselate.ts";
+import { attemptDeadline, effectiveRunDeadline } from "../tesselate.ts";
 
 const startedAt = "2026-12-15T17:25:00.000Z";
 const started = Date.parse(startedAt);
@@ -25,3 +25,8 @@ try {
   Date.now = originalNow;
 }
 console.log("PASS attempt deadlines: setup delay, exact two-hour boundary, shorter budgets, run/checkpoint caps and no clock renewal");
+
+const run = {started_at:startedAt, limits:{max_duration_hours:24,max_task_retries:2,max_review_rounds:3}, deadline_extensions:[{hours:48}]};
+assert.equal(effectiveRunDeadline(run), started + 72 * 3600_000);
+assert.equal(effectiveRunDeadline(), Infinity);
+assert.equal(Date.parse(attemptDeadline(new Date(started + 25 * 3600_000).toISOString(), 14_400, effectiveRunDeadline(run))), started + 29 * 3600_000);

@@ -218,7 +218,7 @@ pub(in crate::cli) fn run(
         )
         .into());
     }
-    let driving = matches!(action, GraphAction::Start | GraphAction::Continue | GraphAction::Resume);
+    let driving = matches!(action, GraphAction::Start | GraphAction::Continue | GraphAction::Resume | GraphAction::Extend | GraphAction::Repair);
     // Capture stdin before detaching; private requests are intents, not run-state authority.
     let captured_request;
     let request = if driving && request == Some(Path::new("-")) {
@@ -232,7 +232,7 @@ pub(in crate::cli) fn run(
         private_file(&captured_request, &bytes)?;
         Some(captured_request.as_path())
     } else { request };
-    let request_value: Value = if driving {
+    let request_value: Value = if driving || matches!(action, GraphAction::Status) {
         request.filter(|p| !p.as_os_str().is_empty())
             .map(|p| -> Result<Value, CliError> { Ok(serde_json::from_slice(&fs::read(p)?)?) })
             .transpose()?.unwrap_or_else(|| json!({}))

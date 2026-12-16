@@ -105,6 +105,21 @@ in a loop. A valid retrieval response is a successful intermediate protocol step
 not a decision, review pass, or completed assessment. Exhaustion and stale or
 denied evidence still fail closed.
 
+### Bounded Repair Of An Exhausted Task Budget
+
+The supervised repair prompt offers only choices the controller can actually
+honor. "Try one more round" records the person's exact answer as a typed
+`attempt_budget_grants` entry naming the task, the retry mode, and the limits
+that were pinned when they answered. Within 30 minutes, `tasks.repair` accepts
+that grant once: it reopens the task without resetting spent attempts, raises
+only enough retry/round room for one assignment, and leaves review, validation,
+quorum, and specification gates unchanged. Dispatching that later round may
+reuse the correction authority the grant named even though the task revision
+has moved beyond the normal dispatch window; the exception is spent on that
+dispatch, so a stale or reused grant cannot reopen another round. Without a
+matching unexpired grant, supervised repair is refused rather than silently
+changing pinned limits. Attempt history and the original receipts stay intact.
+
 ## Dispatching An Applied Correction
 
 A reviews-complete assessment already supplies the semantic correction. The next
@@ -113,8 +128,12 @@ it does not regroup those findings or create another correction action.
 
 For the current specification, task, repository, candidate and finding IDs, the
 controller verifies the exact proposal against its applied reviews-complete
-checkpoint. It puts pending original actions and checks in `applied_corrections`,
-leaves `unresolved_groups` empty, and marks the packet `dispatch_only`. The prompt
+checkpoint. It lists the applied action IDs and their original finding IDs in
+`applied_corrections`, leaves `unresolved_groups` empty, and marks the packet
+`dispatch_only`. Full goals and checks remain in the authoritative action ledger;
+the bounded packet does not duplicate uncapped correction prose. Prior-decision
+history is likewise reduced to IDs, reasons, actions and summaries bounded at 500
+characters; neither reference changes an action's authority. The prompt
 and coordinator both require continue, escalate, or stop with no finding groups.
 The original action IDs, checks and unresolved groups still reach the coder;
 resolved groups are not reissued.

@@ -1485,8 +1485,20 @@ impl TaskEngine {
         }
         let (mut record, task_revision) = self.load_task(request.task_id)?;
         let (mut run, run_revision) = self.load_run(record.task.run_id)?;
-        if super::supervision::snapshot(&self.db, run.id)?.is_some_and(|(state,_)|!state.revisions.is_empty()) {
-            return Err(CoreError::Invalid("supervised budget changes require a separate exact policy-authorized preview; repair cannot reset pinned attempts or limits".into()));
+        let supervised = super::supervision::snapshot(&self.db, run.id)?;
+        let mut repair_grant = None;
+        if let Some((state, _)) = &supervised {
+            if !state.revisions.is_empty() {
+                if request.mode != RepairMode::RetryOnce {
+                    return Err(CoreError::Invalid("supervised repair cannot reset attempt history; use one bounded retry".into()));
+                }
+                let grant = state.attempt_budget_grants.iter().rev().find(|grant| {
+                    grant.task_id == request.task_id && grant.mode == request.mode
+                        && grant.consumed_at.is_none() && grant.at > Utc::now() - chrono::Duration::minutes(30)
+                }).cloned().ok_or_else(|| CoreError::Invalid(
+                    "supervised budget changes require an exact, unexpired human-sourced attempt grant".into()))?;
+                repair_grant = Some(grant);
+            }
         }
         if record.task.run_id != request.run_id || run.id != request.run_id {
             return Err(CoreError::Invalid("task does not belong to this run".into()));
@@ -1520,7 +1532,7 @@ impl TaskEngine {
                 ));
             }
         }
-        let old_limits = run.limits.clone();
+        let prior_limits = run.limits.clone();
         let old_attempts = record.task.attempts;
         let old_status = record.task.status;
         let review_rounds = self
@@ -1540,6 +1552,14 @@ impl TaskEngine {
                 run.limits.max_task_retries = run.limits.max_task_retries.max(record.task.attempts);
             }
             RepairMode::ResetAttempts => record.task.attempts = 0,
+        }
+        if repair_grant.is_some() {
+            let grant = repair_grant.as_ref().unwrap();
+            run.limits.max_task_retries = run.limits.max_task_retries.max(record.task.attempts);
+            run.limits.max_review_rounds = run.limits.max_review_rounds.max(review_rounds + 1);
+            if grant.previous_max_task_retries > run.limits.max_task_retries || grant.previous_max_review_rounds > run.limits.max_review_rounds {
+                return Err(CoreError::Invalid("attempt grant no longer matches the pinned run limits".into()));
+            }
         }
         run.limits.max_review_rounds = run.limits.max_review_rounds.max(review_rounds + 1);
         run.status = RunStatus::Active;
@@ -1577,7 +1597,7 @@ impl TaskEngine {
                 "previous_status":old_status,
                 "previous_attempts":old_attempts,
                 "attempts":record.task.attempts,
-                "previous_limits":old_limits,
+                "previous_limits":prior_limits,
                 "limits":run.limits,
             }),
         );

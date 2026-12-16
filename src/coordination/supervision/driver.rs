@@ -47,6 +47,19 @@ pub struct AssessmentGrant {
     pub next_limit: u32,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AttemptBudgetGrant {
+    pub grant_id: Uuid,
+    pub task_id: TaskId,
+    pub previous_max_task_retries: u32,
+    pub previous_max_review_rounds: u32,
+    pub mode: RepairMode,
+    pub human_source: String,
+    pub at: DateTime<Utc>,
+    #[serde(default)]
+    pub consumed_at: Option<DateTime<Utc>>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GrantAction {
@@ -120,6 +133,14 @@ pub struct DelegatedPolicy {
     pub task_id: Option<TaskId>,
     #[serde(default)]
     pub candidate: Option<CommitRef>,
+    #[serde(default)]
+    pub repair: Option<RepairRequest>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RepairRequest {
+    pub authorize: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -149,6 +170,8 @@ pub struct DriverRepairReceipt {
     pub replacement_checkpoints: Vec<Uuid>,
     pub imported_probes: Vec<ImportedProbe>,
     pub retried_probes: Vec<String>,
+    #[serde(default)]
+    pub attempt_budget_grants: Vec<AttemptBudgetGrant>,
 }
 
 fn text<'a>(v: &'a Value, key: &str) -> CoreResult<&'a str> {
@@ -351,6 +374,7 @@ pub(super) fn apply(
         replacement_checkpoints: vec![],
         imported_probes: vec![],
         retried_probes: vec![],
+        attempt_budget_grants: vec![],
     };
     let mut checkpoints = std::collections::HashSet::new();
     for id in &repair.release_holds {
@@ -698,15 +722,14 @@ pub(super) fn issue_grant(
         session_id: ctx.session_id(),
         event_id: event,
     };
-    if let Some(one_shot) = state
+    if let Some(existing) = state
         .authorization_grants
         .iter()
         .find(|existing| existing.one_shot && existing.human_source == grant.human_source && existing.scope == grant.scope && existing.expires_at > now)
     {
-        return Err(invalid(&format!(
-            "an equivalent one-shot grant {} is already pending; cite it instead of issuing another",
-            one_shot.id
-        )));
+        // Repeating an identical human instruction is idempotent: the existing
+        // grant already carries the same scope, ceilings and provenance.
+        return Ok(existing.clone());
     }
     if run.status == RunStatus::Active {
         // Grants qualify authority; they do not resume stopped work.
@@ -807,6 +830,11 @@ pub(super) fn delegated_authority(
         return authorize(state, action, request.task_id, request.candidate.as_ref(), None, Utc::now())
             .and_then(|grant| if grant.id == grant_id { Ok(grant) } else { Err(invalid("cited grant is not the covering authority for this action")) });
     }
+    // A batch may apply several changes under one instruction. Reuse any
+    // covering grant already issued for this scope instead of duplicating it.
+    if let Ok(covering) = authorize(state, action, request.task_id, request.candidate.as_ref(), None, Utc::now()) {
+        return Ok(covering);
+    }
     let Some(source) = request.human_source.clone() else {
         return Err(invalid("supply a covering grant_id or the human instruction authorizing this change"));
     };
@@ -837,40 +865,76 @@ pub(super) fn apply_delegated(
     request: &DelegatedPolicy,
     event: EventId,
 ) -> CoreResult<Vec<GrantAction>> {
-    let mut applied = vec![];
-    let mut extension = None;
-    if let Some(hours) = request.extend_run_hours {
-        let grant = delegated_authority(ctx, run, state, request, GrantAction::DeadlineExtend, event)?;
-        if hours == 0 {
-            return Err(invalid("a run extension must be positive"));
-        }
-        run.deadline_extensions.push(crate::core::DeadlineExtension { grant_id: grant.id, hours, reason: request.reason.clone().unwrap_or_else(|| "Delegated run extension".into()), at: Utc::now() });
-        extension = Some(grant);
-        applied.push(GrantAction::DeadlineExtend);
+    let mut actions = vec![];
+    if request.extend_run_hours.is_some() { actions.push(GrantAction::DeadlineExtend); }
+    if request.review_seconds.is_some() || request.worker_seconds.is_some() { actions.push(GrantAction::BudgetChange); }
+    if request.review_quorum.is_some() { actions.push(GrantAction::ReviewWaive); }
+    if request.attempts_per_label.is_some() { actions.push(GrantAction::AttemptRetry); }
+    if request.repair.is_some() { actions.push(GrantAction::AttemptRetry); }
+    if !request.retry_timed_out.is_empty() { actions.push(GrantAction::ReviewRetry); }
+    if actions.is_empty() { return Err(invalid("supply at least one delegated policy change")); }
+
+    // One human instruction authorizes the whole batch. Resolve (or create) a
+    // single covering grant carrying every requested ceiling, then apply each
+    // change against it so a later, larger request cannot reuse a smaller one.
+    if request.repair.is_some() && request.review_seconds.is_some() {
+        return Err(invalid("repair and execution-budget changes must be separate human decisions"));
     }
-    for (value, action, current) in [
-        (request.review_seconds, GrantAction::BudgetChange, run.review_seconds),
-        (request.worker_seconds, GrantAction::BudgetChange, run.worker_seconds),
-    ] {
-        if let Some(seconds) = value {
-            if !(1..=86_400).contains(&seconds) {
-                return Err(invalid("delegated duration must be 1 second to 24 hours"));
-            }
-            let grant = delegated_authority(ctx, run, state, request, action, event)?;
-            if action == GrantAction::BudgetChange {
-                authorize(state, action, request.task_id, request.candidate.as_ref(), Some(seconds as u64), Utc::now())?;
-            }
-            if let Some(current) = current { if seconds < current { return Err(invalid("delegated budgets may raise but not lower the running allowance")); } }
-            if request.review_seconds == value { run.review_seconds = Some(seconds); } else { run.worker_seconds = Some(seconds); }
-            let _ = grant;
-            if !applied.contains(&action) { applied.push(action); }
+    let review_ceiling = request.review_seconds.or(request.worker_seconds);
+    let grant = if let Some(grant_id) = request.grant_id {
+        let grant = state.authorization_grants.iter().find(|grant| grant.id == grant_id).cloned()
+            .ok_or(CoreError::NotFound)?;
+        if grant.revoked_at.is_some() || grant.expires_at <= Utc::now() || (grant.one_shot && grant.consumed_at.is_some()) {
+            return Err(invalid("cited grant is expired, revoked or already consumed"));
         }
+        if !actions.iter().all(|action| grant.scope.actions.contains(action)) {
+            return Err(invalid("cited grant does not cover every requested change"));
+        }
+        grant
+    } else {
+        let Some(source) = request.human_source.clone() else {
+            return Err(invalid("supply a covering grant_id or the human instruction authorizing this change"));
+        };
+        let one_shot = GrantRequest {
+            scope: GrantScope {
+                actions: actions.clone(),
+                tasks: request.task_id.map(|task| vec![task]),
+                candidates: request.candidate.as_ref().map(|candidate| vec![candidate.commit_id.clone()]),
+                review_seconds_max: review_ceiling,
+                run_extension_hours_max: request.extend_run_hours,
+                review_quorum_min: request.review_quorum,
+                require_per_action_for: vec![],
+            },
+            human_source: source,
+            reason: request.reason.clone().unwrap_or_else(|| "Per-action delegated policy change".into()),
+            expires_in_minutes: 30,
+            one_shot: true,
+        };
+        issue_grant(ctx, run, state, &one_shot, event)?
+    };
+
+    if let Some(hours) = request.extend_run_hours {
+        if hours == 0 { return Err(invalid("a run extension must be positive")); }
+        if grant.scope.run_extension_hours_max.is_some_and(|ceiling| hours > ceiling) {
+            return Err(invalid("run extension exceeds the amount this grant authorizes"));
+        }
+        run.deadline_extensions.push(crate::core::DeadlineExtension { grant_id: grant.id, hours,
+            reason: request.reason.clone().unwrap_or_else(|| "Delegated run extension".into()), at: Utc::now() });
+    }
+    for seconds in [request.review_seconds, request.worker_seconds].into_iter().flatten() {
+        if !(1..=86_400).contains(&seconds) {
+            return Err(invalid("delegated duration must be 1 second to 24 hours"));
+        }
+        if grant.scope.review_seconds_max.is_some_and(|ceiling| seconds > ceiling) {
+            return Err(invalid("duration exceeds the amount this grant authorizes"));
+        }
+        if request.review_seconds == Some(seconds) { run.review_seconds = Some(seconds); }
+        else { run.worker_seconds = Some(seconds); }
     }
     if let Some(quorum) = request.review_quorum {
         if quorum > 16 {
             return Err(invalid("review quorum must be at most 16"));
         }
-        let grant = delegated_authority(ctx, run, state, request, GrantAction::ReviewWaive, event)?;
         // A quorum reduction is a waiver, not a spend: the grant must state the
         // floor it permits. An approved review grant alone cannot drop the gate.
         let floor = grant.scope.review_quorum_min.unwrap_or(u32::MAX);
@@ -878,35 +942,34 @@ pub(super) fn apply_delegated(
             return Err(invalid("review quorum is below the floor authorized by this grant"));
         }
         state.review_quorum = Some(quorum);
-        applied.push(GrantAction::ReviewWaive);
+    }
+    if let Some(repair) = &request.repair {
+        if !repair.authorize {
+            return Err(invalid("a repair grant must explicitly authorize reopening the exact task budget"));
+        }
+        let task = request.task_id.ok_or_else(|| invalid("a repair grant requires the exact task"))?;
+        if grant.scope.tasks.as_ref().is_none_or(|tasks| !tasks.contains(&task)) {
+            return Err(invalid("a repair grant must name the exact task it reopens"));
+        }
+        state.attempt_budget_grants.push(AttemptBudgetGrant {
+            grant_id: grant.id, task_id: task, previous_max_task_retries: run.limits.max_task_retries,
+            previous_max_review_rounds: run.limits.max_review_rounds, mode: RepairMode::RetryOnce,
+            human_source: grant.human_source.clone(), at: Utc::now(), consumed_at: None,
+        });
     }
     if let Some(attempts) = request.attempts_per_label {
         if !(2..=8).contains(&attempts) { return Err(invalid("attempt allowance must be 2..8")); }
-        let grant = delegated_authority(ctx, run, state, request, GrantAction::AttemptRetry, event)?;
         state.attempts_per_label = Some(attempts);
-        let _ = grant;
-        applied.push(GrantAction::AttemptRetry);
     }
     for label in &request.retry_timed_out {
         bounded(label, 300, "worker label")?;
-        let grant = delegated_authority(ctx, run, state, request, GrantAction::ReviewRetry, event)?;
-        let attempt = state.attempts.iter_mut().find(|attempt| &attempt.label == label)
+        let attempt = state.attempts.iter_mut().rev().find(|attempt| &attempt.label == label)
             .ok_or_else(|| invalid("retry names an unknown execution attempt"))?;
         if attempt.outcome != AttemptOutcome::TimedOut {
             return Err(invalid("only a terminal timed-out attempt can be retried by this operation"));
         }
-        attempt.outcome = AttemptOutcome::Interrupted;
         attempt.retry_authorized = Some(true);
-        consume_one_shot(state, grant.id, Utc::now());
-        applied.push(GrantAction::ReviewRetry);
     }
-    if extension.is_some() {
-        for grant in state.authorization_grants.iter_mut().filter(|grant| grant.one_shot && grant.consumed_at.is_none()) {
-            grant.consumed_at = Some(Utc::now());
-        }
-    }
-    if applied.is_empty() { return Err(invalid("supply at least one delegated policy change")); }
-    applied.sort_by_key(|action| format!("{action:?}"));
-    applied.dedup();
-    Ok(applied)
+    consume_one_shot(state, grant.id, Utc::now());
+    Ok(actions)
 }

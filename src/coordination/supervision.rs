@@ -15,7 +15,7 @@ mod authority;
 mod retrieval;
 mod recovery;
 mod driver;
-pub use driver::{AuthorizationGrant, DelegatedPolicy, DriverRepair, DriverRepairReceipt, GrantAction, GrantRequest, GrantScope, ProbeImport};
+pub use driver::{AttemptBudgetGrant, AuthorizationGrant, DelegatedPolicy, DriverRepair, DriverRepairReceipt, GrantAction, GrantRequest, GrantScope, ProbeImport, RepairRequest};
 pub use recovery::RecoveryPreview;
 pub use authority::*;
 pub use retrieval::*;
@@ -302,6 +302,8 @@ pub struct SupervisionState {
     pub review_quorum: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempts_per_label: Option<u32>,
+    #[serde(default)]
+    pub attempt_budget_grants: Vec<AttemptBudgetGrant>,
     #[serde(default)]
     pub actions: Vec<ActionIntent>,
     #[serde(default)]
@@ -900,6 +902,7 @@ pub fn execute(
     let stored_revision = old.as_ref().map(|(_, revision)| *revision);
     let mut state = old.map(|(state, _)| state).unwrap_or(SupervisionState {
         run_id: run.id,
+        attempt_budget_grants: vec![],
         version: 0,
         legacy_specification: None,
         revisions: vec![],
@@ -1774,15 +1777,28 @@ pub fn execute(
                 let intent = intent.ok_or_else(|| {
                     invalid("dispatch requires an exact task/candidate action intent")
                 })?;
+                // A human-authorized additional round preserves the correction's
+                // authority but changes the task revision by more than the normal
+                // dispatch window. Only that recorded grant may reopen it.
+                let granted = state.attempt_budget_grants.iter().any(|grant| {
+                    grant.task_id == *task_id && grant.mode == RepairMode::RetryOnce
+                        && grant.at > Utc::now() - chrono::Duration::minutes(30)
+                });
                 if !intent.task_revision.is_some_and(|revision| {
                     task_revision >= revision && task_revision <= revision + 2
-                }) {
+                }) && !granted {
                     return Err(invalid(
                         "historical action intent cannot dispatch a later task/review round",
                     ));
                 }
                 intent.id.clone()
             };
+            if let Some(grant) = state.attempt_budget_grants.iter_mut().find(|grant| {
+                grant.task_id == *task_id && grant.consumed_at.is_none()
+                    && grant.at > Utc::now() - chrono::Duration::minutes(30)
+            }) {
+                grant.consumed_at = Some(Utc::now());
+            }
             let ids: Vec<Uuid> = state
                 .instructions
                 .iter()

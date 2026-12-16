@@ -2,7 +2,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, closeSync, constants, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import type { Stats } from "node:fs";
-import { dirname, isAbsolute, join, relative } from "node:path";
+import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { listWorkflowTemplates, parseWorkflowGraph, producesCommit, readWorkflowTemplate, saveWorkflowTemplate, workflowDependencies } from "./workflow.ts";
@@ -36,7 +36,7 @@ type DesignDecision = ({ status: "ready"; ux: UXBrief } & PlanChoice)
 type SelectedPlan = PlanChoice & { proposal: PlanProposal; ux?: UXBrief };
 type Limits = { max_task_retries: number; max_review_rounds: number; max_concurrent_assignments?: number; max_duration_hours?: number };
 type DriverAttachment = { actor_id: string; session_id: string; attached_at: string; detached_at: string | null };
-type RunSummary = { driver?: DriverAttachment; id: string; status: string; goal: string; limits?: Limits;
+type RunSummary = { started_at?: string; deadline_extensions?: Array<{hours:number}>; review_seconds?:number; worker_seconds?:number; driver?: DriverAttachment; id: string; status: string; goal: string; limits?: Limits;
   comparison?: { workflow: Workflow; candidates: [string, string]; winner?: Winner | null } };
 type RepairResult = { run: RunSummary; task: TaskState };
 type TaskState = { id: string; status: string; attempts?: number; owner?:string; submitted_commits?:Array<{repository_id:string;commit_id:string}> };
@@ -92,9 +92,9 @@ export type RunRecord = TaskLane & ValidationState & {
   supervision_revision?: number;
   supervisor_waiting?: { checkpoint_id: string; spec_revision: number; evidence_version: string; question: unknown };
   review_seconds_override?: number;
-  worker_seconds_override?: number;
   review_soft_override?: number;
   review_quorum_override?: number;
+  supervision_human_source?: string;
   attempts_per_label_override?: number;
   deadline_extensions?: Array<{grant_id:string;hours:number;reason:string;at:string}>;
   grants?: Array<{id:string;human_source:string;scope:unknown;expires_at:string;one_shot:boolean;consumed_at?:string|null;revoked_at?:string|null}>;
@@ -236,7 +236,12 @@ async function cli<T = Record<string, unknown>>(config: Config, credential: stri
   return response as T;
 }
 async function call<T = Record<string, unknown>>(config: Config, credential: string, op: string, params: unknown, key?: string): Promise<T> {
-  return cli<T>(config, credential, ["call", `tesselate.v1.${op}`], params, key);
+  try {
+    return await cli<T>(config, credential, ["call", `tesselate.v1.${op}`], params, key);
+  } catch (error) {
+    const who = credential.split("/").pop() ?? "credential";
+    throw new Error(`${op} via ${who}: ${cleanError(error)}`);
+  }
 }
 function value<T>(result: { value: T }): T {
   if (result.value === undefined) throw new Error("Tesselate mutation response is missing its value.");
@@ -763,6 +768,7 @@ type SupervisionSnapshot = {
   authorization_grants?: Array<{id:string;human_source:string;reason:string;scope:{actions:string[];review_seconds_max?:number;run_extension_hours_max?:number;review_quorum_min?:number};issued_at:string;expires_at:string;one_shot:boolean;consumed_at?:string|null;revoked_at?:string|null;actor:string}>;
   review_quorum?: number;
   attempts_per_label?: number;
+  attempt_budget_grants?: Array<{grant_id:string;task_id:string;mode:"retry_once"|"reset_attempts";human_source:string;at:string;consumed_at?:string|null}>;
   verification_alternatives?:Array<{request:{id:string;action_id:string;finding_ids:string[];candidate:{repository_id:string;commit_id:string}};hash:string;answer?:{approve:boolean}}>;
   legacy_specification?: unknown;
   regression_plans?:RegressionPlan[];
@@ -902,9 +908,10 @@ async function supervisorPacket(config:Config,record:RunRecord,state:Supervision
     hasAppliedCorrectionForDispatch(refreshingCheckpointId ? {...state,checkpoints:state.checkpoints.filter(c => c.id !== refreshingCheckpointId)} : state, lane, record.repository_id);
   const corrections = lane ? unresolvedCorrections(state, lane).map(({action, group}) =>
     ({ action_id: action.id, ...group })) : [];
-  const appliedCorrections = dispatchOnly ? (state.actions ?? []).filter(a => corrections.some(g => g.action_id === a.id))
-    .map(a => ({ action_id: a.id, checkpoint_id: a.checkpoint_id, candidate: a.candidate,
-      correction: a.decision.decision, finding_groups: corrections.filter(g => g.action_id === a.id) })) : [];
+  // The applied action ledger is authoritative; this packet acknowledges exact
+  // action and finding IDs without duplicating their full correction prose.
+  const appliedCorrections = dispatchOnly ? [...new Set(corrections.map(group => group.action_id))]
+    .map(id => ({ action_id:id, finding_ids:corrections.filter(group => group.action_id === id).flatMap(group => group.finding_ids) })) : [];
   const packet = {
     ...(dispatchOnly ? { dispatch_only: true, applied_corrections: appliedCorrections } : {}),
     prerequisite_summaries: prerequisites.map(p => ({ id: p.id, summary: p.summary, artifact_id: p.artifact?.id ?? null })),
@@ -915,7 +922,8 @@ async function supervisorPacket(config:Config,record:RunRecord,state:Supervision
     reviews: reviews.map(r => ({ id:r.id, task_id:r.task_id, round_id:r.round_id, candidate:r.candidate, task_author:r.task_author, required_reviewers:r.required_reviewers, resolved_findings:r.resolved_findings, reviewer: r.reviewer, passed: r.passed, summary: r.summary, findings: r.findings, unverified: r.unverified })),
     limits: record.limits, round: lane?.round, validation: { passed: record.validation_passed ?? false },
     prior_decisions: state.checkpoints.filter(c => c.spec_revision === spec.revision && (c.status === "applied" || (c.answer && state.driver_repairs?.some(r => r.released_holds?.includes(c.id))))).slice(-4)
-      .map(c => ({ id:c.id, summary:c.proposal?.summary, human_answer:c.answer ?? null, effective:c.status === "applied" })),
+      .map(c => ({ id:c.id, reason:c.reason, decision:c.proposal?.decision.action ?? null,
+        summary:shortText(c.proposal?.summary ?? "(no recorded summary)", 500), human_answer:c.answer ?? null, effective:c.status === "applied" })),
     operational_recovery: (state.driver_repairs ?? []).filter(r => r.released_holds?.some(id => state.checkpoints.some(c => c.id === id && c.spec_revision === spec.revision)))
       .map(r => ({event_id:r.event_id,at:r.at,reason:r.reason,human_source:r.human_source,released_holds:r.released_holds})),
     evidence_refs:[...reviews.map(r=>r.id),...reviews.flatMap(r=>r.findings.map(f=>f.id)),
@@ -1127,26 +1135,26 @@ export async function extendPolicy(config: Config, record: RunRecord, request: {
   reason?: string; grant_id?: string; human_source?: string; extend_run_hours?: number;
   review_seconds?: number; worker_seconds?: number; retry_timed_out?: string[];
   attempts_per_label?: number; review_quorum?: number; task_id?: string; candidate?: string;
+  repair?: { authorize: boolean };
 }) {
-  const policy = {reason:request.reason,grant_id:request.grant_id,human_source:request.human_source,
-    extend_run_hours:request.extend_run_hours,review_seconds:request.review_seconds,worker_seconds:request.worker_seconds,
-    retry_timed_out:request.retry_timed_out ?? [],attempts_per_label:request.attempts_per_label,
-    review_quorum:request.review_quorum,task_id:request.task_id ?? null,
-    candidate:request.candidate ? {repository_id:record.repository_id,commit_id:request.candidate} : null};
+  const policy = {reason:request.reason,grant_id:request.grant_id ?? null,human_source:request.human_source ?? null,
+    extend_run_hours:request.extend_run_hours ?? null,review_seconds:request.review_seconds ?? null,worker_seconds:request.worker_seconds ?? null,
+    retry_timed_out:request.retry_timed_out ?? [],attempts_per_label:request.attempts_per_label ?? null,
+    review_quorum:request.review_quorum ?? null,task_id:request.task_id ?? null,
+    candidate:request.candidate ? {repository_id:record.repository_id,commit_id:request.candidate} : null,
+    repair:request.repair ?? null};
   const result = await supervisionCommand(config, record, {kind:"extend_policy",policy},
     `extend-policy:${createHash("sha256").update(canonical(policy)).digest("hex")}`, driverCredential(config));
-  await syncDelegated(record, result);
+  await syncDelegated(config, record, result);
   save(record, config);
   return {status:"applied",run_id:record.run_id,grants:result.authorization_grants ?? []};
 }
 
-async function syncDelegated(record: RunRecord, state: SupervisionSnapshot) {
+async function syncDelegated(config: Config, record: RunRecord, state: SupervisionSnapshot) {
   const active = (state.authorization_grants ?? []).filter(grant => !grant.revoked_at && Date.parse(grant.expires_at) > Date.now() && !(grant.one_shot && grant.consumed_at));
-  const scopes = active.map(grant => grant.scope as {actions?: string[];review_seconds_max?:number;run_extension_hours_max?:number;review_quorum_min?:number});
-  const review = Math.max(0, ...scopes.map(scope => scope.actions?.includes("budget_change") ? scope.review_seconds_max ?? 0 : 0));
-  const worker = Math.max(0, ...scopes.map(scope => scope.actions?.includes("budget_change") ? scope.review_seconds_max ?? 0 : 0));
-  record.review_seconds_override = review || undefined;
-  record.worker_seconds_override = worker || undefined;
+  const run = (await listed<RunSummary>(config, config.supervisor_credential_file, "runs.list", {project_id:record.project_id})).find(run => run.id === record.run_id);
+  record.review_seconds_override = run?.review_seconds;
+
   record.review_quorum_override = state.review_quorum ?? undefined;
   record.attempts_per_label_override = state.attempts_per_label ?? undefined;
   record.grants = active.map(grant => ({id:grant.id,human_source:grant.human_source,scope:grant.scope,
@@ -1395,6 +1403,12 @@ async function finishAttempt(config: Config, record: RunRecord, label: string, w
   await recordAttemptResult(config, record, label, worker);
 }
 
+export function effectiveRunDeadline(run?: Pick<RunSummary, "started_at" | "limits" | "deadline_extensions">): number {
+  if (!run?.started_at) return Infinity;
+  const hours = (run.limits?.max_duration_hours ?? 1) + (run.deadline_extensions ?? []).reduce((sum, extension) => sum + extension.hours, 0);
+  return Date.parse(run.started_at) + hours * 3600_000;
+}
+
 export function attemptDeadline(startedAt: string, seconds: number, runDeadline = Infinity, checkpointDeadline = Infinity): string {
   return new Date(Math.min(Date.parse(startedAt) + seconds * 1000, runDeadline, checkpointDeadline)).toISOString();
 }
@@ -1412,8 +1426,8 @@ async function launchWorker(record: RunRecord, config: Config, label: string, ro
       if (existsSync(worker.log) && !existsSync(archive)) linkSync(worker.log,archive);
       delete record.workers[label]; save(record,config); worker=undefined;
     }
-    if (worker.finished && !record.spec.supervision?.enabled) return workerResult(worker.log, record.harness);
-    if (worker.attempt?.result && worker.attempt.result.outcome !== "succeeded") {
+    if (worker?.finished && !record.spec.supervision?.enabled) return workerResult(worker.log, record.harness);
+    if (worker?.attempt?.result && worker.attempt.result.outcome !== "succeeded") {
       if (worker.attempt.result.outcome === "unknown") throw new Error(`Worker ${label} has unknown exit/launch identity; reconcile without relaunching.`);
       const failures = record.failed_worker_attempts ??= {};
       // Count the immutable attempt once; re-reading a failed record must not charge another retry.
@@ -1437,10 +1451,11 @@ async function launchWorker(record: RunRecord, config: Config, label: string, ro
     const settings = record.spec.supervision;
     let seconds = settings ? role === "supervisor" ? settings.max_checkpoint_seconds ?? 120 : role === "reviewer" ? settings.max_review_seconds ?? 1200 : settings.max_worker_seconds ?? 7200 : 7200;
     if (role === "reviewer" && record.review_seconds_override) seconds = Math.max(seconds, record.review_seconds_override);
-    if (role === "coder" && record.worker_seconds_override) seconds = Math.max(seconds, record.worker_seconds_override);
+
     const runs = settings ? await listed<RunSummary & {started_at: string}>(config, config.supervisor_credential_file, "runs.list", {project_id:record.project_id}) : [];
     const run = runs.find(r => r.id === record.run_id);
-    const runDeadline = run?.started_at ? Date.parse(run.started_at) + (run.limits?.max_duration_hours ?? 1) * 3600_000 : Infinity;
+    if (role === "reviewer" && run?.review_seconds) seconds = Math.max(seconds, run.review_seconds);
+    const runDeadline = effectiveRunDeadline(run);
     const checkpoint = role === "supervisor" ? (await supervisionSnapshot(config,record))?.checkpoints.find(c => label.includes(c.id)) : undefined;
     const checkpointDeadline = Math.min(checkpoint?.started_at ? Date.parse(checkpoint.started_at)+seconds*1000 : Infinity,
       checkpoint?.assessment_deadline_at ? Date.parse(checkpoint.assessment_deadline_at) : Infinity);
@@ -1918,7 +1933,7 @@ async function validate(record: RunRecord, config: Config, state: ValidationStat
     if (state.validation_log) throw new Error(`Previous validation was interrupted or failed. Inspect ${state.validation_log} and explicitly approve a retry before resuming.`);
     if ((state.validation_attempts ?? 0)>=2) throw new Error("Hard two-attempt validation retry budget exhausted");
     const run=record.spec.supervision?.enabled ? (await listed<RunSummary & {started_at:string}>(config,config.supervisor_credential_file,"runs.list",{project_id:record.project_id})).find(r=>r.id===record.run_id) : undefined;
-    const deadline=Math.min(Date.now()+(record.spec.supervision?.max_worker_seconds ?? 7200)*1000,run?.started_at ? Date.parse(run.started_at)+(run.limits?.max_duration_hours ?? 1)*3600_000 : Infinity);
+    const deadline=Math.min(Date.now()+(record.spec.supervision?.max_worker_seconds ?? 7200)*1000,effectiveRunDeadline(run));
     if (deadline<=Date.now()) throw new Error("Validation run deadline exhausted before reservation");
     const id=randomUUID(),root=join(config.state_dir,"omp-runs",record.run_id);
     const log=join(root,`${label}-${id}.log`);
@@ -2074,17 +2089,6 @@ async function resolveCorrections(config:Config,record:RunRecord,lane:TaskLane,r
     state=await supervisionCommand(config,record,{kind:"resolve_findings",resolution:{action_id:action.id,finding_ids:findingIds,candidate:{repository_id:record.repository_id,commit_id:lane.last_head},evidence_ids:[before,after]}},`resolve-findings:${action.id}:${lane.last_head}:${findingIds.join(":")}`);
   }
 }
-async function askRepair(ui: UIOps, label: string, reason: string): Promise<"retry_once" | "reset_attempts" | "manual"> {
-  const choice = await ui.select(`${label} stopped: ${reason}\nHow should Tesselate repair it?`, [
-    "Try one more round",
-    "Reset the task attempt count to 0 and try again",
-    "Leave for manual repair",
-  ]);
-  if (choice?.startsWith("Reset")) return "reset_attempts";
-  if (choice?.startsWith("Try")) return "retry_once";
-  return "manual";
-}
-
 async function superviseLane(config: Config, record: RunRecord, lane: TaskLane,
                              leased: Set<TaskLane>, checkHeartbeat: () => void,
                              ui: UIOps): Promise<void> {
@@ -2093,7 +2097,15 @@ async function superviseLane(config: Config, record: RunRecord, lane: TaskLane,
     lane.failure = reason; lane.phase = "failed"; save(record, config);
   };
   const repairOrContinue = async (reason: string): Promise<boolean> => {
-    const choice = await askRepair(ui, lane.slot ? `Candidate ${lane.slot}` : "Task", reason);
+    const question = `${lane.slot ? `Candidate ${lane.slot}` : "Task"} stopped: ${reason}\nHow should Tesselate repair it?`;
+    const choices = record.spec.supervision?.enabled
+      ? ["Try one more round", "Leave for manual repair"]
+      : ["Try one more round", "Reset the task attempt count to 0 and try again", "Leave for manual repair"];
+    const answer = await ui.select(question, choices);
+    const choice = answer?.startsWith("Reset") ? "reset_attempts" : answer?.startsWith("Try") ? "retry_once" : "manual";
+    record.supervision_human_source = record.spec.supervision?.enabled && answer
+      ? `The human was asked ${JSON.stringify(question)} and selected ${JSON.stringify(answer)} in the Tesselate workflow.`
+      : undefined;
     if (choice === "manual") {
       if (record.comparison) { await fail(reason); return false; }
       try { await fail(reason); }
@@ -2105,6 +2117,14 @@ async function superviseLane(config: Config, record: RunRecord, lane: TaskLane,
       lane.failure = reason; lane.phase = "failed"; save(record, config);
       throw new Error(`Task left for manual repair: ${reason}`);
     }
+    if (record.spec.supervision?.enabled) {
+      if (!record.supervision_human_source?.trim()) throw new Error("A supervised repair requires the person's exact answer as its human source.");
+      if (choice !== "retry_once") throw new Error("A supervised repair can only preserve spent attempts and add one bounded retry.");
+      await extendPolicy(config, record, { reason, human_source: record.supervision_human_source, task_id: lane.task_id, repair: { authorize: true } });
+      const granted = (await supervisionSnapshot(config, record))?.attempt_budget_grants
+        ?.find(grant => grant.task_id === lane.task_id && !grant.consumed_at);
+      if (!granted) throw new Error("The supervised repair has no exact attempt authorization.");
+    }
     const repaired = await mutate<RepairResult>(config, record, "tasks.repair", {
       run_id: record.run_id, task_id: lane.task_id, mode: choice, reason,
     }, laneKey(lane, `repair:${choice}:${lane.round}`));
@@ -2112,6 +2132,7 @@ async function superviseLane(config: Config, record: RunRecord, lane: TaskLane,
       if (record.comparison) record.comparison.limits = repaired.run.limits;
       else record.limits = repaired.run.limits;
     }
+    record.supervision_human_source = undefined;
     lane.failure = undefined; lane.phase = "revision";
     lane.commit_refs = undefined; lane.round_id = undefined;
     save(record, config);
@@ -2580,10 +2601,44 @@ async function supervise(config: Config, record: RunRecord, ui: UIOps): Promise<
     renewing = true;
     try {
       if (sessions) {
-        const credentials = (record.graph ? Object.values(record.graph.lanes) : lanes)
-          .flatMap(lane => [lane.coder_credential_file, ...lane.reviewer_credential_files]);
-        for (const credential of [config.supervisor_credential_file, config.driver_credential_file, ...credentials].filter(Boolean)) {
+        for (const credential of [config.supervisor_credential_file, config.driver_credential_file].filter(Boolean)) {
           await call(config, credential, "sessions.renew", {}, randomUUID());
+        }
+        // Reissue by immutable actor ID on resume; display names are not identities.
+        const rotate = async (current: string, actor: string): Promise<string> => {
+          try {
+            const identity = await cli<{actor_id:string}>(config, current, ["credential", "identity"]);
+            if (identity.actor_id === actor) {
+              await call(config, current, "sessions.renew", {}, randomUUID());
+              return current;
+            }
+          } catch (error) {
+            if (!/unauthenticated/i.test(cleanError(error))) throw error;
+          }
+          const issued = await cli<CredentialState>(config, config.supervisor_credential_file,
+            ["credential", "reissue-agent", "--actor-id", actor,
+             "--idempotency-key", `reissue:${actor}:${basename(current)}`]);
+          if (issued.actor_id !== actor) throw new Error("Reissued credential changed assignment actor identity.");
+          return credentialPath(config, issued);
+        };
+        for (const lane of [...Object.values(record.graph?.lanes ?? {}), ...lanes]) {
+          const prefixes = new Map<string, string>();
+          if (lane.coder_credential_file) {
+            lane.coder_credential_file = await rotate(lane.coder_credential_file, lane.coder_actor_id);
+            prefixes.set(laneKey(lane, "coder"), lane.coder_credential_file);
+          }
+          for (let i = 0; i < lane.reviewer_credential_files.length; i++) {
+            lane.reviewer_credential_files[i] = await rotate(lane.reviewer_credential_files[i], lane.reviewer_actor_ids[i]);
+            prefixes.set(laneKey(lane, `reviewer-${i}`), lane.reviewer_credential_files[i]);
+          }
+          // Workers carry their own credential path, separate from the lane's.
+          for (const [label, worker] of Object.entries(record.workers ?? {})) {
+            for (const [prefix, path] of prefixes) {
+              const reviewer = prefix.includes("reviewer");
+              if ((label === prefix || label.startsWith(`${prefix}-round-`)) && reviewer === label.includes("reviewer")) worker.credential_file = path;
+            }
+          }
+          save(record, config);
         }
         lastSessionRenewal = Date.now();
       }
@@ -3111,11 +3166,13 @@ export async function resumeRecord(config: Config, record: RunRecord, ui: UIOps,
   if (retry) await recoverResumeCheckpoints(config, record, reason, humanSource);
   await reconcileResumeCheckpoints(config, record);
   for (const worker of cancelled) worker.attempt!.retry_authorized = true;
-  const ledger = record.spec.supervision?.enabled ? (await supervisionSnapshot(config, record))?.attempts ?? [] : [];
+  const snapshot = record.spec.supervision?.enabled ? await supervisionSnapshot(config, record) : null;
+  if (snapshot) await syncDelegated(config, record, snapshot);
+  const ledger = snapshot?.attempts ?? [];
   for (const worker of Object.values(record.workers)) {
     const attempt = worker.attempt;
     if (!record.spec.supervision?.enabled || attempt?.result?.outcome !== "timed_out" || !attempt.receipt) continue;
-    if (ledger.some(recorded => recorded.id === attempt.id && recorded.outcome === "interrupted" && recorded.retry_authorized === true)) {
+    if (ledger.some(recorded => recorded.id === attempt.id && ["timed_out", "interrupted"].includes(recorded.outcome) && recorded.retry_authorized === true)) {
       attempt.retry_authorized = true;
       save(record, config);
     }

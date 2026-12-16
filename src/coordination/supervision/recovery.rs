@@ -116,8 +116,7 @@ fn correction_packet(db: &Database, run: &Run, state: &SupervisionState, c: &Che
     packet["dispatch_only"] = json!(true);
     packet["unresolved_groups"] = json!([]);
     packet["applied_corrections"] = json!(corrections.iter().map(|a| json!({
-        "action_id":a.id, "checkpoint_id":a.checkpoint_id, "candidate":a.candidate,
-        "correction":a.decision.decision, "finding_groups":groups.iter().filter(|g| g["action_id"] == a.id).collect::<Vec<_>>()
+        "action_id":a.id, "finding_ids":a.decision.finding_groups.iter().flat_map(|g| g.finding_ids.clone()).collect::<Vec<_>>()
     })).collect::<Vec<_>>());
     if serde_json::to_vec(&(state.current(), &packet)).map_err(serialization)?.len() > MAX_PACKET_BYTES {
         return Err(invalid("replacement packet exceeds 32 KiB; no evidence was truncated"));

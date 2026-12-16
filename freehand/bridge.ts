@@ -67,7 +67,7 @@ async function main(): Promise<void> {
     await: ["run_id", "until", "timeout_seconds"],
     reconcile: ["run_id", "apply"],
     steer: ["run_id", "worker", "kind", "note"], prune: ["run_id"],
-    extend: ["run_id","reason","grant_id","human_source","extend_run_hours","review_seconds","worker_seconds","retry_timed_out","attempts_per_label","review_quorum"],
+    extend: ["run_id","reason","grant_id","human_source","extend_run_hours","review_seconds","worker_seconds","retry_timed_out","attempts_per_label","review_quorum","task_id","repair"],
   }[action];
   if (!allowed || Object.keys(request).some(key => key !== "repo" && !allowed.includes(key))) throw new Error(`Unknown ${action} request field.`);
   const id = string(request.run_id, "run_id", true);
@@ -170,6 +170,8 @@ async function main(): Promise<void> {
       review_seconds:numberValue(request.review_seconds, "review_seconds"), worker_seconds:numberValue(request.worker_seconds, "worker_seconds"),
       retry_timed_out:Array.isArray(request.retry_timed_out) ? request.retry_timed_out.map(value=>string(value,"retry_timed_out")!) : undefined,
       attempts_per_label:numberValue(request.attempts_per_label, "attempts_per_label"), review_quorum:numberValue(request.review_quorum, "review_quorum"),
+      task_id:string(request.task_id,"task_id",true),
+      repair:request.repair === undefined ? undefined : {authorize:object(request.repair).authorize === true},
     }));
     return;
   } else if (action === "publish") {
