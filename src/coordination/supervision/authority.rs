@@ -755,6 +755,18 @@ pub(super) fn apply(
             }
             a.outcome = *outcome;
             a.receipt = Some(receipt.clone());
+            // A granted extra round is spent only when its coder actually
+            // succeeds, so an operational failure can be replaced without
+            // inventing another human decision.
+            if *outcome == AttemptOutcome::Succeeded && a.role == "coder" {
+                if let Some(task) = a.task_id {
+                    if let Some(grant) = state.attempt_budget_grants.iter_mut().find(|grant| {
+                        grant.task_id == task && grant.consumed_at.is_none()
+                    }) {
+                        grant.consumed_at = Some(Utc::now());
+                    }
+                }
+            }
         }
         Command::BindPrompt {
             attempt_id,

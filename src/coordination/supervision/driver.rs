@@ -835,6 +835,15 @@ pub(super) fn delegated_authority(
     if let Ok(covering) = authorize(state, action, request.task_id, request.candidate.as_ref(), None, Utc::now()) {
         return Ok(covering);
     }
+    // A repeated, separately consumed repair instruction needs a fresh grant
+    // even when its scope matches; otherwise an operational model failure
+    // could be retried without a current human decision.
+    let repeated_repair = action == GrantAction::AttemptRetry && request.repair.is_some();
+    if !repeated_repair {
+        if let Ok(covering) = authorize(state, action, request.task_id, request.candidate.as_ref(), None, Utc::now()) {
+            return Ok(covering);
+        }
+    }
     let Some(source) = request.human_source.clone() else {
         return Err(invalid("supply a covering grant_id or the human instruction authorizing this change"));
     };

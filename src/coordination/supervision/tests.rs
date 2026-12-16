@@ -2417,7 +2417,14 @@ fn attempt_grant_allows_exactly_one_later_dispatch_then_refuses_another_round() 
     let state = f.command(Command::Deliver { stock: false, attempt_id: later, task_id: task, actor: ctx.actor_id(), candidate: None });
     assert_eq!(state.deliveries.last().unwrap().instruction_ids.len(), 0);
     let mut state = f.state();
-    assert!(state.attempt_budget_grants[0].consumed_at.is_some(), "the one extra round spends its grant");
+    assert!(state.attempt_budget_grants[0].consumed_at.is_none(), "dispatch alone does not spend the grant");
+    let mut reserved = f.state();
+    reserved.attempts.iter_mut().find(|attempt| attempt.id == later).unwrap().task_id = Some(task);
+    recovery_store(&f, EntityKind::Supervision, f.run.0.to_string(), json!(reserved));
+    f.command(Command::FinishAttempt { attempt_id: later, outcome: AttemptOutcome::Succeeded,
+        receipt: "coder succeeded with a new commit".into(), finished_at: Utc::now() });
+    let mut state = f.state();
+    assert!(state.attempt_budget_grants[0].consumed_at.is_some(), "successful completion spends the grant");
     state.attempt_budget_grants[0].consumed_at = None;
     state.attempt_budget_grants[0].at = Utc::now() - chrono::Duration::minutes(31);
     recovery_store(&f, EntityKind::Supervision, f.run.0.to_string(), json!(state));

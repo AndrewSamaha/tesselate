@@ -1793,12 +1793,6 @@ pub fn execute(
                 }
                 intent.id.clone()
             };
-            if let Some(grant) = state.attempt_budget_grants.iter_mut().find(|grant| {
-                grant.task_id == *task_id && grant.consumed_at.is_none()
-                    && grant.at > Utc::now() - chrono::Duration::minutes(30)
-            }) {
-                grant.consumed_at = Some(Utc::now());
-            }
             let ids: Vec<Uuid> = state
                 .instructions
                 .iter()
