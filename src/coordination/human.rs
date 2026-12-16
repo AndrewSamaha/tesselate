@@ -761,6 +761,9 @@ mod tests {
             outcome: None,
             comparison: None,
         driver: None,
+        deadline_extensions: vec![],
+        review_seconds: None,
+        worker_seconds: None,
         };
         insert(
             &db,

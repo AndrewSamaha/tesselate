@@ -8,7 +8,7 @@ use crate::{
         StatePrecondition,
     },
 };
-use chrono::{Duration as ChronoDuration, Utc};
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::Arc;
@@ -414,6 +414,9 @@ impl TaskEngine {
             outcome: None,
             comparison,
             driver: None,
+            deadline_extensions: vec![],
+            review_seconds: None,
+            worker_seconds: None,
         };
         self.ensure_transition(
             ctx,
@@ -2167,8 +2170,7 @@ fn ensure_comparison_candidate(task: &Task, commit_id: &str) -> CoreResult<()> {
 }
 
 fn duration_expired(run: &Run) -> bool {
-    let max = ChronoDuration::hours(run.limits.max_duration_hours.min(i64::MAX as u64) as i64);
-    Utc::now().signed_duration_since(run.started_at) >= max
+    Utc::now() >= run.effective_deadline()
 }
 
 fn transition_allowed(from: TaskStatus, to: TaskStatus) -> bool {

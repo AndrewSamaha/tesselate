@@ -208,6 +208,23 @@ old one as superseded. An old response cannot answer the new question. Resolve
 records the answer without driving; resume the same run for fresh reasoning.
 Liaison permissions do not include task/review/evidence mutations or completion.
 
+### Delegated Policy And Budgets
+
+The attached Driver may record a human-sourced authorization grant and use it
+for delegated policy changes: extending the run clock, raising review or worker
+durations, lowering review quorum within an explicit floor, increasing the
+per-worker attempt allowance, and re-authorizing terminal timed-out attempts.
+A per-action change may carry the person's instruction inline; a standing grant
+is scoped, expiring, revocable, and reusable. Grants are wall-clock limited and
+non-delegable: no grant can issue or renew another.
+
+Granted reviewer durations may exceed the default two-hour attempt ceiling, but
+never the effective run deadline, and never raise the coder ceiling. Retrying a
+timed-out attempt preserves its original receipt and outcome and marks it
+interrupted; only a fresh reviewer submission can produce a passing review.
+Quorum reductions require the grant to state the floor it authorizes. Effective
+deadlines and budgets are always derived, while pinned originals remain visible.
+
 ### Resume Reconciliation
 
 Ordinary resume checks active checkpoints before provisioning, resetting validation

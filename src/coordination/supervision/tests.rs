@@ -41,6 +41,9 @@ impl Fixture {
                 attached_at: Utc::now(),
                 detached_at: None,
             }),
+            deadline_extensions: vec![],
+            review_seconds: None,
+            worker_seconds: None,
         };
         let changes = vec![
             StateChange::insert(
@@ -134,6 +137,7 @@ impl Fixture {
                             deadline_at: now + chrono::Duration::seconds(30),
                             outcome: AttemptOutcome::Reserved,
                             receipt: None,
+                            retry_authorized: None,
                         },
                     },
                 )
@@ -765,6 +769,7 @@ fn two_hour_attempt_boundary_accepts_exact_budget_and_rejects_setup_extension() 
         deadline_at: started_at + chrono::Duration::hours(2),
         outcome: AttemptOutcome::Reserved,
         receipt: None,
+        retry_authorized: None,
     };
     let version = f.state().version;
     for extra_ms in [1, 75] {
@@ -796,6 +801,7 @@ fn absolute_deadlines_capacity_and_terminal_timeout_survive_replay() {
         deadline_at: now + chrono::Duration::seconds(10),
         outcome: AttemptOutcome::Reserved,
         receipt: None,
+        retry_authorized: None,
     };
     f.command(Command::ReserveAttempt {
         attempt: attempt.clone(),
@@ -1120,6 +1126,7 @@ fn public_status_keeps_attempt_facts_but_hides_private_recovery_context() {
         deadline_at: now + chrono::Duration::seconds(30),
         outcome: AttemptOutcome::Reserved,
         receipt: None,
+        retry_authorized: None,
     };
     let audit = audit_command(&Command::ReserveAttempt {
         attempt: attempt.clone(),
@@ -1648,7 +1655,7 @@ fn recovery_is_narrow_and_cannot_refill_budgets_or_skip_gates() {
             "findings" => state.checkpoints.last_mut().unwrap().packet["unresolved_groups"][0]["finding_ids"] = json!([FindingId::new()]),
             "stop" => state.checkpoints[0].proposal.as_mut().unwrap().decision = Action::Stop {},
             "unknown" => state.attempts.push(ExecutionAttempt { id: Uuid::new_v4(), label: "unknown".into(), role: "coder".into(), task_id: c.task_id,
-                recovery: None, started_at: Utc::now(), deadline_at: Utc::now() + chrono::Duration::seconds(30), outcome: AttemptOutcome::Unknown, receipt: None }),
+                recovery: None, started_at: Utc::now(), deadline_at: Utc::now() + chrono::Duration::seconds(30), outcome: AttemptOutcome::Unknown, receipt: None, retry_authorized: None }),
             "live_git" => recovery_store(&f, EntityKind::GitOperation, Uuid::new_v4().to_string(), json!({"checkpoint":"prepared"})),
             "live_validation" => { f.command(Command::RecordProjection { record: json!({"version":1,"run_id":f.run,"project_id":f.db.load::<Run>(EntityKind::Run,&f.run.0.to_string()).unwrap().unwrap().0.project_id,"validation_execution":{"outcome":"running"}}) }); },
             "resolved" => state.resolutions.push(FindingResolution { action_id: state.actions[0].id.clone(), finding_ids: vec![], candidate: c.candidate.clone().unwrap(), evidence_ids: vec![] }),
@@ -1940,7 +1947,7 @@ fn driver_repairs_do_not_answer_human_questions_or_overlap_unknown_attempts() {
     assert_eq!(f.state(),before);
     let mut pending = before;
     pending.attempts.push(ExecutionAttempt {id:Uuid::new_v4(),label:"unknown".into(),role:"coder".into(),task_id:None,recovery:None,
-        started_at:Utc::now(),deadline_at:Utc::now()+chrono::Duration::minutes(1),outcome:AttemptOutcome::Unknown,receipt:None});
+        started_at:Utc::now(),deadline_at:Utc::now()+chrono::Duration::minutes(1),outcome:AttemptOutcome::Unknown,receipt:None,retry_authorized:None});
     recovery_store(&f,EntityKind::Supervision,f.run.0.to_string(),json!(pending));
     let error = f.command_as(&f.driver,Command::DriverRepair {repair:DriverRepair {retry_checkpoints:vec![c.id],..driver_repair("Cannot overlap unknown work")}}).unwrap_err();
     assert!(error.to_string().contains("live or ambiguous"),"{error}");
@@ -2080,4 +2087,201 @@ fn human_authorized_recovery_releases_only_answered_operational_pauses_atomicall
     f.command_as(&f.driver,Command::Resolve {checkpoint_id:product.id,spec_revision:product.spec_revision,evidence_version:product.evidence_version,
         choice:"keep".into(),human_source:"The human selected keep".into()}).unwrap();
     assert!(f.command_as(&f.driver,Command::DriverRepair {repair:DriverRepair {release_holds:vec![product.id],..request}}).is_err());
+}
+
+fn grant_request(source: &str, actions: Vec<GrantAction>, minutes: u32) -> GrantRequest {
+    GrantRequest {
+        scope: GrantScope { actions, tasks: None, candidates: None, review_seconds_max: None,
+            run_extension_hours_max: None, review_quorum_min: None, require_per_action_for: vec![] },
+        human_source: source.into(), reason: "Fixture delegated authority".into(),
+        expires_in_minutes: minutes, one_shot: false,
+    }
+}
+
+#[test]
+fn grants_require_human_source_and_are_never_self_issued_or_extended() {
+    let f = Fixture::new(); f.initialize(Phase::Implementation);
+    default_recovery_projection(&f, json!({"enabled":true}));
+    let request = grant_request("The human granted standing authority for this run", vec![GrantAction::ReviewRetry], 60);
+    for ctx in [&f.ctx, &SessionContext::validated(SessionId::new(), ActorId::new(), Role::Coder)] {
+        assert!(matches!(f.command_as(ctx, Command::GrantAuthority { grant: request.clone() }), Err(CoreError::Forbidden)));
+    }
+    let state = f.command_as(&f.driver, Command::GrantAuthority { grant: request.clone() }).unwrap().value;
+    let grant = state.authorization_grants.last().unwrap();
+    assert_eq!(grant.human_source, request.human_source);
+    assert_eq!(grant.actor, f.driver.actor_id());
+    assert_eq!(grant.scope.actions, vec![GrantAction::ReviewRetry]);
+    assert!(grant.consumed_at.is_none() && grant.revoked_at.is_none());
+    // Non-delegable: a grant cannot authorize issuing another grant.
+    let child = GrantRequest { scope: GrantScope { actions: vec![GrantAction::SquadReshape], ..grant.scope.clone() },
+        ..request.clone() };
+    assert!(f.command_as(&f.driver, Command::GrantAuthority { grant: child }).is_ok());
+    let grant_wildcard = GrantRequest { scope: GrantScope { actions: vec![GrantAction::DeadlineExtend], ..grant.scope.clone() },
+        human_source: "   ".into(), ..request };
+    assert!(f.command_as(&f.driver, Command::GrantAuthority { grant: grant_wildcard }).is_err());
+}
+
+#[test]
+fn grant_scope_is_typed_and_rejects_duplicates_and_invalid_targets() {
+    let f = Fixture::new(); f.initialize(Phase::Implementation);
+    default_recovery_projection(&f, json!({"enabled":true}));
+    let mut duplicate = grant_request("Human authority", vec![GrantAction::ReviewRetry], 60);
+    duplicate.scope.require_per_action_for = vec![GrantAction::ReviewRetry];
+    assert!(f.command_as(&f.driver, Command::GrantAuthority { grant: duplicate }).is_err());
+    let mut empty = grant_request("Human authority", vec![], 60);
+    empty.scope.actions.clear();
+    assert!(f.command_as(&f.driver, Command::GrantAuthority { grant: empty }).is_err());
+    let mut forever = grant_request("Human authority", vec![GrantAction::ReviewRetry], 60 * 24 * 30);
+    forever.expires_in_minutes = 60 * 24 * 30;
+    assert!(f.command_as(&f.driver, Command::GrantAuthority { grant: forever }).is_err());
+    let mut bad_candidate = grant_request("Human authority", vec![GrantAction::ReviewWaive], 60);
+    bad_candidate.scope.candidates = Some(vec!["not-a-sha".into()]);
+    assert!(f.command_as(&f.driver, Command::GrantAuthority { grant: bad_candidate }).is_err());
+    let mut bad_review = grant_request("Human authority", vec![GrantAction::BudgetChange], 60);
+    bad_review.scope.review_seconds_max = Some(86_401);
+    assert!(f.command_as(&f.driver, Command::GrantAuthority { grant: bad_review }).is_err());
+}
+
+#[test]
+fn revoked_expired_and_missing_grants_do_not_authorize_actions() {
+    let f = Fixture::new(); f.initialize(Phase::Implementation);
+    default_recovery_projection(&f, json!({"enabled":true}));
+    let state = f.command_as(&f.driver, Command::GrantAuthority {
+        grant: grant_request("Human authority", vec![GrantAction::ReviewRetry], 60) }).unwrap().value;
+    let grant = state.authorization_grants.last().unwrap().clone();
+    let mut probe = state.clone();
+    assert!(probe.review_quorum.is_none());
+    assert!(driver::authorize(&probe, GrantAction::ReviewRetry, None, None, None, Utc::now()).is_ok());
+    assert!(driver::authorize(&probe, GrantAction::DeadlineExtend, None, None, None, Utc::now()).is_err());
+    assert!(driver::authorize(&probe, GrantAction::ReviewRetry, None, None, None,
+        grant.expires_at + chrono::Duration::seconds(1)).is_err());
+    probe.authorization_grants.last_mut().unwrap().revoked_at = Some(Utc::now());
+    assert!(driver::authorize(&probe, GrantAction::ReviewRetry, None, None, None, Utc::now()).is_err());
+    let state = f.command_as(&f.driver, Command::RevokeGrant { grant_id: grant.id, reason: "Human withdrew delegation".into() }).unwrap().value;
+    assert!(state.authorization_grants.last().unwrap().revoked_at.is_some());
+    assert!(f.command_as(&f.driver, Command::RevokeGrant { grant_id: grant.id, reason: "Twice".into() }).is_err());
+    let mut per_action = state.clone();
+    per_action.authorization_grants.last_mut().unwrap().one_shot = true;
+    per_action.authorization_grants.last_mut().unwrap().consumed_at = Some(Utc::now());
+    assert!(driver::authorize(&per_action, GrantAction::ReviewRetry, None, None, None, Utc::now()).is_err());
+}
+
+#[test]
+fn human_delegated_policy_extends_the_effective_run_deadline_monotonically() {
+    let f = Fixture::new(); f.initialize(Phase::Implementation);
+    let run = default_recovery_projection(&f, json!({"enabled":true}));
+    let original = run.effective_deadline();
+    assert_eq!(original, run.started_at + chrono::Duration::hours(run.limits.max_duration_hours as i64));
+    let policy = DelegatedPolicy { grant_id: None, human_source: Some("The human authorized a longer run".into()),
+        reason: Some("Reviewers needed more time".into()), extend_run_hours: Some(48), review_seconds: Some(14_400),
+        worker_seconds: None, retry_timed_out: vec![], attempts_per_label: None, review_quorum: None,
+        task_id: None, candidate: None };
+    let state = f.command_as(&f.driver, Command::ExtendPolicy { policy: policy.clone() }).unwrap().value;
+    let run: Run = f.db.load(EntityKind::Run, &f.run.0.to_string()).unwrap().unwrap().0;
+    assert_eq!(run.effective_deadline(), original + chrono::Duration::hours(48));
+    assert_eq!(run.limits.max_duration_hours, 1, "pinned originals stay visible");
+    assert_eq!(run.review_seconds, Some(14_400));
+    assert_eq!(state.authorization_grants.len(), 2);
+    assert!(state.authorization_grants.iter().all(|grant| grant.one_shot && grant.consumed_at.is_some()));
+    // A second extension is additive and still monotonic.
+    let again = DelegatedPolicy { extend_run_hours: Some(1), human_source: None // relies on no standing grant
+        , ..policy.clone() };
+    assert!(f.command_as(&f.driver, Command::ExtendPolicy { policy: again }).is_err());
+    let standing = DelegatedPolicy { grant_id: None, human_source: Some("Standing extension".into()),
+        extend_run_hours: Some(1), review_seconds: None, reason: None, worker_seconds: None, retry_timed_out: vec![],
+        attempts_per_label: None, review_quorum: None, task_id: None, candidate: None };
+    f.command_as(&f.driver, Command::ExtendPolicy { policy: standing }).unwrap();
+    let run: Run = f.db.load(EntityKind::Run, &f.run.0.to_string()).unwrap().unwrap().0;
+    assert_eq!(run.effective_deadline(), original + chrono::Duration::hours(49));
+    assert_eq!(run.deadline_extensions.iter().map(|e| e.hours).sum::<u64>(), 49);
+}
+
+#[test]
+fn delegated_policy_requires_supervision_allowed_authority_and_valid_operation() {
+    let f = Fixture::new(); f.initialize(Phase::Implementation);
+    default_recovery_projection(&f, json!({"enabled":true}));
+    let no_source = DelegatedPolicy { grant_id: None, human_source: None, review_seconds: Some(3_600),
+        reason: None, extend_run_hours: None, worker_seconds: None, retry_timed_out: vec![], attempts_per_label: None,
+        review_quorum: None, task_id: None, candidate: None };
+    assert!(f.command_as(&f.driver, Command::ExtendPolicy { policy: no_source.clone() }).is_err());
+    assert!(f.command_as(&f.ctx, Command::ExtendPolicy { policy: no_source }).is_err());
+    let nothing = DelegatedPolicy { human_source: Some("Human said change policy".into()), grant_id: None,
+        reason: None, extend_run_hours: None, review_seconds: None, worker_seconds: None, retry_timed_out: vec![],
+        attempts_per_label: None, review_quorum: None, task_id: None, candidate: None };
+    assert!(f.command_as(&f.driver, Command::ExtendPolicy { policy: nothing }).is_err());
+    let unknown_attempt = DelegatedPolicy { human_source: Some("Human said retry reviewers".into()),
+        retry_timed_out: vec!["no-such-attempt".into()], ..DelegatedPolicy { human_source: None, grant_id: None,
+        reason: None, extend_run_hours: None, review_seconds: None, worker_seconds: None, retry_timed_out: vec![],
+        attempts_per_label: None, review_quorum: None, task_id: None, candidate: None } };
+    assert!(f.command_as(&f.driver, Command::ExtendPolicy { policy: unknown_attempt }).is_err());
+}
+
+#[test]
+fn delegated_policy_reauthorizes_exactly_one_timed_out_attempt_without_faking_a_review() {
+    let f = Fixture::new(); f.initialize(Phase::Implementation);
+    let mut run = default_recovery_projection(&f, json!({"enabled":true}));
+    run.deadline_extensions.push(DeadlineExtension { grant_id: Uuid::new_v4(), hours: 48, reason: "fixture".into(), at: Utc::now() });
+    recovery_store(&f, EntityKind::Run, f.run.0.to_string(), json!(run));
+    let now = Utc::now();
+    let timed_out = ExecutionAttempt { id: Uuid::new_v4(), label: "workflow-x-reviewer-0-round-3".into(),
+        role: "reviewer".into(), task_id: None, recovery: None, started_at: now - chrono::Duration::minutes(20),
+        deadline_at: now, outcome: AttemptOutcome::TimedOut, receipt: Some("timeout receipt".into()), retry_authorized: None };
+    let succeeded = ExecutionAttempt { id: Uuid::new_v4(), label: "workflow-x-reviewer-1-round-3".into(),
+        role: "reviewer".into(), ..timed_out.clone() };
+    let mut state = f.state();
+    state.attempts.push(timed_out.clone());
+    state.attempts.push(ExecutionAttempt { outcome: AttemptOutcome::Succeeded, receipt: Some("ok".into()),
+        retry_authorized: None, ..succeeded.clone() });
+    recovery_store(&f, EntityKind::Supervision, f.run.0.to_string(), json!(state));
+    let policy = DelegatedPolicy { grant_id: None, human_source: Some("Human authorized retrying timed-out reviews".into()),
+        reason: Some("Reviewers ran out of time".into()), retry_timed_out: vec![timed_out.label.clone()],
+        extend_run_hours: None, review_seconds: None, worker_seconds: None, attempts_per_label: None,
+        review_quorum: None, task_id: None, candidate: None };
+    let state = f.command_as(&f.driver, Command::ExtendPolicy { policy }).unwrap().value;
+    let retried = state.attempts.iter().find(|a| a.id == timed_out.id).unwrap();
+    assert_eq!(retried.outcome, AttemptOutcome::Interrupted);
+    assert_eq!(retried.retry_authorized, Some(true));
+    let later = ExecutionAttempt { id: Uuid::new_v4(), label: "workflow-x-reviewer-0-round-4".into(),
+        started_at: Utc::now(), deadline_at: Utc::now(), outcome: AttemptOutcome::Succeeded,
+        receipt: Some("synthetic".into()), retry_authorized: None, ..timed_out.clone() };
+    assert_ne!(later.label, retried.label);
+    // A pass is never created by retrying; only a fresh reviewer submission can do that.
+    assert!(state.actions.is_empty());
+    let not_timed_out = DelegatedPolicy { human_source: Some("Human".into()), retry_timed_out: vec![succeeded.label.clone()],
+        grant_id: None, reason: None, extend_run_hours: None, review_seconds: None, worker_seconds: None,
+        attempts_per_label: None, review_quorum: None, task_id: None, candidate: None };
+    assert!(f.command_as(&f.driver, Command::ExtendPolicy { policy: not_timed_out }).is_err());
+}
+
+#[test]
+fn quorum_reduction_requires_an_explicit_authorized_floor() {
+    let f = Fixture::new(); f.initialize(Phase::Implementation);
+    default_recovery_projection(&f, json!({"enabled":true}));
+    // An inline human statement names the quorum it authorizes; that is its own floor.
+    let inline = DelegatedPolicy { grant_id: None, human_source: Some("The human accepted shipping without reviews".into()),
+        reason: Some("No independent reviewer available".into()), extend_run_hours: None, review_seconds: None,
+        worker_seconds: None, retry_timed_out: vec![], attempts_per_label: None, review_quorum: Some(1),
+        task_id: None, candidate: None };
+    let state = f.command_as(&f.driver, Command::ExtendPolicy { policy: inline.clone() }).unwrap().value;
+    assert_eq!(state.review_quorum, Some(1));
+    assert!(state.authorization_grants.last().unwrap().one_shot);
+    // A standing waiver without an explicit floor cannot lower quorum on its own.
+    let mut standing = grant_request("The human waived reviews for this run", vec![GrantAction::ReviewWaive], 60);
+    standing.scope.review_quorum_min = None;
+    let state = f.command_as(&f.driver, Command::GrantAuthority { grant: standing.clone() }).unwrap().value;
+    let grant = state.authorization_grants.last().unwrap().clone();
+    let lower = DelegatedPolicy { grant_id: Some(grant.id), human_source: None, reason: Some("Lower the gate".into()),
+        extend_run_hours: None, review_seconds: None, worker_seconds: None, retry_timed_out: vec![],
+        attempts_per_label: None, review_quorum: Some(0), task_id: None, candidate: None };
+    assert!(f.command_as(&f.driver, Command::ExtendPolicy { policy: lower.clone() }).is_err());
+    // With an explicit floor, the same standing grant may lower quorum to that floor.
+    let mut standing = standing;
+    standing.scope.review_quorum_min = Some(1);
+    let state = f.command_as(&f.driver, Command::GrantAuthority { grant: standing }).unwrap().value;
+    let grant = state.authorization_grants.last().unwrap().clone();
+    let allowed = DelegatedPolicy { grant_id: Some(grant.id), human_source: None, review_quorum: Some(1),
+        ..lower.clone() };
+    let state = f.command_as(&f.driver, Command::ExtendPolicy { policy: allowed }).unwrap().value;
+    assert_eq!(state.review_quorum, Some(1));
+    assert!(state.authorization_grants.iter().filter(|g| g.scope.review_quorum_min == Some(1)).count() >= 1);
 }

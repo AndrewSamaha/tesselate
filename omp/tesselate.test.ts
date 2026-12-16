@@ -305,7 +305,8 @@ function copyExtension(dir: string): string {
 }
 
 const fixtureZod = { object: () => ({}), string: () => ({ optional: () => ({}) }), enum: () => ({}),
-  boolean: () => ({ optional: () => ({}) }), number: () => ({ optional: () => ({}) }) };
+  boolean: () => ({ optional: () => ({}) }), number: () => ({ optional: () => ({}) }),
+  array: (_item: unknown) => ({ optional: () => ({}) }) };
 
 type FeatureTool = (callId: string, params: Record<string, string>, signal: undefined, update: undefined, ctx: unknown) =>
   Promise<{ content: Array<{ text: string }>; details?: unknown; isError?: boolean }>;
@@ -1043,6 +1044,40 @@ min_independent_reviewers = ${reviewerMinimum}
       const issued = JSON.parse(cli("--credential-file", credential_file, "credential", "issue", "--role", "driver", "--actor-name", "recovery-driver", "--idempotency-key", "recovery-driver"));
       config.driver_credential_file = issued.credential_file;
       await ext.attachDriver(config, record, "Relay the fixture human's scoped recovery answers");
+      if (transition === "delegated-policy") {
+        const before = nativeRun();
+        await assert.rejects((ext as any).extendPolicy(config, record, {review_seconds: 86_401, human_source: "Human", reason: "Too long"}), /duration/);
+        const extended = await (ext as any).extendPolicy(config, record, {
+          reason: "Reviewers need more time", human_source: "The human authorized four-hour reviews, retries and a 48-hour run extension",
+          extend_run_hours: 48, review_seconds: 14_400, attempts_per_label: 3,
+          retry_timed_out: ["reviewer-a", "reviewer-b"],
+        });
+        assert.equal(extended.status, "applied");
+        const after = nativeRun();
+        assert.equal(after.started_at, before.started_at);
+        assert.deepEqual(after.limits, before.limits, "pinned task/review limits unchanged");
+        assert.equal(after.deadline_extensions.reduce((sum: number, item: any) => sum + item.hours, 0), 48);
+        const state = snapshot();
+        assert.equal(state.authorization_grants.length, 1);
+        assert.equal(state.attempts.filter((a: any) => a.retry_authorized === true).length, 2);
+        assert.ok(state.attempts.every((a: any) => a.outcome !== "timed_out" || a.retry_authorized !== true || a.outcome === "interrupted"));
+        assert.equal(record.review_seconds_override, 14_400);
+        const retry = JSON.parse(cli("--credential-file", credential_file, "call", "tesselate.v1.supervision.command", "--params", JSON.stringify({
+          run_id: id, expected_version: state.version,
+          command: {kind: "reserve_attempt", attempt: {id: randomUUID(), label: "reviewer-a", role: "reviewer", task_id: null,
+            started_at: new Date().toISOString(), deadline_at: new Date(Date.now() + 4 * 3600_000).toISOString(),
+            outcome: "reserved", receipt: null}},
+        }), "--idempotency-key", "long-review"));
+        assert.ok(retry.value, "granted four-hour reviewer attempt is admitted");
+        assert.throws(() => cli("--credential-file", credential_file, "call", "tesselate.v1.supervision.command", "--params", JSON.stringify({
+          run_id: id, expected_version: retry.value.version,
+          command: {kind: "reserve_attempt", attempt: {id: randomUUID(), label: "coder-too-long", role: "coder", task_id: null,
+            started_at: new Date().toISOString(), deadline_at: new Date(Date.now() + 4 * 3600_000).toISOString(),
+            outcome: "reserved", receipt: null}},
+        }), "--idempotency-key", "long-coder"));
+        console.log("PASS delegated policy: attributed grant extends run and review budgets, admits four-hour reviews, retries only timed-out attempts");
+        return;
+      }
       const hold = snapshot().checkpoints.find(c => c.status === "needs-human");
       const answer = (checkpoint, choice) => ({checkpoint_id:checkpoint.id,spec_revision:checkpoint.spec_revision,evidence_version:checkpoint.evidence_version,choice,human_source:`Fixture human explicitly selected ${choice} for ${checkpoint.id}`});
       const noCode = () => {

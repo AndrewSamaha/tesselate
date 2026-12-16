@@ -61,6 +61,8 @@ pub struct ExecutionAttempt {
     pub deadline_at: DateTime<Utc>,
     pub outcome: AttemptOutcome,
     pub receipt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_authorized: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -677,14 +679,14 @@ pub(super) fn apply(
                 }
             }
             let run_deadline =
-                run.started_at + chrono::Duration::hours(run.limits.max_duration_hours as i64);
+                run.effective_deadline();
             if attempt.outcome != AttemptOutcome::Reserved
                 || attempt.receipt.is_some()
                 || attempt.started_at > Utc::now() + chrono::Duration::seconds(5)
                 || attempt.deadline_at <= Utc::now()
                 || attempt.deadline_at <= attempt.started_at
                 || attempt.deadline_at > run_deadline
-                || attempt.deadline_at - attempt.started_at > chrono::Duration::hours(2)
+                || attempt.deadline_at - attempt.started_at > attempt_ceiling(state, run, &attempt)
             {
                 return Err(invalid(
                     "invalid immutable attempt deadline or initial state",
@@ -1059,4 +1061,18 @@ pub(super) fn resolve_findings(
     }
     state.resolutions.push(resolution.clone());
     Ok(())
+}
+
+/// Granted reviewer budgets may exceed the default two-hour hard cap; the run
+/// deadline still bounds every attempt, and no grant extends another role's cap.
+fn attempt_ceiling(state: &SupervisionState, run: &Run, attempt: &ExecutionAttempt) -> chrono::Duration {
+    let granted = state
+        .authorization_grants
+        .iter()
+        .filter(|grant| grant.revoked_at.is_none() && grant.expires_at > Utc::now() && grant.scope.actions.contains(&GrantAction::BudgetChange))
+        .filter_map(|grant| grant.scope.review_seconds_max)
+        .max()
+        .unwrap_or(0);
+    let seconds = if attempt.role == "reviewer" { granted.max(7_200) } else { 7_200 };
+    chrono::Duration::seconds(seconds as i64).min(run.effective_deadline() - attempt.started_at)
 }

@@ -136,7 +136,7 @@ pub(super) fn apply(db: &Database, ctx: &SessionContext, run: &Run, state: &mut 
             let (_, corrections, ceiling) = correction_packet(db, run, state, &c)?;
             if *assessment_seconds == 0 || *assessment_seconds > ceiling { return Err(invalid("replacement assessment cannot exceed the pinned checkpoint ceiling")); }
             let now = Utc::now();
-            let run_deadline = run.started_at + chrono::Duration::hours(run.limits.max_duration_hours.min(i64::MAX as u64 / 3600) as i64);
+            let run_deadline = run.effective_deadline();
             let mut preview = RecoveryPreview {
                 id: *id, hash: String::new(), evidence_version,
                 original_assessment_deadline: c.started_at.unwrap() + chrono::Duration::seconds(ceiling as i64),

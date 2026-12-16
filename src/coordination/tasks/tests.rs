@@ -745,7 +745,7 @@ fn available_work_allows_supervisors_and_persists_expired_run_stop() {
         .load::<Run>(EntityKind::Run, &run.id.0.to_string())
         .unwrap()
         .unwrap();
-    expired.started_at = Utc::now() - ChronoDuration::hours(25);
+    expired.started_at = Utc::now() - chrono::Duration::hours(25);
     let change = StateChange::update(
         EntityKind::Run,
         run.id.0.to_string(),

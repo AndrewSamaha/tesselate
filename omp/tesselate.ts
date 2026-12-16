@@ -91,6 +91,13 @@ export type RunRecord = TaskLane & ValidationState & {
   supervisor_contexts?: Record<string, SupervisorCarryForward>;
   supervision_revision?: number;
   supervisor_waiting?: { checkpoint_id: string; spec_revision: number; evidence_version: string; question: unknown };
+  review_seconds_override?: number;
+  worker_seconds_override?: number;
+  review_soft_override?: number;
+  review_quorum_override?: number;
+  attempts_per_label_override?: number;
+  deadline_extensions?: Array<{grant_id:string;hours:number;reason:string;at:string}>;
+  grants?: Array<{id:string;human_source:string;scope:unknown;expires_at:string;one_shot:boolean;consumed_at?:string|null;revoked_at?:string|null}>;
 };
 type RunIntent = { version: 1; harness?: Harness; repository: string; project_id: string; repository_id: string; spec: Spec; base: string; key: string; supervisor_credential_file: string; run_id?: string; worker_model?: string; workflow?: Workflow; graph?: WorkflowSelection };
 type Approval = { actor: string; at: string; tuple: string };
@@ -753,6 +760,9 @@ type SupervisionSnapshot = {
   version: number;
   recovery_previews?:RecoveryPreview[];
   driver_repairs?:Array<{event_id:string;at:string;reason:string;human_source?:string;released_holds?:string[];superseded_checkpoints:string[];replacement_checkpoints:string[]}>;
+  authorization_grants?: Array<{id:string;human_source:string;reason:string;scope:{actions:string[];review_seconds_max?:number;run_extension_hours_max?:number;review_quorum_min?:number};issued_at:string;expires_at:string;one_shot:boolean;consumed_at?:string|null;revoked_at?:string|null;actor:string}>;
+  review_quorum?: number;
+  attempts_per_label?: number;
   verification_alternatives?:Array<{request:{id:string;action_id:string;finding_ids:string[];candidate:{repository_id:string;commit_id:string}};hash:string;answer?:{approve:boolean}}>;
   legacy_specification?: unknown;
   regression_plans?:RegressionPlan[];
@@ -1113,6 +1123,36 @@ function canonical(value:unknown):string {
   const ordered=(v:unknown):unknown => Array.isArray(v) ? v.map(ordered) : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).sort(([a],[b]) => a.localeCompare(b)).filter(([,v]) => v !== undefined).map(([k,v]) => [k,ordered(v)])) : v;
   return JSON.stringify(ordered(value));
 }
+export async function extendPolicy(config: Config, record: RunRecord, request: {
+  reason?: string; grant_id?: string; human_source?: string; extend_run_hours?: number;
+  review_seconds?: number; worker_seconds?: number; retry_timed_out?: string[];
+  attempts_per_label?: number; review_quorum?: number; task_id?: string; candidate?: string;
+}) {
+  const policy = {reason:request.reason,grant_id:request.grant_id,human_source:request.human_source,
+    extend_run_hours:request.extend_run_hours,review_seconds:request.review_seconds,worker_seconds:request.worker_seconds,
+    retry_timed_out:request.retry_timed_out ?? [],attempts_per_label:request.attempts_per_label,
+    review_quorum:request.review_quorum,task_id:request.task_id ?? null,
+    candidate:request.candidate ? {repository_id:record.repository_id,commit_id:request.candidate} : null};
+  const result = await supervisionCommand(config, record, {kind:"extend_policy",policy},
+    `extend-policy:${createHash("sha256").update(canonical(policy)).digest("hex")}`, driverCredential(config));
+  await syncDelegated(record, result);
+  save(record, config);
+  return {status:"applied",run_id:record.run_id,grants:result.authorization_grants ?? []};
+}
+
+async function syncDelegated(record: RunRecord, state: SupervisionSnapshot) {
+  const active = (state.authorization_grants ?? []).filter(grant => !grant.revoked_at && Date.parse(grant.expires_at) > Date.now() && !(grant.one_shot && grant.consumed_at));
+  const scopes = active.map(grant => grant.scope as {actions?: string[];review_seconds_max?:number;run_extension_hours_max?:number;review_quorum_min?:number});
+  const review = Math.max(0, ...scopes.map(scope => scope.actions?.includes("budget_change") ? scope.review_seconds_max ?? 0 : 0));
+  const worker = Math.max(0, ...scopes.map(scope => scope.actions?.includes("budget_change") ? scope.review_seconds_max ?? 0 : 0));
+  record.review_seconds_override = review || undefined;
+  record.worker_seconds_override = worker || undefined;
+  record.review_quorum_override = state.review_quorum ?? undefined;
+  record.attempts_per_label_override = state.attempts_per_label ?? undefined;
+  record.grants = active.map(grant => ({id:grant.id,human_source:grant.human_source,scope:grant.scope,
+    expires_at:grant.expires_at,one_shot:grant.one_shot,consumed_at:grant.consumed_at,revoked_at:grant.revoked_at}));
+}
+
 export async function driverRepair(config: Config, record: RunRecord, request: {
   reason:string; human_source?:string; release_holds?:string[]; supersede_checkpoints?:string[]; retry_checkpoints?:string[];
   import_probes?:Array<{probe_id:string;plan_id:string;purpose:"regression_before"|"regression_after"}>; retry_probes?:string[];
@@ -1366,7 +1406,12 @@ async function launchWorker(record: RunRecord, config: Config, label: string, ro
     if (record.spec.supervision?.enabled && worker.attempt?.result) await finishAttempt(config,record,label,worker,worker.attempt.result);
     await recordAttemptResult(config, record, label, worker);
     if (worker.attempt?.result?.outcome === "interrupted" && !worker.attempt.retry_authorized) throw new Error("Worker was cancelled; preserve its checkout and resume with retry=true and a driver reason after reconciliation.");
-    if (worker.attempt?.result?.outcome === "timed_out") throw new Error(`${role} hard execution budget exhausted; assessment is incomplete, not a pass.`);
+    if (worker.attempt?.result?.outcome === "timed_out" && !worker.attempt.retry_authorized) throw new Error(`${role} hard execution budget exhausted; assessment is incomplete, not a pass.`);
+    if (worker.attempt?.result?.outcome === "timed_out" && worker.attempt.retry_authorized) {
+      const archive=join(dirname(worker.log),`${label}.log.attempt-${worker.attempt.id}.timed-out`);
+      if (existsSync(worker.log) && !existsSync(archive)) linkSync(worker.log,archive);
+      delete record.workers[label]; save(record,config); worker=undefined;
+    }
     if (worker.finished && !record.spec.supervision?.enabled) return workerResult(worker.log, record.harness);
     if (worker.attempt?.result && worker.attempt.result.outcome !== "succeeded") {
       if (worker.attempt.result.outcome === "unknown") throw new Error(`Worker ${label} has unknown exit/launch identity; reconcile without relaunching.`);
@@ -1374,7 +1419,8 @@ async function launchWorker(record: RunRecord, config: Config, label: string, ro
       // Count the immutable attempt once; re-reading a failed record must not charge another retry.
       const ledger = record.spec.supervision?.enabled ? (await supervisionSnapshot(config, record))?.attempts ?? [] : [];
       failures[label] = Math.max(failures[label] ?? 0, ledger.filter(a => a.label === label).length || 1);
-      if (failures[label] >= 2) throw new Error(`Worker ${label} exhausted its two-attempt model execution budget; preserve the attempt and escalate.`);
+      const allowance = record.attempts_per_label_override ?? 2;
+      if (failures[label] >= allowance) throw new Error(`Worker ${label} exhausted its ${allowance}-attempt model execution budget; preserve the attempt and escalate.`);
       for(const path of [worker.log,`${worker.log}.stderr`]) if(existsSync(path)) {
         const archive=join(dirname(worker.log),`${label}.log.attempt-${worker.attempt?.id ?? "legacy"}${path.endsWith(".stderr")?".stderr":""}`);
         if(!existsSync(archive)) linkSync(path,archive);
@@ -1389,7 +1435,9 @@ async function launchWorker(record: RunRecord, config: Config, label: string, ro
     worker = { role, job_role: profile?.role, cwd, credential_file: credential, log: join(root, `${label}-${randomUUID()}.log`), session_dir, assignment,
       started_at: new Date().toISOString(), attempt: { id: randomUUID(), model: profile?.model ?? record.worker_model } };
     const settings = record.spec.supervision;
-    const seconds = settings ? role === "supervisor" ? settings.max_checkpoint_seconds ?? 120 : role === "reviewer" ? settings.max_review_seconds ?? 1200 : settings.max_worker_seconds ?? 7200 : 7200;
+    let seconds = settings ? role === "supervisor" ? settings.max_checkpoint_seconds ?? 120 : role === "reviewer" ? settings.max_review_seconds ?? 1200 : settings.max_worker_seconds ?? 7200 : 7200;
+    if (role === "reviewer" && record.review_seconds_override) seconds = Math.max(seconds, record.review_seconds_override);
+    if (role === "coder" && record.worker_seconds_override) seconds = Math.max(seconds, record.worker_seconds_override);
     const runs = settings ? await listed<RunSummary & {started_at: string}>(config, config.supervisor_credential_file, "runs.list", {project_id:record.project_id}) : [];
     const run = runs.find(r => r.id === record.run_id);
     const runDeadline = run?.started_at ? Date.parse(run.started_at) + (run.limits?.max_duration_hours ?? 1) * 3600_000 : Infinity;
@@ -1592,6 +1640,7 @@ function graphReviews(record: RunRecord, lane: TaskLane): ReviewNode[] {
   return record.graph!.graph.nodes.filter((node): node is ReviewNode => node.kind === "review" && node.subject === lane.node_id);
 }
 function reviewerCount(record: RunRecord, lane: TaskLane): number {
+  if (record.review_quorum_override !== undefined) return record.review_quorum_override;
   return lane.node_id ? graphReviews(record, lane).length : record.workflow?.reviewers_per_candidate ?? 2;
 }
 async function checkConventionalCommits(repository: string, base: string, head: string, lane: TaskLane, ui: UIOps): Promise<void> {
@@ -1771,7 +1820,7 @@ async function performReviews(config: Config, record: RunRecord, lane: TaskLane,
     if (recorded) {
       return { resolved_findings:recorded.resolved_findings, passed: recorded.passed, summary: recorded.summary, findings: recorded.findings, unverified: recorded.unverified };
     }
-    const prompt = `Independent reviewer ${i + 1} for Tesselate task ${lane.task_id}, review round ${lane.round}. Read AGENTS.md and the diff at ${diff}; inspect relevant sources in this detached checkout. Goal: ${record.spec.goal}\nAcceptance: ${record.spec.acceptance_criteria}\nConstraints: ${record.spec.constraints}${brief}\nWhen a brief is present, check the diff against its architecture and any agreed player flow, edge states, and verification. The approved specification takes precedence.\nCoder-reported checks from this round (claims to verify, not evidence): ${lane.coder_summary ? shortText(lane.coder_summary, 1500) : "(none reported)"}\nPrior unresolved groups for explicit reconciliation: ${JSON.stringify(reconciliation)}. Assess each prior finding against this exact candidate. Include resolved_findings:[{"finding_id":"original ID","reason":"specific code and verification establishing the fix"}] only for findings you independently verified fixed. Omission is not proof of resolution. New unrelated findings may still reject this candidate. Inspect any supplied regression test and required checks, not just its report. Review only this candidate. ${evidenceTools(config)} Reply ONLY JSON {"passed":boolean,"summary":"...","findings":[{"severity":"low|medium|high|critical","location":"path:line","evidence":"specific evidence","proposed_correction":"specific fix"}]}. A pass requires no findings or unverified checks; an incomplete review sets passed:false and lists unverified checks in an unverified string array. A complete failure requires findings. Report concrete in-scope defects; distinguish demonstrated bugs, missing verification and optional suggestions without waiving project policy. Check corrections for regressions, not unrelated redesign. Soft budget: aim for a verdict within ${record.spec.supervision?.review_soft_seconds ?? Math.min(600,(record.spec.supervision?.max_review_seconds ?? 1200)*0.8)} seconds or 20 tool calls; return explicit unverified items rather than exploring indefinitely. Use tighter role-specific or remaining-run budgets where supplied. No runtime reminder is promised. This is an adversarial review, not a summary.`;
+    const prompt = `Independent reviewer ${i + 1} for Tesselate task ${lane.task_id}, review round ${lane.round}. Read AGENTS.md and the diff at ${diff}; inspect relevant sources in this detached checkout. Goal: ${record.spec.goal}\nAcceptance: ${record.spec.acceptance_criteria}\nConstraints: ${record.spec.constraints}${brief}\nWhen a brief is present, check the diff against its architecture and any agreed player flow, edge states, and verification. The approved specification takes precedence.\nCoder-reported checks from this round (claims to verify, not evidence): ${lane.coder_summary ? shortText(lane.coder_summary, 1500) : "(none reported)"}\nPrior unresolved groups for explicit reconciliation: ${JSON.stringify(reconciliation)}. Assess each prior finding against this exact candidate. Include resolved_findings:[{"finding_id":"original ID","reason":"specific code and verification establishing the fix"}] only for findings you independently verified fixed. Omission is not proof of resolution. New unrelated findings may still reject this candidate. Inspect any supplied regression test and required checks, not just its report. Review only this candidate. ${evidenceTools(config)} Reply ONLY JSON {"passed":boolean,"summary":"...","findings":[{"severity":"low|medium|high|critical","location":"path:line","evidence":"specific evidence","proposed_correction":"specific fix"}]}. A pass requires no findings or unverified checks; an incomplete review sets passed:false and lists unverified checks in an unverified string array. A complete failure requires findings. Report concrete in-scope defects; distinguish demonstrated bugs, missing verification and optional suggestions without waiving project policy. Check corrections for regressions, not unrelated redesign. Soft budget: aim for a verdict within ${record.review_soft_override ?? record.spec.supervision?.review_soft_seconds ?? Math.min(600,(record.review_seconds_override ?? record.spec.supervision?.max_review_seconds ?? 1200)*0.8)} seconds or 20 tool calls; return explicit unverified items rather than exploring indefinitely. Use tighter role-specific or remaining-run budgets where supplied. No runtime reminder is promised. This is an adversarial review, not a summary.`;
     const label = laneKey(lane, `reviewer-${i}-round-${lane.round}`);
     const assignment = `${lane.slot ? `${lane.slot} · ` : ""}review · round ${lane.round} · reviewer ${i + 1}/${count}`;
     const profile = profiles[i];
@@ -3062,6 +3111,15 @@ export async function resumeRecord(config: Config, record: RunRecord, ui: UIOps,
   if (retry) await recoverResumeCheckpoints(config, record, reason, humanSource);
   await reconcileResumeCheckpoints(config, record);
   for (const worker of cancelled) worker.attempt!.retry_authorized = true;
+  const ledger = record.spec.supervision?.enabled ? (await supervisionSnapshot(config, record))?.attempts ?? [] : [];
+  for (const worker of Object.values(record.workers)) {
+    const attempt = worker.attempt;
+    if (!record.spec.supervision?.enabled || attempt?.result?.outcome !== "timed_out" || !attempt.receipt) continue;
+    if (ledger.some(recorded => recorded.id === attempt.id && recorded.outcome === "interrupted" && recorded.retry_authorized === true)) {
+      attempt.retry_authorized = true;
+      save(record, config);
+    }
+  }
   // Clear the previous failure only once the run is ready to proceed; provisioning
   // can fail on its own, so record that new reason rather than leaving the old one
   // or a blank behind.
@@ -3684,6 +3742,10 @@ export default function tesselateExtension(pi: ExtensionAPI): void {
       draft: pi.zod.boolean().optional(), accept: pi.zod.boolean().optional(), apply: pi.zod.boolean().optional(),
       repair: pi.zod.string().optional(),
       worker: pi.zod.string().optional(), steer_kind: pi.zod.string().optional(), note: pi.zod.string().optional(),
+      grant_id: pi.zod.string().optional(), extend_run_hours: pi.zod.number().optional(),
+      review_seconds: pi.zod.number().optional(), worker_seconds: pi.zod.number().optional(),
+      retry_timed_out: pi.zod.array(pi.zod.string()).optional(), attempts_per_label: pi.zod.number().optional(),
+      review_quorum: pi.zod.number().optional(),
     }),
     async execute(_id, params, _signal, _update, ctx) {
       const reply = (text: string, isError = false, details?: { completedRunId: string }) =>
@@ -3739,6 +3801,14 @@ export default function tesselateExtension(pi: ExtensionAPI): void {
         if (action === "repair") {
           if (!record || !params.repair || !reason) throw new Error("Supply run_id, reason and repair JSON with explicit operations.");
           return reply(JSON.stringify(await driverRepair(config,record,{...JSON.parse(params.repair),reason}),null,2));
+        }
+        if (action === "extend" || action === "grant") {
+          if (!record || !reason) throw new Error("Supply run_id and reason for a delegated policy change.");
+          return reply(JSON.stringify(await extendPolicy(config,record,{reason,
+            grant_id:params.grant_id,human_source:params.human_source,extend_run_hours:params.extend_run_hours,
+            review_seconds:params.review_seconds,worker_seconds:params.worker_seconds,
+            retry_timed_out:params.retry_timed_out,attempts_per_label:params.attempts_per_label,
+            review_quorum:params.review_quorum}),null,2));
         }
         if (action === "reconcile") {
           if (!run_id) throw new Error("Specify a run to reconcile.");
