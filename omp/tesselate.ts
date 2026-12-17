@@ -2062,7 +2062,7 @@ async function registerRegressionPlans(config:Config,record:RunRecord,lane:TaskL
 export // Bump when the controller changes how it prepares a probe checkout.
 const PROBE_ENVIRONMENT = "prepared-frozen-install-v1";
 
-async function ensureProbeDependencies(config: Config, cwd: string): Promise<void> {
+export async function ensureProbeDependencies(config: Config, cwd: string): Promise<void> {
   // A regression may resolve repository dev dependencies (for example the
   // pinned ast-grep binary). This checkout is controller-owned and separate
   // from worker checkouts, so install here rather than assuming another
