@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync, renameSync } from "node:fs";
 import { isAbsolute } from "node:path";
-import { AwaitingInput, attachDriver, approvePublish, awaitRun, continueWorkflow, isRunId, publishRun, reconcileRun, repoFor,
+import { AwaitingInput, attachDriver, extendPolicy, approvePublish, awaitRun, continueWorkflow, isRunId, publishRun, reconcileRun, repoFor,
   pruneRun, driverRepair, checkpointRecovery, specificationChange, reviseSupervisorQuestion, resolveSpecificationPreview, resolveSupervisor, resumeFeature, startFeature, steerRun, workflowRecord, workflowSettings, workflowStatus } from "./tesselate.ts";
 import type { Config, Spec, UIOps } from "./tesselate.ts";
 import { parseWorkflowGraph } from "./workflow.ts";
@@ -21,6 +21,11 @@ function string(value: unknown, field: string, optional = false): string | undef
   if (value === undefined && optional) return undefined;
   if (typeof value !== "string" || !value.trim() || value.includes("\0")) throw new Error(`Expected nonempty ${field}.`);
   return value.trim();
+}
+function numberValue(value: unknown, field: string): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) throw new Error(`Expected nonnegative integer ${field}.`);
+  return value;
 }
 function print(value: unknown): void { process.stdout.write(`${JSON.stringify(value, null, 2)}\n`); }
 
@@ -47,13 +52,13 @@ async function main(): Promise<void> {
   const allowed = {
     start: ["goal", "acceptance_criteria", "constraints", "base_branch", "validation_command", "graph", "template", "model",
       "accept_provisioning", "publish_branch", "supervision", "independent_work", "predecessor_run_id"],
-    repair:["run_id","reason","supersede_checkpoints","retry_checkpoints","import_probes","retry_probes"],
+    repair:["run_id","reason","human_source","release_holds","supersede_checkpoints","retry_checkpoints","import_probes","retry_probes"],
     recover:["run_id","mode","checkpoint_id","assessment_seconds","preview_id","preview_hash"],
     question:["run_id","checkpoint_id","question","human_source"],
     amend:["alternative","batch","run_id","mode","specification","classification","preview_id","preview_hash"],
     adopt:["batch","run_id","mode","specification","classification","preview_id","preview_hash"],
     resolve: ["preview_id", "preview_hash", "approve", "run_id", "checkpoint_id", "spec_revision", "evidence_version", "choice", "human_source"],
-    status: ["run_id"], templates: ["reference"], resume: ["run_id", "model", "retry", "reason"],
+    status: ["run_id"], templates: ["reference"], resume: ["run_id", "model", "retry", "reason", "human_source"],
     attach: ["run_id", "reason"], detach: ["run_id", "reason"],
     continue: ["run_id", "batch", "decision", "reason"],
     publish: ["run_id", "branch", "title", "body", "draft", "accept", "reason"],
@@ -62,6 +67,7 @@ async function main(): Promise<void> {
     await: ["run_id", "until", "timeout_seconds"],
     reconcile: ["run_id", "apply"],
     steer: ["run_id", "worker", "kind", "note"], prune: ["run_id"],
+    extend: ["run_id","reason","grant_id","human_source","extend_run_hours","review_seconds","worker_seconds","retry_timed_out","attempts_per_label","review_quorum","task_id","repair"],
   }[action];
   if (!allowed || Object.keys(request).some(key => key !== "repo" && !allowed.includes(key))) throw new Error(`Unknown ${action} request field.`);
   const id = string(request.run_id, "run_id", true);
@@ -149,12 +155,25 @@ async function main(): Promise<void> {
     });
   } else if (action === "resume") {
     if (id) runId = id;
-    const record = await resumeFeature(config, repo, ui, id, model, request.retry === true, string(request.reason, "reason", true));
+    const record = await resumeFeature(config, repo, ui, id, model, request.retry === true, string(request.reason, "reason", true), string(request.human_source, "human_source", true));
     runId = record.run_id;
   } else if (action === "attach" || action === "detach") {
     if (!id) throw new Error("A full run UUID is required.");
     runId = id;
     await attachDriver(config, workflowRecord(config, repo, id), string(request.reason, "reason")!, action === "attach");
+  } else if (action === "extend") {
+    if (!id) throw new Error("A full run UUID is required.");
+    runId = id;
+    print(await extendPolicy(config, workflowRecord(config, repo, id), {
+      reason:string(request.reason, "reason")!, grant_id:string(request.grant_id, "grant_id", true),
+      human_source:string(request.human_source, "human_source", true), extend_run_hours:numberValue(request.extend_run_hours, "extend_run_hours"),
+      review_seconds:numberValue(request.review_seconds, "review_seconds"), worker_seconds:numberValue(request.worker_seconds, "worker_seconds"),
+      retry_timed_out:Array.isArray(request.retry_timed_out) ? request.retry_timed_out.map(value=>string(value,"retry_timed_out")!) : undefined,
+      attempts_per_label:numberValue(request.attempts_per_label, "attempts_per_label"), review_quorum:numberValue(request.review_quorum, "review_quorum"),
+      task_id:string(request.task_id,"task_id",true),
+      repair:request.repair === undefined ? undefined : {authorize:object(request.repair).authorize === true},
+    }));
+    return;
   } else if (action === "publish") {
     if (!id) throw new Error("A full run UUID is required.");
     runId = id;

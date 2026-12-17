@@ -57,6 +57,8 @@ pub struct AssignmentLeaseRecord {
 struct CredentialIssuance {
     role: Role,
     actor_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    actor_id: Option<ActorId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -428,12 +430,28 @@ impl SessionManager {
         Ok(())
     }
 
+    pub fn reissue_agent(
+        &self,
+        supervisor: &SessionContext,
+        actor_id: ActorId,
+        key: IdempotencyKey,
+    ) -> CoreResult<IssuedCredential> {
+        self.require_supervisor(supervisor)?;
+        let (actor, _) = self.db.load::<Actor>(EntityKind::Actor, &actor_id.0.to_string())
+            .map_err(storage_error)?.ok_or_else(|| CoreError::Invalid("unknown agent actor".into()))?;
+        if !matches!(actor.role, Role::Coder | Role::Reviewer) {
+            return Err(CoreError::Invalid("only coder and reviewer actors can be reissued here".into()));
+        }
+        self.issue(supervisor, &actor.display_name, actor.role, key, Some(actor_id))
+    }
+
     fn issue(
         &self,
         supervisor: &SessionContext,
         actor_name: &str,
         role: Role,
         idempotency_key: IdempotencyKey,
+        existing_actor: Option<ActorId>,
     ) -> CoreResult<IssuedCredential> {
         let supervisor_guard = self.require_supervisor(supervisor)?;
         if actor_name.trim().is_empty() {
@@ -442,6 +460,7 @@ impl SessionManager {
         let request = CredentialIssuance {
             role,
             actor_name: actor_name.trim().into(),
+            actor_id: existing_actor,
         };
         if let Some(prior) = self
             .db
@@ -463,7 +482,7 @@ impl SessionManager {
             });
         }
         let actor = Actor {
-            id: ActorId::new(),
+            id: existing_actor.unwrap_or_else(ActorId::new),
             display_name: actor_name.trim().into(),
             role,
         };
@@ -481,6 +500,7 @@ impl SessionManager {
         let request = CredentialIssuance {
             role,
             actor_name: actor.display_name.clone(),
+            actor_id: existing_actor,
         };
         let event = session_event(
             supervisor,
@@ -493,22 +513,18 @@ impl SessionManager {
             &idempotency_key,
             &request,
             &session_id,
-            vec![
-                StateChange::insert(
-                    EntityKind::Actor,
-                    actor.id.0.to_string(),
-                    EntityScope::default(),
-                    &actor,
-                )
-                .map_err(storage_error)?,
-                StateChange::insert(
-                    EntityKind::Credential,
-                    verifier_hash,
-                    credential_scope(&record),
-                    &record,
-                )
-                .map_err(storage_error)?,
-            ],
+            {
+                let mut changes = Vec::new();
+                if existing_actor.is_none() {
+                    changes.push(StateChange::insert(
+                        EntityKind::Actor, actor.id.0.to_string(), EntityScope::default(), &actor,
+                    ).map_err(storage_error)?);
+                }
+                changes.push(StateChange::insert(
+                    EntityKind::Credential, verifier_hash, credential_scope(&record), &record,
+                ).map_err(storage_error)?);
+                changes
+            },
             vec![supervisor_guard],
             event,
         )?;
@@ -1037,7 +1053,7 @@ impl CredentialIssuer for SessionManager {
         actor_name: &str,
         key: IdempotencyKey,
     ) -> CoreResult<IssuedCredential> {
-        self.issue(supervisor, actor_name, Role::Driver, key)
+        self.issue(supervisor, actor_name, Role::Driver, key, None)
     }
     fn issue_agent(
         &self,
@@ -1054,6 +1070,7 @@ impl CredentialIssuer for SessionManager {
                 AgentRole::Reviewer => Role::Reviewer,
             },
             idempotency_key,
+            None,
         )
     }
 
@@ -1063,7 +1080,7 @@ impl CredentialIssuer for SessionManager {
         actor_name: &str,
         idempotency_key: IdempotencyKey,
     ) -> CoreResult<IssuedCredential> {
-        self.issue(supervisor, actor_name, Role::Cli, idempotency_key)
+        self.issue(supervisor, actor_name, Role::Cli, idempotency_key, None)
     }
 
     fn revoke(

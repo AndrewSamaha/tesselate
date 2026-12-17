@@ -61,6 +61,8 @@ pub struct ExecutionAttempt {
     pub deadline_at: DateTime<Utc>,
     pub outcome: AttemptOutcome,
     pub receipt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_authorized: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -677,14 +679,14 @@ pub(super) fn apply(
                 }
             }
             let run_deadline =
-                run.started_at + chrono::Duration::hours(run.limits.max_duration_hours as i64);
+                run.effective_deadline();
             if attempt.outcome != AttemptOutcome::Reserved
                 || attempt.receipt.is_some()
                 || attempt.started_at > Utc::now() + chrono::Duration::seconds(5)
                 || attempt.deadline_at <= Utc::now()
                 || attempt.deadline_at <= attempt.started_at
                 || attempt.deadline_at > run_deadline
-                || attempt.deadline_at - attempt.started_at > chrono::Duration::hours(2)
+                || attempt.deadline_at - attempt.started_at > attempt_ceiling(state, run, &attempt)
             {
                 return Err(invalid(
                     "invalid immutable attempt deadline or initial state",
@@ -695,9 +697,9 @@ pub(super) fn apply(
                 .iter()
                 .filter(|a| a.label == attempt.label)
                 .count()
-                >= 2
+                >= state.attempts_per_label.unwrap_or(2) as usize
             {
-                return Err(invalid("two-attempt hard retry budget exhausted"));
+                return Err(invalid("hard retry budget exhausted"));
             }
             if state
                 .attempts
@@ -753,6 +755,18 @@ pub(super) fn apply(
             }
             a.outcome = *outcome;
             a.receipt = Some(receipt.clone());
+            // A granted extra round is spent only when its coder actually
+            // succeeds, so an operational failure can be replaced without
+            // inventing another human decision.
+            if *outcome == AttemptOutcome::Succeeded && a.role == "coder" {
+                if let Some(task) = a.task_id {
+                    if let Some(grant) = state.attempt_budget_grants.iter_mut().find(|grant| {
+                        grant.task_id == task && grant.consumed_at.is_none()
+                    }) {
+                        grant.consumed_at = Some(Utc::now());
+                    }
+                }
+            }
         }
         Command::BindPrompt {
             attempt_id,
@@ -1059,4 +1073,13 @@ pub(super) fn resolve_findings(
     }
     state.resolutions.push(resolution.clone());
     Ok(())
+}
+
+/// Applied budgets survive consumption or expiry of the grant that authorized them.
+fn attempt_ceiling(_state: &SupervisionState, run: &Run, attempt: &ExecutionAttempt) -> chrono::Duration {
+    let seconds = match attempt.role.as_str() {
+        "reviewer" => run.review_seconds.unwrap_or(7_200).max(7_200),
+        _ => 7_200,
+    };
+    chrono::Duration::seconds(seconds as i64).min(run.effective_deadline() - attempt.started_at)
 }

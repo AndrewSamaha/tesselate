@@ -24,8 +24,12 @@ pub struct RecoveryPreview {
 /// The pinned controller ceiling used for both the historical and replacement clocks.
 pub(super) fn assessment_ceiling(db: &Database, run: &Run) -> CoreResult<Option<u32>> {
     let Some((projection, _)) = db.load::<ControllerRecord>(EntityKind::ControllerRecord, &run.id.0.to_string()).map_err(storage)? else { return Ok(None) };
-    let Some(seconds) = projection.record.pointer("/spec/supervision/max_checkpoint_seconds").and_then(Value::as_u64) else { return Ok(None) };
-    if !(1..=7200).contains(&seconds) { return Err(invalid("invalid pinned checkpoint ceiling")); }
+    let seconds = match projection.record.pointer("/spec/supervision/max_checkpoint_seconds") {
+        Some(value) => value.as_u64().ok_or_else(|| invalid("invalid checkpoint ceiling"))?,
+        None if projection.record.pointer("/spec/supervision/enabled") == Some(&json!(true)) => 120,
+        None => return Ok(None),
+    };
+    if !(1..=7200).contains(&seconds) { return Err(invalid("invalid checkpoint ceiling")); }
     Ok(Some(seconds as u32))
 }
 
@@ -112,8 +116,7 @@ fn correction_packet(db: &Database, run: &Run, state: &SupervisionState, c: &Che
     packet["dispatch_only"] = json!(true);
     packet["unresolved_groups"] = json!([]);
     packet["applied_corrections"] = json!(corrections.iter().map(|a| json!({
-        "action_id":a.id, "checkpoint_id":a.checkpoint_id, "candidate":a.candidate,
-        "correction":a.decision.decision, "finding_groups":groups.iter().filter(|g| g["action_id"] == a.id).collect::<Vec<_>>()
+        "action_id":a.id, "finding_ids":a.decision.finding_groups.iter().flat_map(|g| g.finding_ids.clone()).collect::<Vec<_>>()
     })).collect::<Vec<_>>());
     if serde_json::to_vec(&(state.current(), &packet)).map_err(serialization)?.len() > MAX_PACKET_BYTES {
         return Err(invalid("replacement packet exceeds 32 KiB; no evidence was truncated"));
@@ -132,7 +135,7 @@ pub(super) fn apply(db: &Database, ctx: &SessionContext, run: &Run, state: &mut 
             let (_, corrections, ceiling) = correction_packet(db, run, state, &c)?;
             if *assessment_seconds == 0 || *assessment_seconds > ceiling { return Err(invalid("replacement assessment cannot exceed the pinned checkpoint ceiling")); }
             let now = Utc::now();
-            let run_deadline = run.started_at + chrono::Duration::hours(run.limits.max_duration_hours.min(i64::MAX as u64 / 3600) as i64);
+            let run_deadline = run.effective_deadline();
             let mut preview = RecoveryPreview {
                 id: *id, hash: String::new(), evidence_version,
                 original_assessment_deadline: c.started_at.unwrap() + chrono::Duration::seconds(ceiling as i64),

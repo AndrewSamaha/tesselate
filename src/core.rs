@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -136,6 +136,31 @@ pub struct Run {
     pub comparison: Option<RunComparison>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub driver: Option<DriverAttachment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deadline_extensions: Vec<DeadlineExtension>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_seconds: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_seconds: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DeadlineExtension {
+    pub grant_id: Uuid,
+    pub hours: u64,
+    pub reason: String,
+    pub at: DateTime<Utc>,
+}
+
+impl Run {
+    pub fn effective_deadline(&self) -> DateTime<Utc> {
+        let hours = self
+            .limits
+            .max_duration_hours
+            .saturating_add(self.deadline_extensions.iter().map(|extension| extension.hours).sum());
+        self.started_at + ChronoDuration::hours(hours.min(i64::MAX as u64 / 3600) as i64)
+    }
 }
 /// Latest attachment; immutable attach/detach events preserve previous attachments.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

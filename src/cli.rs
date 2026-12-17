@@ -159,6 +159,7 @@ pub enum GraphAction {
     Await,
     Reconcile,
     Steer,
+    Extend,
     Prune,
 }
 
@@ -179,6 +180,15 @@ pub enum CredentialAction {
         actor_name: String,
         #[arg(long, value_enum)]
         role: CredentialRole,
+        #[arg(long)]
+        idempotency_key: String,
+    },
+    /// Report the authenticated actor and session without exposing its credential.
+    Identity,
+    /// Issue a new session for an existing coder or reviewer without changing its actor.
+    ReissueAgent {
+        #[arg(long)]
+        actor_id: String,
         #[arg(long)]
         idempotency_key: String,
     },
@@ -402,6 +412,15 @@ pub fn execute(
                     CredentialRole::Cli => app.issue_cli(&ctx, &actor_name, key)?,
                 };
                 credential_response(state_dir, issued)
+            }
+            CredentialAction::Identity => {
+                let ctx = authenticated_context(app, credential_file)?;
+                Ok(json!({"actor_id":ctx.actor_id(),"session_id":ctx.session_id(),"role":ctx.role()}))
+            }
+            CredentialAction::ReissueAgent { actor_id, idempotency_key } => {
+                let ctx = supervisor_context(app, credential_file)?;
+                let actor = ActorId(Uuid::parse_str(&actor_id).map_err(|_| CoreError::Invalid("invalid actor ID".into()))?);
+                credential_response(state_dir, app.sessions().reissue_agent(&ctx, actor, IdempotencyKey(idempotency_key))?)
             }
             CredentialAction::Revoke {
                 session_id,

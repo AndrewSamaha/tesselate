@@ -15,7 +15,7 @@ mod authority;
 mod retrieval;
 mod recovery;
 mod driver;
-pub use driver::{DriverRepair, DriverRepairReceipt, ProbeImport};
+pub use driver::{AttemptBudgetGrant, AuthorizationGrant, DelegatedPolicy, DriverRepair, DriverRepairReceipt, GrantAction, GrantRequest, GrantScope, ProbeImport, RepairRequest};
 pub use recovery::RecoveryPreview;
 pub use authority::*;
 pub use retrieval::*;
@@ -144,6 +144,8 @@ pub struct HumanAnswer {
     pub actor: ActorId,
     pub at: DateTime<Utc>,
 }
+fn default_assessment_attempt_limit() -> u32 { 2 }
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Checkpoint {
     pub id: Uuid,
@@ -160,6 +162,8 @@ pub struct Checkpoint {
     pub answer: Option<HumanAnswer>,
     pub error: Option<String>,
     pub attempts: u32,
+    #[serde(default = "default_assessment_attempt_limit")]
+    pub attempt_limit: u32,
     #[serde(default)]
     pub started_at: Option<DateTime<Utc>>,
     #[serde(default)]
@@ -292,6 +296,14 @@ pub struct SupervisionState {
     pub recovery_previews: Vec<RecoveryPreview>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub driver_repairs: Vec<DriverRepairReceipt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authorization_grants: Vec<AuthorizationGrant>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_quorum: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempts_per_label: Option<u32>,
+    #[serde(default)]
+    pub attempt_budget_grants: Vec<AttemptBudgetGrant>,
     #[serde(default)]
     pub actions: Vec<ActionIntent>,
     #[serde(default)]
@@ -350,6 +362,10 @@ pub struct CommandRequest {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
     DriverRepair { repair: DriverRepair },
+    GrantAuthority { grant: GrantRequest },
+    RevokeGrant { grant_id: Uuid, reason: String },
+    ExtendPolicy { policy: DelegatedPolicy },
+    SetReviewQuorum { grant_id: Uuid, quorum: u32 },
     RefreshCheckpoint { checkpoint_id: Uuid, packet: Value },
     PreviewRecovery {
         id: Uuid,
@@ -731,6 +747,7 @@ fn evidence_version(
             })
             .collect::<Vec<_>>(),
         &state.delivered_candidate,
+        &state.driver_repairs,
         &state.regression_plans,
         &state.verification_alternatives,
         state
@@ -770,7 +787,7 @@ pub fn execute(
             | Command::PreviewAlternative { .. }
             | Command::PreviewRecovery { .. }
     );
-    let repairing = matches!(request.command, Command::DriverRepair { .. });
+    let repairing = matches!(request.command, Command::DriverRepair { .. } | Command::GrantAuthority { .. } | Command::RevokeGrant { .. } | Command::ExtendPolicy { .. } | Command::SetReviewQuorum { .. });
     if (!repairing && !resolving && !(presenting && ctx.role() == Role::Driver) && ctx.role() != Role::Supervisor)
         || (resolving && ctx.role() != Role::Driver)
     {
@@ -789,7 +806,7 @@ pub fn execute(
     {
         return Ok(prior);
     }
-    let (run, run_revision): (Run, i64) = db
+    let (mut run, run_revision): (Run, i64) = db
         .load(EntityKind::Run, &request.run_id.0.to_string())
         .map_err(storage)?
         .ok_or(CoreError::NotFound)?;
@@ -868,11 +885,7 @@ pub fn execute(
     }
     if !matches!(request.command, Command::FinishAttempt { .. })
         && (run.status != RunStatus::Active
-            || Utc::now()
-                >= run.started_at
-                    + chrono::Duration::hours(
-                        run.limits.max_duration_hours.min(i64::MAX as u64 / 3600) as i64,
-                    ))
+            || Utc::now() >= run.effective_deadline())
     {
         return Err(invalid("run is not active"));
     }
@@ -889,6 +902,7 @@ pub fn execute(
     let stored_revision = old.as_ref().map(|(_, revision)| *revision);
     let mut state = old.map(|(state, _)| state).unwrap_or(SupervisionState {
         run_id: run.id,
+        attempt_budget_grants: vec![],
         version: 0,
         legacy_specification: None,
         revisions: vec![],
@@ -901,6 +915,9 @@ pub fn execute(
         previews: vec![],
         recovery_previews: vec![],
         driver_repairs: vec![],
+        authorization_grants: vec![],
+        review_quorum: None,
+        attempts_per_label: None,
         actions: vec![],
         attempts: vec![],
         artifacts: vec![],
@@ -1022,6 +1039,32 @@ pub fn execute(
         Command::RecordProjection { .. } => unreachable!(),
         Command::DriverRepair { repair } => {
             driver::apply(db, ctx, &run, &mut state, repair, &mut guards, &mut extra_changes, mutation_event)?;
+        }
+        Command::GrantAuthority { grant } => {
+            driver::issue_grant(ctx, &run, &mut state, grant, mutation_event)?;
+        }
+        Command::RevokeGrant { grant_id, reason } => {
+            driver::revoke_grant(&mut state, *grant_id, reason)?;
+        }
+        Command::SetReviewQuorum { grant_id, quorum } => {
+            let grant = state.authorization_grants.iter().find(|grant| grant.id == *grant_id).cloned()
+                .ok_or(CoreError::NotFound)?;
+            if !grant.scope.actions.contains(&GrantAction::ReviewWaive) { return Err(invalid("grant does not cover review-quorum changes")); }
+            if *quorum > 16 { return Err(invalid("review quorum must be at most 16")); }
+            state.review_quorum = Some(*quorum);
+        }
+        Command::ExtendPolicy { policy } => {
+            driver::apply_delegated(ctx, &mut run, &mut state, policy, mutation_event)?;
+            extra_changes.push(
+                StateChange::update(
+                    EntityKind::Run,
+                    run.id.0.to_string(),
+                    EntityScope { project_id: Some(run.project_id.0.to_string()), ..Default::default() },
+                    run_revision,
+                    &run,
+                )
+                .map_err(storage)?,
+            );
         }
         Command::PreviewRecovery { .. } | Command::ResolveRecovery { .. } | Command::ApplyRecovery { .. } => {
             recovery::apply(db, ctx, &run, &mut state, &request.command, &mut guards, mutation_event)?;
@@ -1251,6 +1294,7 @@ pub fn execute(
                 answer: None,
                 error: None,
                 attempts: 0,
+                attempt_limit: default_assessment_attempt_limit(),
                 started_at: None,
                 request_revision: 1,
                 assessment_deadline_at: None,
@@ -1278,7 +1322,7 @@ pub fn execute(
             if !matches!(
                 c.status,
                 CheckpointStatus::Pending | CheckpointStatus::Running | CheckpointStatus::Failed
-            ) || c.attempts >= 2
+            ) || c.attempts >= c.attempt_limit
             {
                 return Err(invalid(
                     "checkpoint retry budget exhausted or decision already recorded",
@@ -1733,9 +1777,16 @@ pub fn execute(
                 let intent = intent.ok_or_else(|| {
                     invalid("dispatch requires an exact task/candidate action intent")
                 })?;
+                // A human-authorized additional round preserves the correction's
+                // authority but changes the task revision by more than the normal
+                // dispatch window. Only that recorded grant may reopen it.
+                let granted = state.attempt_budget_grants.iter().any(|grant| {
+                    grant.task_id == *task_id && grant.mode == RepairMode::RetryOnce
+                        && grant.at > Utc::now() - chrono::Duration::minutes(30)
+                });
                 if !intent.task_revision.is_some_and(|revision| {
                     task_revision >= revision && task_revision <= revision + 2
-                }) {
+                }) && !granted {
                     return Err(invalid(
                         "historical action intent cannot dispatch a later task/review round",
                     ));
@@ -1867,6 +1918,9 @@ pub fn execute(
     state.version += 1;
     let milestone = match &request.command {
         Command::DriverRepair { .. } => Some("driver-workflow-repaired"),
+        Command::GrantAuthority { .. } => Some("driver-authority-granted"),
+        Command::RevokeGrant { .. } => Some("driver-authority-revoked"),
+        Command::ExtendPolicy { .. } => Some("driver-policy-extended"),
         Command::RefreshCheckpoint { .. } => Some("checkpoint-packet-refreshed"),
         Command::Apply { .. } => Some("checkpoint-applied"),
         Command::ApplyPreview { .. } => Some("specification-reconciled"),
@@ -2282,3 +2336,12 @@ pub fn completion_guard(
 
 #[cfg(test)]
 mod tests;
+
+impl Run {
+    pub fn review_seconds(&self, default: u32) -> u32 {
+        self.review_seconds.map_or(default, |granted| granted.max(default))
+    }
+    pub fn worker_seconds(&self, default: u32) -> u32 {
+        self.worker_seconds.map_or(default, |granted| granted.max(default))
+    }
+}

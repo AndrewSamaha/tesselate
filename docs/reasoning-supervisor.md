@@ -105,6 +105,21 @@ in a loop. A valid retrieval response is a successful intermediate protocol step
 not a decision, review pass, or completed assessment. Exhaustion and stale or
 denied evidence still fail closed.
 
+### Bounded Repair Of An Exhausted Task Budget
+
+The supervised repair prompt offers only choices the controller can actually
+honor. "Try one more round" records the person's exact answer as a typed
+`attempt_budget_grants` entry naming the task, the retry mode, and the limits
+that were pinned when they answered. Within 30 minutes, `tasks.repair` accepts
+that grant once: it reopens the task without resetting spent attempts, raises
+only enough retry/round room for one assignment, and leaves review, validation,
+quorum, and specification gates unchanged. Dispatching that later round may
+reuse the correction authority the grant named even though the task revision
+has moved beyond the normal dispatch window; the exception is spent on that
+dispatch, so a stale or reused grant cannot reopen another round. Without a
+matching unexpired grant, supervised repair is refused rather than silently
+changing pinned limits. Attempt history and the original receipts stay intact.
+
 ## Dispatching An Applied Correction
 
 A reviews-complete assessment already supplies the semantic correction. The next
@@ -113,8 +128,12 @@ it does not regroup those findings or create another correction action.
 
 For the current specification, task, repository, candidate and finding IDs, the
 controller verifies the exact proposal against its applied reviews-complete
-checkpoint. It puts pending original actions and checks in `applied_corrections`,
-leaves `unresolved_groups` empty, and marks the packet `dispatch_only`. The prompt
+checkpoint. It lists the applied action IDs and their original finding IDs in
+`applied_corrections`, leaves `unresolved_groups` empty, and marks the packet
+`dispatch_only`. Full goals and checks remain in the authoritative action ledger;
+the bounded packet does not duplicate uncapped correction prose. Prior-decision
+history is likewise reduced to IDs, reasons, actions and summaries bounded at 500
+characters; neither reference changes an action's authority. The prompt
 and coordinator both require continue, escalate, or stop with no finding groups.
 The original action IDs, checks and unresolved groups still reach the coder;
 resolved groups are not reissued.
@@ -207,6 +226,65 @@ and `human_source`. It creates an immutable successor request and preserves the
 old one as superseded. An old response cannot answer the new question. Resolve
 records the answer without driving; resume the same run for fresh reasoning.
 Liaison permissions do not include task/review/evidence mutations or completion.
+
+### Delegated Policy And Budgets
+
+The attached Driver may record a human-sourced authorization grant and use it
+for delegated policy changes: extending the run clock, raising review or worker
+durations, lowering review quorum within an explicit floor, increasing the
+per-worker attempt allowance, and re-authorizing terminal timed-out attempts.
+A per-action change may carry the person's instruction inline; a standing grant
+is scoped, expiring, revocable, and reusable. Grants are wall-clock limited and
+non-delegable: no grant can issue or renew another.
+
+Granted reviewer durations may exceed the default two-hour attempt ceiling, but
+never the effective run deadline, and never raise the coder ceiling. Retrying a
+timed-out attempt preserves its original receipt and outcome and marks it
+interrupted; only a fresh reviewer submission can produce a passing review.
+Quorum reductions require the grant to state the floor it authorizes. Effective
+deadlines and budgets are always derived, while pinned originals remain visible.
+
+### Resume Reconciliation
+
+Ordinary resume checks active checkpoints before provisioning, resetting validation
+or dispatching work. `retry: true` with a Driver reason now performs audited
+operational recovery automatically: redundant failure stops are retired, stopped
+review/readiness assessments and failed assessments receive bounded replacements,
+and expired unstarted replacements can be prepared again within their remaining
+attempts. An exhausted supervisor checkpoint may receive one additional bounded assessment
+through the attached Driver's audited retry; its spent counter is preserved and
+the receipt records the old and new allowance. Task retries, review rounds and
+the overall run clock are not increased. A newly terminal malformed supervisor
+response is retried at most once automatically in the same explicit resume; no
+verdict is repaired or inferred from invalid JSON. Another malformed response
+stops the invocation rather than looping indefinitely.
+
+No historical error signature, manual checkpoint list, separately pinned
+default timeout, or extra recovery-preview approval is required. Explicit timeouts
+remain in force; explicitly supervised runs that omit the field use the same
+120-second default as normal execution. Unknown legacy configuration is not guessed.
+
+An answered run-level workflow-failure pause can be released when the Driver
+supplies `human_source` attributing the person's explicit continuation request.
+The original answer and proposal remain unchanged in a superseded checkpoint;
+the native recovery receipt records the source and released IDs. Supervisor
+packets mark that answer as inactive history and include the release provenance.
+A free-text retry reason alone cannot release a human pause. Pending questions
+and product decisions still require their exact answer through `feature resolve`.
+
+Every pending replacement assessment refreshes its packet and evidence version
+from current coordinator facts before its remaining attempt starts, including
+review reconciliation rather than readiness alone. A stale historical packet is
+not grounds to deny reassessment, but task/candidate ownership, live/unknown work,
+independent reviews and exact-SHA final validation remain protected. Refresh does
+not rewrite the old packet, renew the replacement clock, or reset attempts.
+
+Recorded answers that are not explicitly released still follow the existing
+apply/after-human reasoning path. Resume reports the specific unresolved question,
+unknown task scope or exhausted assessment rather than dispatching past it. Neither
+normal resume nor automatic repair changes the specification, run clock, task/review
+budgets, or an admitted execution receipt. Recovery is one operator request, not a
+new implementation run and not permission to fabricate a pass.
 
 ## Controller Guarantees
 

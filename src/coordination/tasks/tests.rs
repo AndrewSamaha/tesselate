@@ -1,5 +1,7 @@
 use super::*;
-use crate::core::{Actor, SessionId};
+use crate::core::{Actor, EventScope, SessionId};
+use serde_json::Value;
+use crate::coordination::supervision::{Amendment, AttemptBudgetGrant, Phase, SpecRevision, Specification, SupervisionState};
 use std::{fs, path::PathBuf};
 
 struct TempDb(PathBuf);
@@ -745,7 +747,7 @@ fn available_work_allows_supervisors_and_persists_expired_run_stop() {
         .load::<Run>(EntityKind::Run, &run.id.0.to_string())
         .unwrap()
         .unwrap();
-    expired.started_at = Utc::now() - ChronoDuration::hours(25);
+    expired.started_at = Utc::now() - chrono::Duration::hours(25);
     let change = StateChange::update(
         EntityKind::Run,
         run.id.0.to_string(),
@@ -1156,6 +1158,82 @@ fn repair_retry_once_extends_zero_budget_and_reopens_task() {
         .unwrap()
         .value;
     assert_eq!(claimed.attempts, 2);
+}
+
+fn supervision_spec() -> Specification {
+    Specification { goal: "fixture".into(), phase: Phase::Implementation, requirements: vec![], constraints: String::new(),
+        verification: "cargo test".into(), scope: "fixture".into(), references: vec![] }
+}
+fn save_supervision(db: &Database, run: &Run, ctx: &SessionContext, grant: Option<AttemptBudgetGrant>) {
+    let state = SupervisionState {
+        run_id: run.id,
+        version: 1,
+        legacy_specification: None,
+        revisions: vec![SpecRevision { revision: 1, parent: None, hash: "fixture".into(), content: supervision_spec(), actor: ctx.actor_id(), at: Utc::now(), source: "fixture".into(), classification: Amendment::Initial, authorization: None }],
+        checkpoints: vec![],
+        instructions: vec![],
+        deliveries: vec![],
+        evidence: vec![],
+        regression_plans: vec![],
+        verification_alternatives: vec![],
+        previews: vec![],
+        recovery_previews: vec![],
+        driver_repairs: vec![],
+        authorization_grants: vec![],
+        review_quorum: None,
+        attempts_per_label: None,
+        attempt_budget_grants: grant.into_iter().collect(),
+        actions: vec![],
+        attempts: vec![],
+        artifacts: vec![],
+        retrievals: vec![],
+        resolutions: vec![],
+        milestones: vec![],
+        delivered_candidate: None,
+        controller_record: None,
+    };
+    db.commit_mutation(MutationInput {
+        context: ctx, operation: "fixture.supervision", idempotency_key: &IdempotencyKey(format!("seed-supervision-{}", Uuid::new_v4())),
+        request: &(), preconditions: vec![], result: &(),
+        changes: { let scope = EntityScope { project_id: Some(run.project_id.0.to_string()), run_id: Some(run.id.0.to_string()), ..Default::default() };
+            match db.load::<Value>(EntityKind::Supervision, &run.id.0.to_string()).unwrap() {
+                Some((_, revision)) => vec![StateChange::update(EntityKind::Supervision, run.id.0.to_string(), scope, revision, &state).unwrap()],
+                None => vec![StateChange::insert(EntityKind::Supervision, run.id.0.to_string(), scope, &state).unwrap()],
+            } },
+        event: NewEvent::from_context(ctx, "fixture", EventScope { project_id: Some(run.project_id), run_id: Some(run.id), task_id: None }, "fixture.supervision", json!({})),
+    }).unwrap();
+}
+
+fn supervised_repair_grant(run: &Run, task_id: TaskId) -> AttemptBudgetGrant {
+    AttemptBudgetGrant { grant_id: Uuid::new_v4(), task_id, previous_max_task_retries: run.limits.max_task_retries,
+        previous_max_review_rounds: run.limits.max_review_rounds, mode: RepairMode::RetryOnce,
+        human_source: "The human selected Try one more round".into(), at: Utc::now(), consumed_at: None }
+}
+
+#[test]
+fn supervised_repair_requires_and_accepts_an_exact_human_attempt_grant() {
+    let temp = TempDb::new();
+    let db = Database::open(&temp.0).unwrap();
+    let supervisor = context(Role::Supervisor);
+    let engine = zero_engine(db.clone());
+    let (run, task_id) = failed_candidate(&engine, &db, &supervisor);
+    save_supervision(&db, &run, &supervisor, None);
+    assert!(engine.repair_task(&supervisor, RepairTask { run_id: run.id, task_id, mode: RepairMode::RetryOnce,
+        reason: "no grant".into() }, IdempotencyKey("repair-without-grant".into())).is_err());
+    assert!(engine.repair_task(&supervisor, RepairTask { run_id: run.id, task_id, mode: RepairMode::ResetAttempts,
+        reason: "reset".into() }, IdempotencyKey("repair-reset-supervised".into())).is_err());
+    let mut grant = supervised_repair_grant(&run, task_id);
+    grant.previous_max_task_retries = 99;
+    save_supervision(&db, &run, &supervisor, Some(grant));
+    assert!(engine.repair_task(&supervisor, RepairTask { run_id: run.id, task_id, mode: RepairMode::RetryOnce,
+        reason: "mismatched".into() }, IdempotencyKey("repair-mismatch".into())).is_err());
+    save_supervision(&db, &run, &supervisor, Some(supervised_repair_grant(&run, task_id)));
+    let repaired = engine.repair_task(&supervisor, RepairTask { run_id: run.id, task_id, mode: RepairMode::RetryOnce,
+        reason: "Try one more round".into() }, IdempotencyKey("repair-with-grant".into())).unwrap().value;
+    assert_eq!(repaired.task.status, TaskStatus::RevisionRequired);
+    assert_eq!(repaired.task.attempts, 1, "spent attempts are preserved");
+    assert_eq!(repaired.run.limits.max_task_retries, 1, "only enough for one more attempt");
+    assert_eq!(repaired.run.limits.max_review_rounds, 1, "review gates are not reset");
 }
 
 #[test]

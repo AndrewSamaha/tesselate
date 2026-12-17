@@ -15,6 +15,13 @@ delete process.env.TESSELATE_WORKER;
 
 const binary = join(dirname(fileURLToPath(import.meta.url)), "..", "target", "debug", "tesselate");
 const cases: Array<[string, () => Promise<void>]> = [
+  ["reasoning-delegated-policy", () => runReasoningSmoke(binary,2,false,false,false,"delegated-policy")],
+  ["reasoning-resume-malformed-bound", () => runReasoningSmoke(binary,2,false,false,false,"resume-malformed-bound")],
+  ["reasoning-resume-malformed-recovery", () => runReasoningSmoke(binary,2,false,false,false,"resume-malformed-recovery")],
+  ["reasoning-resume-auto-recovery", () => runReasoningSmoke(binary,2,false,false,false,"resume-auto-recovery")],
+  ["reasoning-resume-reconciliation", () => runReasoningSmoke(binary,2,false,false,false,"resume-reconciliation")],
+  ["reasoning-resume-pending-checkpoints", () => runReasoningSmoke(binary,2,false,false,false,"resume-pending-checkpoints")],
+  ["reasoning-default-worker-deadline", () => runReasoningSmoke(binary,2,false,false,false,"default-worker-deadline")],
   ["reasoning-readiness-reassessment", () => runReasoningSmoke(binary,2,false,false,false,"readiness-reassessment")],
   ["reasoning-driver-repair", () => runReasoningSmoke(binary,2,false,false,false,"driver-repair")],
   ["reasoning-correction-dispatch", () => runReasoningSmoke(binary,2,false,false,false,"correction-dispatch")],

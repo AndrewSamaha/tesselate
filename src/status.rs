@@ -50,6 +50,8 @@ struct RunRecord {
     supervisor_waiting: Option<serde_json::Value>,
     #[serde(default)]
     graph: Option<serde_json::Value>,
+    #[serde(default)]
+    pending_input: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -382,10 +384,13 @@ fn build_run(dir: &Path, mut record: RunRecord) -> RunView {
                 let winner = state.winner.as_ref()?;
                 state.lanes.iter().find(|lane| lane.task_id == winner.task_id)
             });
-            let expected = record.supervisor_waiting.as_ref().map(|_| "awaiting human decision")
-                .or_else(|| record.graph.as_ref().and_then(|g| g.get("waiting")).filter(|v| !v.is_null()).map(|_| "awaiting graph decision or next batch"));
-            let waiting = expected.or_else(|| comparison.and_then(|state| state.waiting.as_deref()));
-            let paused = waiting.is_some_and(|status| status != "awaiting winner approval");
+            let expected = record.pending_input.as_ref()
+                .and_then(|input| input.get("question").and_then(|q| q.as_str()))
+                .map(|question| format!("awaiting human input: {}", shorten(question, 100)))
+                .or_else(|| record.supervisor_waiting.as_ref().map(|_| "awaiting human decision".into()))
+                .or_else(|| record.graph.as_ref().and_then(|g| g.get("waiting")).filter(|v| !v.is_null()).map(|_| "awaiting graph decision or next batch".into()));
+            let waiting = expected.or_else(|| comparison.and_then(|state| state.waiting.clone()));
+            let paused = waiting.as_deref().is_some_and(|status| status != "awaiting winner approval");
             (
                 AgentView {
                     role: "supervisor".into(),
@@ -395,7 +400,7 @@ fn build_run(dir: &Path, mut record: RunRecord) -> RunView {
                     } else if done {
                         "complete".into()
                     } else if let Some(waiting) = waiting {
-                        waiting.into()
+                        waiting
                     } else if record.error.is_some() {
                         "needs driver · run stopped".into()
                     } else {
@@ -860,6 +865,22 @@ mod tests {
         format!(
             r#"{{"version":1,"run_id":"12345678-90ab-4cde-8f01-234567890abc","agent":"x","role":"{role}","assignment":"{assignment}","status":"{status}","state":"{state}","pid":1,"started_at":"{updated}","updated_at":"{updated}","working":{working}}}"#
         )
+    }
+
+    #[test]
+    fn a_stale_heartbeat_with_a_pending_prompt_is_approval_not_a_missing_driver() {
+        let temp = TempDir::new();
+        let run = temp.0.join("omp-runs/12345678-90ab-4cde-8f01-234567890abc");
+        fs::create_dir_all(run.join("heartbeat")).unwrap();
+        write_record(&run, "");
+        let record = format!(
+            r#"{{"version":1,"run_id":"12345678-90ab-4cde-8f01-234567890abc","repository":"/tmp/demo","branch":"tesselate/demo","phase":"coding","round":5,"spec":{{"goal":"Make idle units return after combat"}},"workers":{{}},"error":null,"pending_input":{{"kind":"select","question":"Task stopped: review budget exhausted with unresolved findings. How should Tesselate repair it?","choices":["Try one more round","Leave for manual repair"]}}}}"#
+        );
+        fs::write(run.join("record.json"), record).unwrap();
+        let runs = snapshot(&temp.0, true, None);
+        assert_eq!(runs.len(), 1);
+        assert!(runs[0].supervisor.status.starts_with("awaiting human input:"), "{}", runs[0].supervisor.status);
+        assert!(!runs[0].supervisor_stale, "a recorded human prompt is a paused state, not a missing driver");
     }
 
     #[test]

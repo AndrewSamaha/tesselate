@@ -885,3 +885,21 @@ fn longer_driver_ttl_does_not_revive_expired_or_revoked_sessions() {
     f.manager.revoke(&f.supervisor, ctx.session_id(), IdempotencyKey("revoke-driver".into())).unwrap();
     assert!(matches!(f.manager.renew_session(&ctx, IdempotencyKey("cannot-unrevoke".into())), Err(CoreError::Unauthenticated)));
 }
+
+#[test]
+fn supervisor_reissues_agent_session_without_replacing_actor() {
+    let f = fixture();
+    f.manager.expire_session(&f.supervisor, f.coder.session_id(), IdempotencyKey("expire-old".into())).unwrap();
+    let issued = f.manager.reissue_agent(&f.supervisor, f.coder.actor_id(), IdempotencyKey("reissue-existing".into())).unwrap();
+    assert_eq!(issued.actor_id, f.coder.actor_id());
+    assert_ne!(issued.session_id, f.coder.session_id());
+    let context = f.manager.authenticate(credential_secret(&issued)).unwrap();
+    assert_eq!(context.actor_id(), f.coder.actor_id());
+    assert_eq!(context.role(), Role::Coder);
+    let replay = f.manager.reissue_agent(&f.supervisor, f.coder.actor_id(), IdempotencyKey("reissue-existing".into())).unwrap();
+    assert_eq!(replay.session_id, issued.session_id);
+    assert!(replay.secret.is_none());
+    assert!(f.manager.reissue_agent(&f.reviewer, f.coder.actor_id(), IdempotencyKey("denied".into())).is_err());
+    assert!(f.manager.reissue_agent(&f.supervisor, f.supervisor.actor_id(), IdempotencyKey("no-supervisor".into())).is_err());
+    assert!(f.manager.authenticate(credential_secret(&f.coder_credential)).is_err());
+}
