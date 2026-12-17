@@ -547,7 +547,16 @@ export function normalizeProposal<T>(value: T): T {
   return value;
 }
 
-export function jsonResult<T>(text: string): T {
+export // Proposal rejections that describe a repairable citation slip rather than a
+// disagreement about the work itself. Anything else fails the checkpoint.
+const REPHRASABLE_PROPOSAL_ERRORS = [
+  "finding candidate differs from checkpoint",
+  "finding belongs to a different task",
+  "unknown requirement in finding group",
+];
+const PROPOSAL_REPHRASE_LIMIT = 2;
+
+function jsonResult<T>(text: string): T {
   const trimmed = text.trim();
   const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)\s*```\s*$/i);
   if (fenced) return complete(JSON.parse, fenced[1]) as T;
@@ -964,7 +973,10 @@ async function supervisorPacket(config:Config,record:RunRecord,state:Supervision
     candidate: (lane?.last_head ?? record.last_head) || null,
     unresolved_groups: dispatchOnly ? [] : corrections,
     resolutions: state.resolutions ?? [],
-    reviews: reviews.map(r => ({ id:r.id, task_id:r.task_id, round_id:r.round_id, candidate:r.candidate, task_author:r.task_author, required_reviewers:r.required_reviewers, resolved_findings:r.resolved_findings, reviewer: r.reviewer, passed: r.passed, summary: r.summary, findings: r.findings, unverified: r.unverified })),
+    // Reviews recorded before the size budget existed can still be oversized. Apply
+    // the same deterministic truncation at the packet boundary so a stored review
+    // cannot permanently block the round; new reviews are bounded at submission.
+    reviews: reviews.map(r => truncateReview({ id:r.id, task_id:r.task_id, round_id:r.round_id, candidate:r.candidate, task_author:r.task_author, required_reviewers:r.required_reviewers, resolved_findings:r.resolved_findings, reviewer: r.reviewer, passed: r.passed, summary: r.summary, findings: r.findings, unverified: r.unverified } as unknown as Review)),
     limits: record.limits, round: lane?.round, validation: { passed: record.validation_passed ?? false },
     prior_decisions: state.checkpoints.filter(c => c.spec_revision === spec.revision && (c.status === "applied" || (c.answer && state.driver_repairs?.some(r => r.released_holds?.includes(c.id))))).slice(-4)
       .map(c => ({ id:c.id, reason:c.reason, decision:c.proposal?.decision.action ?? null,
@@ -1062,7 +1074,33 @@ A ready recommendation cannot complete the run; the coordinator independently en
         }
         lookups++;
       }
-      state = await supervisionCommand(config, record, { kind: "propose", proposal }, `proposal:${checkpoint.id}:${checkpoint.attempts}`);
+      // A citation rejection is usually a bookkeeping slip - for example grouping a
+      // prior-round finding into a correction aimed at the new candidate. Tell the
+      // supervisor exactly what the controller objected to and let it re-propose,
+      // rather than failing a checkpoint whose analysis may be sound.
+      let rephrases = 0;
+      for (;;) {
+        try {
+          state = await supervisionCommand(config, record, { kind: "propose", proposal }, `proposal:${checkpoint.id}:${checkpoint.attempts}:${rephrases}`);
+          break;
+        } catch (error) {
+          const message = cleanError(error);
+          if (!REPHRASABLE_PROPOSAL_ERRORS.some(prefix => message.includes(prefix)) || rephrases >= PROPOSAL_REPHRASE_LIMIT) throw error;
+          rephrases++;
+          const correction = `Your previous proposal was rejected by the controller: ${message}.\n`
+            + `Re-send the same decision with the same JSON shape, correcting only what the rejection names.\n`
+            + `If it names a finding candidate mismatch: this checkpoint concerns candidate ${checkpoint.candidate?.commit_id ?? "(none)"}. `
+            + `Every finding you group must belong to a review round whose commit is that candidate. Prior-round findings belong to earlier commits; `
+            + `if one is still outstanding, that is evidence for your summary, not something to regroup here. Do not invent finding IDs and do not drop a finding that does belong to this candidate.\n`
+            + `Do not change the decision action unless the rejection requires it.`;
+          const retryText = await launch(record, config, `${label}-rephrase-${rephrases}`, "supervisor", cwd, undefined,
+            `${reason} (proposal rephrase ${rephrases}/${PROPOSAL_REPHRASE_LIMIT})`, `${prompt}\n\n${correction}`);
+          await verifyCheckout(cwd, checkpoint.candidate?.commit_id ?? record.base, "HEAD");
+          const revised = normalizeProposal(jsonResult<SupervisorProposal | SupervisorLookup>(retryText));
+          if ("retrieval_request" in revised) throw new Error("Supervisor requested retrieval instead of re-proposing; retain its attempt for inspection.");
+          proposal = revised;
+        }
+      }
       checkpoint = state.checkpoints.find(c => c.id === checkpoint!.id)!;
     } catch (error) {
       await supervisionCommand(config, record, { kind: "fail", checkpoint_id: checkpoint.id, error: cleanError(error) }, `fail:${checkpoint.id}:${checkpoint.attempts}`);
