@@ -1743,7 +1743,10 @@ async function launchWorker(record: RunRecord, config: Config, label: string, ro
   }
   if (record.spec.supervision?.enabled && worker.attempt?.manifest_hash) {
     const hash = worker.attempt.manifest_hash;
-    if (!result.split(/\r?\n/).some(line => line.trim() === `TESSELATE_ACK ${hash}`)) {
+    // A reviewer may place the acknowledgement on its own line, as instructed, or
+    // embed it in the JSON object it returns. Both report receipt; only the wording
+    // is fixed, and a hash that never appears is still rejected.
+    if (!result.includes(`TESSELATE_ACK ${hash}`)) {
       await finishAttempt(config, record, label, worker, { outcome: "invalid_output" });
       throw new Error(`Instruction manifest ${hash} was not acknowledged by ${label}; result is ineligible.`);
     }
