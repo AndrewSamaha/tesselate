@@ -47,6 +47,9 @@ pub enum AttemptOutcome {
     TimedOut,
     Unknown,
 }
+/// Default hard ceiling for one attempt, in seconds.
+pub const DEFAULT_ATTEMPT_SECONDS: u32 = 7_200;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionAttempt {
@@ -1076,10 +1079,12 @@ pub(super) fn resolve_findings(
 }
 
 /// Applied budgets survive consumption or expiry of the grant that authorized them.
+/// A raised review budget applies to review attempts only; worker and supervisor
+/// attempts keep the default ceiling so an extension cannot silently lengthen them.
 fn attempt_ceiling(_state: &SupervisionState, run: &Run, attempt: &ExecutionAttempt) -> chrono::Duration {
     let seconds = match attempt.role.as_str() {
-        "reviewer" => run.review_seconds.unwrap_or(7_200).max(7_200),
-        _ => 7_200,
+        "reviewer" => run.review_seconds.unwrap_or(DEFAULT_ATTEMPT_SECONDS).max(DEFAULT_ATTEMPT_SECONDS),
+        _ => DEFAULT_ATTEMPT_SECONDS,
     };
     chrono::Duration::seconds(seconds as i64).min(run.effective_deadline() - attempt.started_at)
 }
