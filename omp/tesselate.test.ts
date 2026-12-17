@@ -1782,7 +1782,7 @@ else{const id=readdirSync(join(config.state_dir,"omp-runs")).find(ext.isRunId);a
       assert.equal(replacement.packet.dispatch_only,true);assert.deepEqual(replacement.packet.unresolved_groups,[]);
       assert.deepEqual(replacement.proposal.decision,{action:"continue"});
       assert.deepEqual([...new Set(replacement.packet.applied_corrections.map((c:any)=>c.action_id))],[action.id]);
-      assert.deepEqual(replacement.packet.applied_corrections[0].finding_ids,[finding.id]);
+      assert.ok(findings.every((id:string)=>replacement.packet.applied_corrections[0].finding_ids.includes(id)),"every open finding is retained by ID");
       assert.equal(replacement.packet.applied_corrections[0].correction,undefined,"authoritative prose is referenced, not duplicated");
       const coders=launches().filter(w=>w.role==="coder");
       assert.equal(coders.length,2,"only the remaining coder attempt runs");
