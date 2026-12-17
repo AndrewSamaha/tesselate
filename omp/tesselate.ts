@@ -553,6 +553,8 @@ const REPHRASABLE_PROPOSAL_ERRORS = [
   "finding candidate differs from checkpoint",
   "finding belongs to a different task",
   "unknown requirement in finding group",
+  "unknown field",
+  "missing field",
 ];
 const PROPOSAL_REPHRASE_LIMIT = 2;
 
@@ -1092,6 +1094,9 @@ A ready recommendation cannot complete the run; the coordinator independently en
             + `If it names a finding candidate mismatch: this checkpoint concerns candidate ${checkpoint.candidate?.commit_id ?? "(none)"}. `
             + `Every finding you group must belong to a review round whose commit is that candidate. Prior-round findings belong to earlier commits; `
             + `if one is still outstanding, that is evidence for your summary, not something to regroup here. Do not invent finding IDs and do not drop a finding that does belong to this candidate.\n`
+            + `If it names an unknown or missing field: reply with exactly the documented top-level keys `
+            + `(checkpoint_id, spec_revision, evidence_version, candidate, decision, finding_groups, summary). `
+            + `Move any explanatory prose into summary; do not add new keys.\n`
             + `Do not change the decision action unless the rejection requires it.`;
           const retryText = await launch(record, config, `${label}-rephrase-${rephrases}`, "supervisor", cwd, undefined,
             `${reason} (proposal rephrase ${rephrases}/${PROPOSAL_REPHRASE_LIMIT})`, `${prompt}\n\n${correction}`);
