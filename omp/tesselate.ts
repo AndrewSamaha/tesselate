@@ -2214,12 +2214,22 @@ export function hasAppliedCorrectionForDispatch(state: SupervisionSnapshot,
 
 async function registerRegressionPlans(config:Config,record:RunRecord,lane:TaskLane) {
   if (!record.spec.supervision?.enabled) return;
+  const state=(await supervisionSnapshot(config,record))!;
+  // The controller knows which corrections are open on this task, so a coder never
+  // has to transcribe an action ID. An optional action_id is validated when present
+  // but never decides the attribution.
+  const openActions=(state.actions ?? []).filter(a=>a.task_id===lane.task_id && a.decision.decision.action==="correct");
+  const openActionIds=new Set(openActions.map(a=>a.id));
   for (const line of lane.coder_summary?.split(/\r?\n/).filter(line=>line.startsWith("TESSELATE_REGRESSION ")) ?? []) {
-    const payload=JSON.parse(line.slice("TESSELATE_REGRESSION ".length)) as {action_id:string;path:string;command:string};
-    if (Object.keys(payload).sort().join(",")!=="action_id,command,path" || !/^\.tesselate-regressions\/[a-zA-Z0-9_-]+\.(?:cjs|mjs|js|ts)$/.test(payload.path) || !["node "+payload.path,"bun "+payload.path].includes(payload.command)) throw new Error("Invalid scoped regression manifest");
-    const state=(await supervisionSnapshot(config,record))!;
-    const action=state.actions?.find(a=>a.id===payload.action_id && a.task_id===lane.task_id && a.decision.decision.action==="correct");
-    if(!action || !action.candidate) throw new Error("Regression manifest does not name a current correction action");
+    const raw=JSON.parse(line.slice("TESSELATE_REGRESSION ".length)) as {action_id?:string;path:string;command:string};
+    const keys=Object.keys(raw).sort().join(",");
+    if ((keys!=="action_id,command,path" && keys!=="command,path") || !/^\.tesselate-regressions\/[a-zA-Z0-9_-]+\.(?:cjs|mjs|js|ts)$/.test(raw.path) || !["node "+raw.path,"bun "+raw.path].includes(raw.command)) throw new Error("Invalid scoped regression manifest");
+    if (raw.action_id !== undefined && !openActionIds.has(raw.action_id)) throw new Error(`Regression manifest names an action that is not an open correction on this task: ${raw.action_id}`);
+    const action=raw.action_id !== undefined
+      ? openActions.find(a=>a.id===raw.action_id && a.candidate)
+      : openActions.find(a=>a.candidate);
+    if (!action || !action.candidate) throw new Error("Regression manifest requires at least one open correction action with a candidate on this task");
+    const payload={action_id:action.id,path:raw.path,command:raw.command};
     // Only newly authored regular test blobs may be overlaid onto pre-fix source.
     const tree=await git(record.repository,"ls-tree",lane.last_head!,"--",payload.path);
     if (!tree.startsWith("100644 blob ") || (await git(record.repository,"ls-tree",action.candidate.commit_id,"--",payload.path))) throw new Error("Regression overlay must be a new regular test file, not an overwrite or symlink");
@@ -2451,9 +2461,9 @@ async function superviseLane(config: Config, record: RunRecord, lane: TaskLane,
         ?.filter(action => action.task_id === lane.task_id && action.decision.decision.action === "correct")
         .map(action => action.id) ?? [];
       const regressionActionHint = openActions.length
-        ? openActions.join(", ")
-        : "no correction action is open on this task, so do not emit a TESSELATE_REGRESSION footer";
-      const prompt = `Implement Tesselate task ${lane.task_id}, round ${lane.round}. Goal: ${record.spec.goal}\nAcceptance criteria: ${record.spec.acceptance_criteria}\nConstraints: ${record.spec.constraints}${plan}${graphBrief}\n${lane.correction_brief?`Controller-approved current correction/clarification for this attempt (not evidence of completion): ${lane.correction_brief}\n`:""}${revision ? `Address these reviewer findings with new commits:\n${lane.correction_brief ?? priorFindings}` : ""}\n${workerCommands(config, "coder")} ${collaboration} Do not push or start shared app/server/Redis services in this task worktree. Do not copy secrets or assume they exist. Commit your changes on this task branch. Do not use Tesselate credentials or operations. For a correction requiring a new automated regression, commit a self-contained test in .tesselate-regressions/<name>.cjs (or .mjs/.js/.ts), without changing the approved full validation command. Include one exact footer per correction action, copying the action_id verbatim from the list below: ${regressionActionHint}. A footer whose action_id is not one of those exact values is rejected; do not write a description of the ID. The controller runs this exact immutable test against both source SHAs; the test must not depend on new implementation-only helpers. End with a concise plain-text summary; Tesselate captures the Git commits directly.`;
+        ? `If you do include action_id, it must be one of: ${openActions.join(", ")}.`
+        : "No correction action is open on this task, so do not emit a TESSELATE_REGRESSION footer.";
+      const prompt = `Implement Tesselate task ${lane.task_id}, round ${lane.round}. Goal: ${record.spec.goal}\nAcceptance criteria: ${record.spec.acceptance_criteria}\nConstraints: ${record.spec.constraints}${plan}${graphBrief}\n${lane.correction_brief?`Controller-approved current correction/clarification for this attempt (not evidence of completion): ${lane.correction_brief}\n`:""}${revision ? `Address these reviewer findings with new commits:\n${lane.correction_brief ?? priorFindings}` : ""}\n${workerCommands(config, "coder")} ${collaboration} Do not push or start shared app/server/Redis services in this task worktree. Do not copy secrets or assume they exist. Commit your changes on this task branch. Do not use Tesselate credentials or operations. For a correction requiring a new automated regression, commit a self-contained test in .tesselate-regressions/<name>.cjs (or .mjs/.js/.ts), without changing the approved full validation command. Include one footer per regression: TESSELATE_REGRESSION {"path":".tesselate-regressions/<name>.cjs","command":"node .tesselate-regressions/<name>.cjs"}. Omit action_id; Tesselate attributes the regression to the open correction itself. ${regressionActionHint} The controller runs this exact immutable test against both source SHAs; the test must not depend on new implementation-only helpers. End with a concise plain-text summary; Tesselate captures the Git commits directly.`;
       const tools = workerTools(config, record, label, lane.coder_credential_file);
       const coderReport = await launch(record, config, label, "coder", lane.workspace_dir, lane.coder_credential_file, assignment,
         `${prompt}${workerToolPrompt(tools)}`, profile, undefined, tools);
