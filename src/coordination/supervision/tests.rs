@@ -1864,7 +1864,7 @@ fn driver_probe_fixture() -> DriverProbeFixture {
     let action = f.state().actions[0].clone();
     let task = action.task_id.unwrap();
     let mut ids = action.decision.finding_groups[0].finding_ids.clone(); ids.sort_by_key(|id| id.0);
-    let probe_id = format!("probe:{}", digest(&json!(["regression_before",task,action.candidate.as_ref().unwrap().commit_id,1,action.id,ids,plan.id])).unwrap());
+    let probe_id = format!("probe:{}", digest(&json!(["prepared-frozen-install-v1","regression_before",task,action.candidate.as_ref().unwrap().commit_id,1,action.id,ids,plan.id])).unwrap());
     let root = std::env::temp_dir().join(format!("tesselate-driver-probe-{}", Uuid::new_v4())).join(f.run.0.to_string());
     std::fs::create_dir_all(&root).unwrap();
     let id = Uuid::new_v4();
