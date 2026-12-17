@@ -19,6 +19,7 @@ export const validationSteps = [
   ["bun", "omp/run-tests.ts"],
   ["node", "omp/commands.test.ts"],
   ["node", "omp/tests/run-state.test.ts"],
+  ["bun", "omp/tests/prune-worktrees.test.ts"],
   ["node", "omp/tests/provisioning.test.ts"],
 ] as const;
 export async function runValidation(

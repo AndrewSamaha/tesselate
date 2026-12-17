@@ -64,6 +64,12 @@ try {
   assert.equal(runState(base({ error: "Coder workspace has uncommitted files" })), "stopped", "manual failure needs a person");
   assert.equal(runState(base({ publish: { status: "needs-approval" } })), "needs-approval");
   assert.equal(runState(base({ phase: "done" })), "finished");
+  assert.equal(runState(base({ phase: "done", pending_input: { kind: "select", question: "Stale prompt?" } })), "finished",
+    "a completed run is not waiting on a stale harness prompt");
+  assert.equal(runState(base({ phase: "done", supervisor_waiting: { checkpoint_id: "stale" } })), "finished",
+    "a completed run is not waiting on a stale supervisor checkpoint");
+  assert.equal(runState(base({ phase: "done", publish: { status: "needs-approval" } })), "needs-approval",
+    "an unapproved publish still needs the person after completion");
   const graph = (extra: Record<string, unknown>) => base({
     graph: { graph: { format: 1, nodes: [{ kind: "choose", id: "pick", role: "pick", brief: "b", alternatives: ["a", "b"], owner: "human" }] },
       results: {}, lanes: {}, min_reviewers: 2, ...extra },
