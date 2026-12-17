@@ -269,6 +269,63 @@ pub(super) fn retained(
         "instructions":state.instructions,"deliveries":state.deliveries,"checks":state.evidence,"attempts":state.attempts.iter().map(|a| { let mut public=a.clone();public.recovery=None;public }).collect::<Vec<_>>(),"regression_plans":state.regression_plans,"resolutions":state.resolutions}),
     )
 }
+/// A bare "too large" forces the operator to measure by hand. Report the limit,
+/// the total, each component's share, and which graph briefs dominate, so the
+/// person knows whether to shorten prose or change policy.
+fn preview_context_oversize(context: &Value) -> CoreResult<Option<String>> {
+    const LIMIT: usize = 16 * 1024;
+    let total = serde_json::to_vec(context).map_err(serialization)?.len();
+    if total <= LIMIT {
+        return Ok(None);
+    }
+    let len = |value: &Value| serde_json::to_vec(value).map(|bytes| bytes.len()).unwrap_or(0);
+    let mut parts: Vec<(&str, usize)> = context
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(key, value)| (key.as_str(), len(value)))
+        .collect();
+    parts.sort_unstable_by(|left, right| right.1.cmp(&left.1));
+    let shares: Vec<String> = parts
+        .iter()
+        .filter(|(_, bytes)| *bytes > 0)
+        .map(|(key, bytes)| format!("{key}={bytes}"))
+        .collect();
+    let mut briefs: Vec<(String, usize)> = context
+        .get("graph")
+        .and_then(|graph| graph.get("nodes"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|node| {
+            (
+                node.get("id").and_then(Value::as_str).unwrap_or("?").to_owned(),
+                node.get("brief").and_then(Value::as_str).map_or(0, str::len),
+            )
+        })
+        .collect();
+    briefs.sort_unstable_by(|left, right| right.1.cmp(&left.1));
+    let largest: Vec<String> = briefs
+        .iter()
+        .filter(|(_, bytes)| *bytes > 0)
+        .take(4)
+        .map(|(id, bytes)| format!("{id}={bytes}"))
+        .collect();
+    let duplicated = context.get("graph").zip(context.get("original_graph"))
+        .is_some_and(|(graph, original)| graph == original);
+    Ok(Some(format!(
+        "preview context is {total} bytes, over the {LIMIT} limit by {}; no scope was truncated. Components: {}.          Largest node briefs: {}. {} Shorten the named briefs or reduce the graph; the context is regenerated from          the proposal, not hand-edited.",
+        total - LIMIT,
+        shares.join(", "),
+        if largest.is_empty() { "(none)".to_owned() } else { largest.join(", ") },
+        if duplicated {
+            "graph and original_graph are identical, so this context ships the graph twice; de-duplicate or shorten briefs."
+        } else {
+            ""
+        }
+    )))
+}
+
 pub(super) fn quiescent(retained: &Value) -> CoreResult<()> {
     if retained["validation_executions"]
         .as_array()
@@ -490,8 +547,8 @@ pub(super) fn apply(
                     ));
                 }
             }
-            if serde_json::to_vec(context).map_err(serialization)?.len() > 16 * 1024 {
-                return Err(invalid("preview context too large; no scope was truncated"));
+            if let Some(breakdown) = preview_context_oversize(context)? {
+                return Err(invalid(breakdown));
             }
             let retained = retained(db, run, state, guards)?;
             quiescent(&retained)?;

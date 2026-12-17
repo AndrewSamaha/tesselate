@@ -1220,6 +1220,11 @@ function canonical(value:unknown):string {
   const ordered=(v:unknown):unknown => Array.isArray(v) ? v.map(ordered) : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).sort(([a],[b]) => a.localeCompare(b)).filter(([,v]) => v !== undefined).map(([k,v]) => [k,ordered(v)])) : v;
   return JSON.stringify(ordered(value));
 }
+// The preview context shipped the graph twice whenever a batch left it unchanged,
+// which is most amendments. Ship the original only when it actually differs.
+export function sameGraph(left: unknown, right: unknown): boolean {
+  return canonical(left) === canonical(right);
+}
 export async function extendPolicy(config: Config, record: RunRecord, request: {
   reason?: string; grant_id?: string; human_source?: string; extend_run_hours?: number;
   review_seconds?: number; worker_seconds?: number; retry_timed_out?: string[];
@@ -1330,7 +1335,7 @@ export async function specificationChange(config: Config, record: RunRecord, req
     const graph = request.batch === undefined ? record.graph.graph : appendGraph(record.graph, JSON.stringify(request.batch));
     const state = await supervisionCommand(config, record, {kind:"preview", id, specification:request.specification,
       classification:request.classification ?? "product", adoption,
-      context:{graph, original_graph:record.graph.graph, results:record.graph.results, base:record.base, branch:record.branch,
+      context:{graph, ...(sameGraph(graph, record.graph.graph) ? {} : {original_graph:record.graph.graph}), results:record.graph.results, base:record.base, branch:record.branch,
         legacy_choice_owners:record.graph.graph.nodes.filter(n => n.kind === "choose").map(n => ({id:n.id, owner:n.owner})),
         reconciliation:"Preserve all commits and historical evidence; require a new budgeted coder attempt, independent reviews and validation for every affected task. No receipt is backdated."}}, `preview:${id}`, driverCredential(config));
     return {status:"needs-approval", preview:state.previews!.at(-1), choices:[{id:"approve",effect:"authorize_exact_preview"},{id:"decline",effect:"no_change"}],
@@ -1341,8 +1346,10 @@ export async function specificationChange(config: Config, record: RunRecord, req
   const preview = before.previews?.find(p => p.id === request.preview_id && p.hash === request.preview_hash);
   if (!preview) throw new Error("Unknown exact preview");
   if (preview.adoption && !preview.applied_revision && canonical(before.legacy_specification) !== canonical(record.spec)) throw new Error("Changed legacy specification; separate authority/reconciliation required.");
-  const context = preview.context as {graph:unknown; original_graph:unknown; results:unknown; base:string; branch:string};
-  if (canonical(context.original_graph) !== canonical(record.graph.graph) && canonical(context.graph) !== canonical(record.graph.graph) || context.base !== record.base || context.branch !== record.branch) throw new Error("Changed graph/base/branch preview; renewed human approval required.");
+  const context = preview.context as {graph:unknown; original_graph?:unknown; results:unknown; base:string; branch:string};
+  // An omitted original_graph means the proposal did not change the graph.
+  const original = context.original_graph === undefined ? context.graph : context.original_graph;
+  if (canonical(original) !== canonical(record.graph.graph) && canonical(context.graph) !== canonical(record.graph.graph) || context.base !== record.base || context.branch !== record.branch) throw new Error("Changed graph/base/branch preview; renewed human approval required.");
   const state = await supervisionCommand(config, record, {kind:"apply_preview", preview_id:request.preview_id, preview_hash:request.preview_hash}, `apply-preview:${request.preview_id}`);
   await projectSpecification(config, record, state);
   return {status:"applied", run_id:record.run_id, spec_revision:state.revisions.at(-1)!.revision, preview_id:request.preview_id};
