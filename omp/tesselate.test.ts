@@ -1107,6 +1107,11 @@ min_independent_reviewers = ${reviewerMinimum}
         assert.notEqual(replacement.evidence_version,stopped.evidence_version);
         assert.ok(replacement.packet.operational_recovery.some(r=>r.human_source===source && r.released_holds.includes(hold.id)));
         assert.ok(replacement.packet.prior_decisions.some(d=>d.id===hold.id && d.effective===false));
+        for (const decision of replacement.packet.prior_decisions) {
+          assert.ok(decision.summary.length <= 160, "prior-decision prose is bounded evidence, not the authoritative record");
+          assert.ok(decision.human_answer === null || typeof decision.human_answer.choice === "string");
+          assert.ok(decision.decision !== null || decision.id);
+        }
         assert.ok(replacement.packet.reviews.some(r=>!r.passed && r.findings.length));
         assert.equal(launches().filter(w=>w.role==="coder").length,2);
         assert.ok(state.resolutions.length>0);

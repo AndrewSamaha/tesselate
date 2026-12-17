@@ -54,7 +54,7 @@ type TaskLane = {
   coder_actor_id: string; reviewer_credential_files: string[]; reviewer_actor_ids: string[];
   phase: "planning" | "coding" | "review" | "revision" | "integrating" | "comparing" | "failed" | "done";
   round: number; last_head?: string; commit_refs?: Array<{ repository_id: string; commit_id: string }>;
-  coder_summary?: string; correction_brief?: string; current_finding_ids?: string[];
+  coder_summary?: string; correction_brief?: string; current_finding_ids?: string[]; resolved_finding_ids?: string[];
   round_id?: string; previous_finding_ids: string[]; failure?: string;
 };
 type Candidate = TaskLane & ValidationState & { slot: CandidateSlot };
@@ -611,6 +611,18 @@ function writeAdvisoryArtifact(config: Config, record: RunRecord, id: string, ma
   return { path, bytes: Buffer.byteLength(markdown) };
 }
 
+export function validReviewScope(text: string, priorFindingIds: string[] | undefined): boolean {
+  try {
+    const review = jsonResult<Review>(text);
+    const entries = review.resolved_findings ?? [];
+    // Native reviews.submit accepts only unique IDs from the immediately
+    // previous round. Checking here keeps an ineligible assessment in its own
+    // attempt instead of recording a "succeeded" replay that can never submit.
+    return reviewValid(review) && entries.every(entry => (priorFindingIds ?? []).includes(entry.finding_id)) &&
+      new Set(entries.map(entry => entry.finding_id)).size === entries.length;
+  } catch { return false; }
+}
+
 function validFinal(text: string, role: Worker["role"], choices?: string[]): boolean {
   if (role === "supervisor") {
     try { const p = jsonResult<{ checkpoint_id: string; decision: { action: string } }>(text); return supervisorLookupReply(p) || Boolean(p.checkpoint_id && p.decision?.action); } catch { return false; }
@@ -906,6 +918,7 @@ async function supervisorPacket(config:Config,record:RunRecord,state:Supervision
     Object.entries(record.graph.results).map(([id, result]) => ({ id, ...result })) : [];
   const dispatchOnly = reason === "before-implementation" && lane &&
     hasAppliedCorrectionForDispatch(refreshingCheckpointId ? {...state,checkpoints:state.checkpoints.filter(c => c.id !== refreshingCheckpointId)} : state, lane, record.repository_id);
+  if (lane) lane.resolved_finding_ids = [...new Set(reviews.flatMap(review => review.resolved_findings ?? []).map(entry => entry.finding_id))];
   const corrections = lane ? unresolvedCorrections(state, lane).map(({action, group}) =>
     ({ action_id: action.id, ...group })) : [];
   // The applied action ledger is authoritative; this packet acknowledges exact
@@ -923,7 +936,8 @@ async function supervisorPacket(config:Config,record:RunRecord,state:Supervision
     limits: record.limits, round: lane?.round, validation: { passed: record.validation_passed ?? false },
     prior_decisions: state.checkpoints.filter(c => c.spec_revision === spec.revision && (c.status === "applied" || (c.answer && state.driver_repairs?.some(r => r.released_holds?.includes(c.id))))).slice(-4)
       .map(c => ({ id:c.id, reason:c.reason, decision:c.proposal?.decision.action ?? null,
-        summary:shortText(c.proposal?.summary ?? "(no recorded summary)", 500), human_answer:c.answer ?? null, effective:c.status === "applied" })),
+        correction_action:c.proposal?.decision.action === "correct" ? (state.actions ?? []).find(a => a.checkpoint_id === c.id)?.id ?? null : null,
+        summary:shortText(c.proposal?.summary ?? "(no recorded summary)", 160), human_answer:c.answer ?? null, effective:c.status === "applied" })),
     operational_recovery: (state.driver_repairs ?? []).filter(r => r.released_holds?.some(id => state.checkpoints.some(c => c.id === id && c.spec_revision === spec.revision)))
       .map(r => ({event_id:r.event_id,at:r.at,reason:r.reason,human_source:r.human_source,released_holds:r.released_holds})),
     evidence_refs:[...reviews.map(r=>r.id),...reviews.flatMap(r=>r.findings.map(f=>f.id)),
@@ -1143,8 +1157,10 @@ export async function extendPolicy(config: Config, record: RunRecord, request: {
     review_quorum:request.review_quorum ?? null,task_id:request.task_id ?? null,
     candidate:request.candidate ? {repository_id:record.repository_id,commit_id:request.candidate} : null,
     repair:request.repair ?? null};
-  const result = await supervisionCommand(config, record, {kind:"extend_policy",policy},
-    `extend-policy:${createHash("sha256").update(canonical(policy)).digest("hex")}`, driverCredential(config));
+  // Each human repair answer is a distinct decision; replaying an identical
+  // request must not return an earlier grant that has since expired.
+  const decisionKey = request.repair ? `extend-policy:repair:${randomUUID()}` : `extend-policy:${createHash("sha256").update(canonical(policy)).digest("hex")}`;
+  const result = await supervisionCommand(config, record, {kind:"extend_policy",policy}, decisionKey, driverCredential(config));
   await syncDelegated(config, record, result);
   save(record, config);
   return {status:"applied",run_id:record.run_id,grants:result.authorization_grants ?? []};
@@ -1417,7 +1433,16 @@ async function launchWorker(record: RunRecord, config: Config, label: string, ro
                       profile?: Pick<WorkflowNode, "role" | "model">, choices?: string[], tools: WorkerTool[] = []): Promise<string> {
   let worker: Worker | undefined = record.workers[label];
   if (worker) {
-    if (record.spec.supervision?.enabled && worker.attempt?.result) await finishAttempt(config,record,label,worker,worker.attempt.result);
+    // Only an attempt the coordinator still considers open may receive its
+    // terminal observation. Replaying an already-recorded outcome is an
+    // immutable-outcome violation and must not mask a replaceable attempt.
+    if (record.spec.supervision?.enabled && worker.attempt?.result) {
+      const ledger = (await supervisionSnapshot(config, record))?.attempts ?? [];
+      const recorded = ledger.find(attempt => attempt.id === worker.attempt!.id);
+      const terminal = (outcome: string) => ["succeeded", "failed", "timed_out", "interrupted", "unknown"].includes(outcome);
+      if (!recorded || !terminal(recorded.outcome))
+        await finishAttempt(config,record,label,worker,worker.attempt.result);
+    }
     await recordAttemptResult(config, record, label, worker);
     if (worker.attempt?.result?.outcome === "interrupted" && !worker.attempt.retry_authorized) throw new Error("Worker was cancelled; preserve its checkout and resume with retry=true and a driver reason after reconciliation.");
     if (worker.attempt?.result?.outcome === "timed_out" && !worker.attempt.retry_authorized) throw new Error(`${role} hard execution budget exhausted; assessment is incomplete, not a pass.`);
@@ -1625,7 +1650,14 @@ async function launchWorker(record: RunRecord, config: Config, label: string, ro
     worker.attempt.acknowledged = true;
     faultInjector?.(`after-acknowledgment:${role}`);
   }
-  worker.finished = role === "coder" || validFinal(result, role, choices);
+  const laneKeyForLabel = laneForWorker(record, label);
+  const laneForLabel = record.graph?.lanes[laneKeyForLabel] ?? record.comparison?.lanes.find(l => l.task_id === laneKeyForLabel) ??
+    (laneKeyForLabel ? record : undefined);
+  worker.finished = role === "reviewer"
+    ? validReviewScope(result, laneForLabel?.previous_finding_ids)
+    : role === "coder" || validFinal(result, role, choices);
+  if (role === "reviewer" && laneForLabel) laneForLabel.review_rejection = worker.finished ? undefined
+    : `attempt ${worker.attempt?.id ?? "unknown"} returned a review whose reconciliation IDs do not match the prior round; verdict preserved in ${worker.log}`;
   await finishAttempt(config, record, label, worker, { outcome: worker.finished ? "succeeded" : "invalid_output" });
   writeHeartbeats(config, record);
   return result;
@@ -1827,7 +1859,7 @@ async function performReviews(config: Config, record: RunRecord, lane: TaskLane,
   const diff = laneDiff(config, record, lane);
   if (!existsSync(diff)) writeFileSync(diff, await git(record.repository, "diff", record.base, lane.last_head!), { mode: 0o600, flag: "wx" });
   const supervision=record.spec.supervision?.enabled ? (await supervisionSnapshot(config,record))! : undefined;
-  const reconciliation=supervision ? unresolvedCorrections(supervision,lane).map(({action,group})=>({action_id:action.id,...group,regressions:supervision.regression_plans?.filter(p=>p.action_id===action.id).map(p=>({id:p.id,path:p.path,command:p.command,payload_hash:p.payload_hash}))})) : [];
+  const reconciliation=supervision ? reviewerReconciliation(supervision,lane) : [];
   const results = await Promise.allSettled(Array.from({ length: count }, async (_, i) => {
     const recorded = (await listed<ReviewState>(config, config.supervisor_credential_file, "reviews.list", { task_id: lane.task_id }))
       .find(r => r.round_id === lane.round_id && r.reviewer === lane.reviewer_actor_ids[i]);
@@ -1835,7 +1867,7 @@ async function performReviews(config: Config, record: RunRecord, lane: TaskLane,
     if (recorded) {
       return { resolved_findings:recorded.resolved_findings, passed: recorded.passed, summary: recorded.summary, findings: recorded.findings, unverified: recorded.unverified };
     }
-    const prompt = `Independent reviewer ${i + 1} for Tesselate task ${lane.task_id}, review round ${lane.round}. Read AGENTS.md and the diff at ${diff}; inspect relevant sources in this detached checkout. Goal: ${record.spec.goal}\nAcceptance: ${record.spec.acceptance_criteria}\nConstraints: ${record.spec.constraints}${brief}\nWhen a brief is present, check the diff against its architecture and any agreed player flow, edge states, and verification. The approved specification takes precedence.\nCoder-reported checks from this round (claims to verify, not evidence): ${lane.coder_summary ? shortText(lane.coder_summary, 1500) : "(none reported)"}\nPrior unresolved groups for explicit reconciliation: ${JSON.stringify(reconciliation)}. Assess each prior finding against this exact candidate. Include resolved_findings:[{"finding_id":"original ID","reason":"specific code and verification establishing the fix"}] only for findings you independently verified fixed. Omission is not proof of resolution. New unrelated findings may still reject this candidate. Inspect any supplied regression test and required checks, not just its report. Review only this candidate. ${evidenceTools(config)} Reply ONLY JSON {"passed":boolean,"summary":"...","findings":[{"severity":"low|medium|high|critical","location":"path:line","evidence":"specific evidence","proposed_correction":"specific fix"}]}. A pass requires no findings or unverified checks; an incomplete review sets passed:false and lists unverified checks in an unverified string array. A complete failure requires findings. Report concrete in-scope defects; distinguish demonstrated bugs, missing verification and optional suggestions without waiving project policy. Check corrections for regressions, not unrelated redesign. Soft budget: aim for a verdict within ${record.review_soft_override ?? record.spec.supervision?.review_soft_seconds ?? Math.min(600,(record.review_seconds_override ?? record.spec.supervision?.max_review_seconds ?? 1200)*0.8)} seconds or 20 tool calls; return explicit unverified items rather than exploring indefinitely. Use tighter role-specific or remaining-run budgets where supplied. No runtime reminder is promised. This is an adversarial review, not a summary.`;
+    const prompt = `Independent reviewer ${i + 1} for Tesselate task ${lane.task_id}, review round ${lane.round}. Read AGENTS.md and the diff at ${diff}; inspect relevant sources in this detached checkout. Goal: ${record.spec.goal}\nAcceptance: ${record.spec.acceptance_criteria}\nConstraints: ${record.spec.constraints}${brief}\nWhen a brief is present, check the diff against its architecture and any agreed player flow, edge states, and verification. The approved specification takes precedence.\nCoder-reported checks from this round (claims to verify, not evidence): ${lane.coder_summary ? shortText(lane.coder_summary, 1500) : "(none reported)"}\nPrior unresolved groups for explicit reconciliation: ${JSON.stringify(reconciliation)}. Assess each prior finding against this exact candidate. Include resolved_findings:[{"finding_id":"<one value copied from finding_ids>","reason":"specific code and verification establishing the fix"}] only for findings you independently verified fixed. A finding_id must be copied from a group's finding_ids array; never use an action ID or any other identifier. Omission is not proof of resolution. New unrelated findings may still reject this candidate. Inspect any supplied regression test and required checks, not just its report. Review only this candidate. ${evidenceTools(config)} Reply ONLY JSON {"passed":boolean,"summary":"...","findings":[{"severity":"low|medium|high|critical","location":"path:line","evidence":"specific evidence","proposed_correction":"specific fix"}]}. A pass requires no findings or unverified checks; an incomplete review sets passed:false and lists unverified checks in an unverified string array. A complete failure requires findings. Report concrete in-scope defects; distinguish demonstrated bugs, missing verification and optional suggestions without waiving project policy. Check corrections for regressions, not unrelated redesign. Soft budget: aim for a verdict within ${record.review_soft_override ?? record.spec.supervision?.review_soft_seconds ?? Math.min(600,(record.review_seconds_override ?? record.spec.supervision?.max_review_seconds ?? 1200)*0.8)} seconds or 20 tool calls; return explicit unverified items rather than exploring indefinitely. Use tighter role-specific or remaining-run budgets where supplied. No runtime reminder is promised. This is an adversarial review, not a summary.`;
     const label = laneKey(lane, `reviewer-${i}-round-${lane.round}`);
     const assignment = `${lane.slot ? `${lane.slot} · ` : ""}review · round ${lane.round} · reviewer ${i + 1}/${count}`;
     const profile = profiles[i];
@@ -1851,7 +1883,8 @@ async function performReviews(config: Config, record: RunRecord, lane: TaskLane,
     const startedAt = Date.now();
     const tools = workerTools(config, record, label, lane.reviewer_credential_files[i]);
     const text = await launch(record, config, label, "reviewer", cwd, lane.reviewer_credential_files[i], assignment,
-      `${prompt}${scope}${workerToolPrompt(tools)}`, profile, undefined, tools);
+      `${prompt}${scope}${workerToolPrompt(tools)}
+COPY exact finding IDs byte-for-byte from the prior-round evidence when reconciling; never retype an ID.`, profile, lane.previous_finding_ids, tools);
     if (preset) {
       const toolCalls = countWorkerToolCalls(record.workers[label]?.log);
       const minutes = (Date.now() - startedAt) / 60_000;
@@ -1866,6 +1899,10 @@ async function performReviews(config: Config, record: RunRecord, lane: TaskLane,
       throw new Error(`Reviewer ${i + 1} did not end with valid JSON${failureHint(log)}; inspect ${log} before resuming.`);
     }
     if (!reviewValid(review)) throw new Error(`Reviewer ${i + 1} returned an invalid review; retain session for recovery.`);
+    if (!validReviewScope(text, lane.previous_finding_ids)) throw new Error(`Reviewer ${i + 1} cited finding IDs outside the prior round or repeated one; its assessment is incomplete, not a pass.`);
+    // Native review validation is the authority. Reject an over-broad or
+    // mistyped reconciliation here with the reviewer's own attempt, rather
+    // than after the verdict has already been accepted as final.
     await reviewerCheckout(record, lane, config, i); // re-check immutable HEAD immediately before accepting result
     const findings = review.findings.map(f => ({ id: randomUUID(), ...f }));
     await mutate(config, record, "reviews.submit", { round_id: lane.round_id, ...review, findings }, laneKey(lane, `review:${lane.round}:${i}`), lane.reviewer_credential_files[i]);
@@ -1966,10 +2003,24 @@ async function validate(record: RunRecord, config: Config, state: ValidationStat
 }
 type RegressionPlan={id:string;action_id:string;finding_ids:string[];source:{repository_id:string;commit_id:string};path:string;command:string;content:string;payload_hash:string};
 type CorrectionGroup={requirement_id:string;finding_ids:string[];classification:string;resolution:string;evidence_refs:string[]};
-function unresolvedCorrections(state:SupervisionSnapshot,lane:TaskLane) {
+export function unresolvedCorrections(state:Pick<SupervisionSnapshot,"actions"|"revisions"|"resolutions">,lane:Pick<TaskLane,"task_id"|"resolved_finding_ids">) {
+  // A finding independently verified fixed by a later recorded review is no
+  // longer an open correction group. The review's explicit resolved_findings
+  // entry is the evidence; omission from a later round is not.
+  const resolved = new Set<string>(lane.resolved_finding_ids ?? []);
   return (state.actions ?? []).filter(a=>a.task_id===lane.task_id && a.spec_revision===state.revisions.at(-1)!.revision && a.decision.decision.action==="correct")
-    .flatMap(action=>(action.decision.finding_groups as CorrectionGroup[]).filter(group=>!state.resolutions?.some(r=>r.action_id===action.id && (!r.finding_ids?.length || group.finding_ids.every(id=>r.finding_ids!.includes(id))))).map(group=>({action,group})));
+    .flatMap(action=>(action.decision.finding_groups as CorrectionGroup[]).filter(group=>!group.finding_ids.every(id=>resolved.has(id))&&!state.resolutions?.some(r=>r.action_id===action.id && (!r.finding_ids?.length || group.finding_ids.every(id=>r.finding_ids!.includes(id))))).map(group=>({action,group})));
 }
+export function reviewerReconciliation(state:Pick<SupervisionSnapshot,"actions"|"revisions"|"resolutions"|"regression_plans">,lane:Pick<TaskLane,"task_id"|"resolved_finding_ids">) {
+  // action_id is an instruction identifier, never a finding ID. Leaving it in
+  // reviewer evidence invited the model to reconcile against it by mistake.
+  return unresolvedCorrections(state, lane).map(({action,group}) => ({
+    ...group,
+    regressions: state.regression_plans?.filter(plan => plan.action_id === action.id)
+      .map(plan => ({id:plan.id,path:plan.path,command:plan.command,payload_hash:plan.payload_hash})),
+  }));
+}
+
 // Reuse the approved semantic correction, not its historical dispatch intent.
 // The next checkpoint still binds acknowledgement to the current task revision.
 export function hasAppliedCorrectionForDispatch(state: SupervisionSnapshot,
@@ -2008,6 +2059,22 @@ async function registerRegressionPlans(config:Config,record:RunRecord,lane:TaskL
     await supervisionCommand(config,record,{kind:"register_regression",plan},`regression-plan:${plan.id}`);
   }
 }
+export // Bump when the controller changes how it prepares a probe checkout.
+const PROBE_ENVIRONMENT = "prepared-frozen-install-v1";
+
+async function ensureProbeDependencies(config: Config, cwd: string): Promise<void> {
+  // A regression may resolve repository dev dependencies (for example the
+  // pinned ast-grep binary). This checkout is controller-owned and separate
+  // from worker checkouts, so install here rather than assuming another
+  // session prepared it. Frozen, script-free install keeps resolution
+  // reproducible and runs no repository lifecycle hooks.
+  if (existsSync(join(cwd, "node_modules/@ast-grep/cli/ast-grep"))) return;
+  if (!existsSync(join(cwd, "pnpm-lock.yaml"))) throw new Error("Regression probe checkout has no lockfile; cannot install the dependencies its command assumes.");
+  const installed = await runProcess("pnpm", ["install", "--frozen-lockfile", "--ignore-scripts"], cwd);
+  void installed;
+  if (!existsSync(join(cwd, "node_modules"))) throw new Error("Regression probe dependency installation produced no node_modules directory.");
+}
+
 async function regressionProbe(config:Config,record:RunRecord,lane:TaskLane,head:string,purpose:"regression_before"|"regression_after",findingIds:string[],actionId:string,plan?:RegressionPlan):Promise<string> {
   const state=(await supervisionSnapshot(config,record))!;
   if (plan && (plan.action_id !== actionId || !findingIds.every(id => plan.finding_ids.includes(id)))) {
@@ -2015,7 +2082,10 @@ async function regressionProbe(config:Config,record:RunRecord,lane:TaskLane,head
   }
   // An execution checks the whole immutable plan; reviewed groups may share its evidence.
   const coverage=[...new Set(plan?.finding_ids ?? findingIds)].sort();
-  const probeId = (ids:string[]) => `probe:${createHash("sha256").update(canonical([purpose,lane.task_id,head,state.revisions.at(-1)!.revision,actionId,ids,plan?.id ?? null])).digest("hex")}`;
+  // Probe identity includes the execution-environment contract. When that
+  // contract changes (for example, preparing dependencies in the checkout),
+  // old results describe a different environment and must not be reused.
+  const probeId = (ids:string[]) => `probe:${createHash("sha256").update(canonical([PROBE_ENVIRONMENT,purpose,lane.task_id,head,state.revisions.at(-1)!.revision,actionId,ids,plan?.id ?? null])).digest("hex")}`;
   const id=probeId(coverage);
   const prior=state.evidence?.find(e=>e.id===id);
   if(prior) {if(!coverage.every(id=>prior.finding_ids.includes(id)))throw new Error("Regression evidence coverage mismatch");return id;}
@@ -2038,6 +2108,7 @@ async function regressionProbe(config:Config,record:RunRecord,lane:TaskLane,head
     unlinkSync(path);
   }
   await ensureDetached(record.repository,cwd,head);
+  await ensureProbeDependencies(config,cwd);
   if (plan) {
     const tree=await git(cwd,"ls-tree",head,"--",plan.path);
     if(purpose==="regression_before") {
@@ -2065,7 +2136,14 @@ async function regressionProbe(config:Config,record:RunRecord,lane:TaskLane,head
 async function resolveCorrections(config:Config,record:RunRecord,lane:TaskLane,requireAll=true) {
   let state=(await supervisionSnapshot(config,record))!;
   const reviews=(await listed<ReviewState>(config,config.supervisor_credential_file,"reviews.list",{task_id:lane.task_id})).filter(r=>r.round_id===lane.round_id);
-  for(const {action,group} of unresolvedCorrections(state,lane)) {
+  const openCorrections = unresolvedCorrections(state,lane);
+  // A prior invocation may have paused for verification evidence. Once no
+  // correction is open, that question is answered by the recorded probes and
+  // must not keep the run in needs-approval.
+  if (record.pending_input?.kind === "verification-alternative" && openCorrections.length === 0) {
+    record.pending_input = undefined; save(record, config);
+  }
+  for(const {action,group} of openCorrections) {
     if (state.resolutions?.some(r => r.action_id === action.id && group.finding_ids.every(id => !r.finding_ids?.length || r.finding_ids.includes(id)))) continue;
     const findingIds=[...group.finding_ids].sort();
     const assessed=new Set(reviews.filter(r=>!r.unverified?.length && findingIds.every(id=>r.resolved_findings?.some(a=>a.finding_id===id))).map(r=>r.reviewer));

@@ -725,7 +725,7 @@ pub(super) fn issue_grant(
     if let Some(existing) = state
         .authorization_grants
         .iter()
-        .find(|existing| existing.one_shot && existing.human_source == grant.human_source && existing.scope == grant.scope && existing.expires_at > now)
+        .find(|existing| existing.one_shot && existing.consumed_at.is_none() && existing.human_source == grant.human_source && existing.scope == grant.scope && existing.expires_at > now)
     {
         // Repeating an identical human instruction is idempotent: the existing
         // grant already carries the same scope, ceilings and provenance.

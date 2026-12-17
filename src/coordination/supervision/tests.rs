@@ -2454,3 +2454,23 @@ fn coder_attempts_keep_the_two_hour_cap_even_when_worker_seconds_is_applied() {
     assert!(f.command_as(&f.ctx, Command::ReserveAttempt { attempt: coder }).is_err(),
         "worker_seconds never extends another role's two-hour hard cap");
 }
+
+#[test]
+fn repeated_repair_issues_a_fresh_grant_after_the_first_is_consumed() {
+    let f = Fixture::new(); f.initialize(Phase::Implementation);
+    default_recovery_projection(&f, json!({"enabled":true}));
+    let task = TaskId::new();
+    let policy = DelegatedPolicy { grant_id: None, human_source: Some("The human chose one more round".into()),
+        reason: Some("Exhausted review budget".into()), extend_run_hours: None, review_seconds: None,
+        worker_seconds: None, retry_timed_out: vec![], attempts_per_label: None, review_quorum: None,
+        task_id: Some(task), candidate: None, repair: Some(RepairRequest { authorize: true }) };
+    let first = f.command_as(&f.driver, Command::ExtendPolicy { policy: policy.clone() }).unwrap().value;
+    let first_grant = first.attempt_budget_grants.last().unwrap().grant_id;
+    let mut state = f.state();
+    state.attempt_budget_grants.last_mut().unwrap().consumed_at = Some(Utc::now());
+    recovery_store(&f, EntityKind::Supervision, f.run.0.to_string(), json!(state));
+    let second = f.command_as(&f.driver, Command::ExtendPolicy { policy }).unwrap().value;
+    let fresh = second.attempt_budget_grants.last().unwrap();
+    assert_ne!(fresh.grant_id, first_grant);
+    assert!(fresh.consumed_at.is_none());
+}
