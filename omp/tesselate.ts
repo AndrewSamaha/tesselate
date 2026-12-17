@@ -1873,6 +1873,46 @@ function implementationBrief(plan: SelectedPlan | undefined): string {
   const architecture = `\nSupervisor-selected implementation plan: ${JSON.stringify(plan.proposal)}`;
   return plan.ux ? `${architecture}\nAgreed UX brief: ${JSON.stringify(plan.ux)}` : architecture;
 }
+// A review's serialized JSON must fit the checkpoint packet budget. Two reviews
+// plus the base packet previously exceeded the 32 KiB ceiling, which nothing could
+// act on because the rejection happened two layers away from the author.
+const REVIEW_BYTE_LIMIT = 4096;
+const REVIEW_REVISION_LIMIT = 3;
+
+export function reviewBytes(review: Review): number {
+  return Buffer.byteLength(JSON.stringify(review), "utf8");
+}
+
+// Condensation may shrink prose but must never silently drop evidence: the verdict,
+// the finding count, and every severity/location survive truncation.
+export function truncateReview(review: Review): Review {
+  if (reviewBytes(review) <= REVIEW_BYTE_LIMIT) return review;
+  const clamp = (text: string, max: number) => {
+    const value = String(text ?? "");
+    return value.length <= max ? value : `${value.slice(0, max).trimEnd()}…`;
+  };
+  const condensed: Review = {
+    ...review,
+    summary: clamp(review.summary, 1200),
+    findings: (review.findings ?? []).map(finding => ({
+      ...finding,
+      evidence: clamp(finding.evidence, 600),
+      proposed_correction: clamp(finding.proposed_correction, 400),
+    })),
+    ...(review.unverified ? { unverified: review.unverified.map(item => clamp(item, 300)) } : {}),
+  };
+  return reviewBytes(condensed) <= REVIEW_BYTE_LIMIT ? condensed : {
+    ...condensed,
+    summary: clamp(condensed.summary, 400),
+    findings: condensed.findings.map(finding => ({
+      ...finding,
+      evidence: clamp(finding.evidence, 240),
+      proposed_correction: clamp(finding.proposed_correction, 160),
+    })),
+    ...(condensed.unverified ? { unverified: condensed.unverified.map(item => clamp(item, 160)) } : {}),
+  };
+}
+
 function reviewValid(review: Review): boolean {
   return typeof review?.summary === "string" && review.summary.trim().length > 0 && typeof review.passed === "boolean" &&
     (!review.resolved_findings || (Array.isArray(review.resolved_findings) && review.resolved_findings.length<=100 && review.resolved_findings.every(a=>nonblankText(a.finding_id) && nonblankText(a.reason)))) &&
@@ -1899,7 +1939,7 @@ async function performReviews(config: Config, record: RunRecord, lane: TaskLane,
     if (recorded) {
       return { resolved_findings:recorded.resolved_findings, passed: recorded.passed, summary: recorded.summary, findings: recorded.findings, unverified: recorded.unverified };
     }
-    const prompt = `Independent reviewer ${i + 1} for Tesselate task ${lane.task_id}, review round ${lane.round}. Read AGENTS.md and the diff at ${diff}; inspect relevant sources in this detached checkout. Goal: ${record.spec.goal}\nAcceptance: ${record.spec.acceptance_criteria}\nConstraints: ${record.spec.constraints}${brief}\nWhen a brief is present, check the diff against its architecture and any agreed player flow, edge states, and verification. The approved specification takes precedence.\nCoder-reported checks from this round (claims to verify, not evidence): ${lane.coder_summary ? shortText(lane.coder_summary, 1500) : "(none reported)"}\nPrior unresolved groups for explicit reconciliation: ${JSON.stringify(reconciliation)}. Assess each prior finding against this exact candidate. Include resolved_findings:[{"finding_id":"<one value copied from finding_ids>","reason":"specific code and verification establishing the fix"}] only for findings you independently verified fixed. A finding_id must be copied from a group's finding_ids array; never use an action ID or any other identifier. Omission is not proof of resolution. New unrelated findings may still reject this candidate. Inspect any supplied regression test and required checks, not just its report. Review only this candidate. ${evidenceTools(config)} Reply ONLY JSON {"passed":boolean,"summary":"...","findings":[{"severity":"low|medium|high|critical","location":"path:line","evidence":"specific evidence","proposed_correction":"specific fix"}]}. A pass requires no findings or unverified checks; an incomplete review sets passed:false and lists unverified checks in an unverified string array. A complete failure requires findings. Report concrete in-scope defects; distinguish demonstrated bugs, missing verification and optional suggestions without waiving project policy. Check corrections for regressions, not unrelated redesign. Soft budget: aim for a verdict within ${record.review_soft_override ?? record.spec.supervision?.review_soft_seconds ?? Math.min(600,(record.review_seconds_override ?? record.spec.supervision?.max_review_seconds ?? 1200)*0.8)} seconds or 20 tool calls; return explicit unverified items rather than exploring indefinitely. Use tighter role-specific or remaining-run budgets where supplied. No runtime reminder is promised. This is an adversarial review, not a summary.`;
+    const prompt = `Independent reviewer ${i + 1} for Tesselate task ${lane.task_id}, review round ${lane.round}. Read AGENTS.md and the diff at ${diff}; inspect relevant sources in this detached checkout. Goal: ${record.spec.goal}\nAcceptance: ${record.spec.acceptance_criteria}\nConstraints: ${record.spec.constraints}${brief}\nWhen a brief is present, check the diff against its architecture and any agreed player flow, edge states, and verification. The approved specification takes precedence.\nCoder-reported checks from this round (claims to verify, not evidence): ${lane.coder_summary ? shortText(lane.coder_summary, 1500) : "(none reported)"}\nPrior unresolved groups for explicit reconciliation: ${JSON.stringify(reconciliation)}. Assess each prior finding against this exact candidate. Include resolved_findings:[{"finding_id":"<one value copied from finding_ids>","reason":"specific code and verification establishing the fix"}] only for findings you independently verified fixed. A finding_id must be copied from a group's finding_ids array; never use an action ID or any other identifier. Omission is not proof of resolution. New unrelated findings may still reject this candidate. Inspect any supplied regression test and required checks, not just its report. Review only this candidate. ${evidenceTools(config)} Reply ONLY JSON {"passed":boolean,"summary":"...","findings":[{"severity":"low|medium|high|critical","location":"path:line","evidence":"specific evidence","proposed_correction":"specific fix"}]}. A pass requires no findings or unverified checks; an incomplete review sets passed:false and lists unverified checks in an unverified string array. A complete failure requires findings. Report concrete in-scope defects; distinguish demonstrated bugs, missing verification and optional suggestions without waiving project policy. Check corrections for regressions, not unrelated redesign. Output size budget: the JSON review must be at most ${REVIEW_BYTE_LIMIT} bytes, or you will be asked to condense it. Quote the smallest decisive snippet per finding; prefer a precise location plus a one-sentence correction over long prose, and never omit a finding to save space. Soft time budget: aim for a verdict within ${record.review_soft_override ?? record.spec.supervision?.review_soft_seconds ?? Math.min(600,(record.review_seconds_override ?? record.spec.supervision?.max_review_seconds ?? 1200)*0.8)} seconds or 20 tool calls; return explicit unverified items rather than exploring indefinitely. Use tighter role-specific or remaining-run budgets where supplied. No runtime reminder is promised. This is an adversarial review, not a summary.`;
     const label = laneKey(lane, `reviewer-${i}-round-${lane.round}`);
     const assignment = `${lane.slot ? `${lane.slot} · ` : ""}review · round ${lane.round} · reviewer ${i + 1}/${count}`;
     const profile = profiles[i];
@@ -1932,6 +1972,35 @@ COPY exact finding IDs byte-for-byte from the prior-round evidence when reconcil
     }
     if (!reviewValid(review)) throw new Error(`Reviewer ${i + 1} returned an invalid review; retain session for recovery.`);
     if (!validReviewScope(text, lane.previous_finding_ids)) throw new Error(`Reviewer ${i + 1} cited finding IDs outside the prior round or repeated one; its assessment is incomplete, not a pass.`);
+    // An oversized review is the author's to condense: it still holds the analysis
+    // that produced the findings. Ask up to REVIEW_REVISION_LIMIT times, then apply
+    // deterministic truncation so the packet ceiling can never reject the round.
+    let size = reviewBytes(review);
+    for (let revision = 1; size > REVIEW_BYTE_LIMIT && revision <= REVIEW_REVISION_LIMIT; revision++) {
+      const before = { passed: review.passed, findings: review.findings.length, unverified: review.unverified?.length ?? 0 };
+      const revisionPrompt = `Your review was accepted in substance but its JSON is ${size} bytes, over the ${REVIEW_BYTE_LIMIT}-byte limit. Condense it and reply with ONLY the same JSON object.\n`
+        + `Keep exactly ${before.findings} findings with the same severity and location, passed=${before.passed}, and the same unverified items (${before.unverified}). Do not drop, merge, add or re-rank a finding, and do not change the verdict.\n`
+        + `Shorten each evidence string to the smallest decisive snippet and each proposed_correction to one precise sentence. Do not re-inspect the repository or re-review the code; rewrite only the prose you already wrote.`;
+      const attemptLabel = `${label}-condense-${revision}`;
+      const revisionText = await launch(record, config, attemptLabel, "reviewer", cwd, lane.reviewer_credential_files[i],
+        `${assignment} · condense ${revision}/${REVIEW_REVISION_LIMIT}`, revisionPrompt, profile, lane.previous_finding_ids, tools);
+      let revised: Review;
+      try { revised = jsonResult<Review>(revisionText); }
+      catch { throw new Error(`Reviewer ${i + 1} did not return valid JSON when asked to condense its review; inspect ${record.workers[attemptLabel]?.log}.`); }
+      if (!reviewValid(revised)) throw new Error(`Reviewer ${i + 1} returned an invalid review when asked to condense; its assessment is incomplete, not a pass.`);
+      if (revised.passed !== before.passed || revised.findings.length !== before.findings
+          || (revised.unverified?.length ?? 0) !== before.unverified) {
+        throw new Error(`Reviewer ${i + 1} changed its verdict, finding count, or unverified items while condensing; condensation must not alter the assessment.`);
+      }
+      review = revised;
+      size = reviewBytes(review);
+    }
+    if (size > REVIEW_BYTE_LIMIT) {
+      review = truncateReview(review);
+      size = reviewBytes(review);
+      ui.notify(`Review ${label} remained over ${REVIEW_BYTE_LIMIT} bytes after ${REVIEW_REVISION_LIMIT} condensation attempts; prose truncated with all findings and locations preserved (${size} bytes).`, "warning");
+      if (size > REVIEW_BYTE_LIMIT) throw new Error(`Reviewer ${i + 1} review is ${size} bytes even after truncation; findings are too numerous for the packet budget.`);
+    }
     // Native review validation is the authority. Reject an over-broad or
     // mistyped reconciliation here with the reviewer's own attempt, rather
     // than after the verdict has already been accepted as final.
