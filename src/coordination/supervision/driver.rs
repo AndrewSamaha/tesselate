@@ -182,6 +182,71 @@ pub struct DriverRepairReceipt {
 /// Only an attached Driver may close it, and only when the retained evidence shows the
 /// attempt is not live: a terminal receipt on disk or an expired deadline. A success
 /// claim is refused so this cannot fabricate a pass.
+/// The controller projection keeps its own worker entry per attempt. Closing a
+/// dead attempt without settling that entry leaves the run blocked on a worker
+/// nobody is running. The entry is settled from its recorded receipt, and a
+/// receipt that reports success is refused rather than trusted.
+fn settle_superseded_workers(record: &mut Value, ids: &[Uuid]) -> CoreResult<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let workers = record["workers"]
+        .as_object_mut()
+        .ok_or_else(|| invalid("controller projection has no worker map"))?;
+    for (label, worker) in workers.iter_mut() {
+        let attempt = worker.get_mut("attempt").ok_or_else(|| invalid("worker has no attempt"))?;
+        let Some(id) = attempt["id"].as_str().and_then(|value| Uuid::parse_str(value).ok()) else {
+            continue;
+        };
+        if !ids.contains(&id) {
+            continue;
+        }
+        if attempt["result"].is_object() {
+            continue;
+        }
+        let receipt = attempt["receipt"].as_str().unwrap_or_default();
+        let outcome = recorded_outcome(Path::new(receipt))
+            .ok_or_else(|| invalid(format!("superseded worker {label} has no readable terminal receipt")))?;
+        if outcome == "succeeded" {
+            return Err(invalid(
+                "a worker that recorded success cannot be superseded; reconcile its result instead",
+            ));
+        }
+        attempt["result"] = json!({"outcome": outcome});
+        worker["finished"] = json!(true);
+    }
+    Ok(())
+}
+
+/// Read the outcome a runner recorded for an attempt.
+///
+/// A receipt that records an explicit outcome wins. A receipt whose process
+/// finished without a recorded outcome is `interrupted`: the attempt did not
+/// complete as an attempt, which claims neither success nor a defect in the
+/// work. A receipt that did not launch, or that is unreadable, yields none.
+fn recorded_outcome(path: &Path) -> Option<&'static str> {
+    let bytes = std::fs::read(path).ok()?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    match value["result"]["outcome"].as_str() {
+        Some("succeeded") => return Some("succeeded"),
+        Some("failed") => return Some("failed"),
+        Some("timed_out") => return Some("timed_out"),
+        Some("interrupted") => return Some("interrupted"),
+        Some("unknown") => return Some("unknown"),
+        _ => {}
+    }
+    if value["launched"].as_bool() != Some(true) {
+        return None;
+    }
+    if value["cancelled"].as_bool() == Some(true) || value["timed_out"].as_bool() == Some(true) {
+        return Some("interrupted");
+    }
+    if value["code"].as_i64().is_some_and(|code| code != 0) {
+        return Some("failed");
+    }
+    value["finished_at"].is_string().then_some("interrupted")
+}
+
 fn supersede_attempts(
     state: &mut SupervisionState,
     retained: &mut Value,
@@ -418,6 +483,7 @@ pub(super) fn apply(
         .map_err(storage)?
         .ok_or_else(|| invalid("driver repair requires a durable controller projection"))?;
     let mut record = projection.record;
+    settle_superseded_workers(&mut record, &repair.supersede_attempts)?;
     if record["phase"] == "done"
         || record["workers"]
             .as_object()
@@ -711,7 +777,7 @@ pub(super) fn apply(
         }
         receipt.retried_probes.push(id.clone());
     }
-    if !repair.retry_probes.is_empty() {
+    if !repair.retry_probes.is_empty() || !repair.supersede_attempts.is_empty() {
         changes.push(
             StateChange::update(
                 EntityKind::ControllerRecord,

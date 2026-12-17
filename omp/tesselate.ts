@@ -1585,7 +1585,6 @@ async function launchWorker(record: RunRecord, config: Config, label: string, ro
       }
       liveWorkers.set(child.pid, promise);
       worker.pid = child.pid;
-      child.unref();
     } catch (error) {
       await finishAttempt(config, record, label, worker, { outcome: "launch_failure" });
       throw error;
