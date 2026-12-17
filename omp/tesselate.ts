@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, closeSync, constants, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { appendFileSync, closeSync, constants, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import type { Stats } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -2973,9 +2973,12 @@ export function runState(record: RunRecord): RunState {
       if (result.summary.length > ADVISORY_SUMMARY_LIMIT) return "needs-retry";
     }
   }
+  // A completed run cannot still be waiting on a harness prompt: any recorded
+  // question is stale bookkeeping from an earlier interruption. Only an
+  // unapproved publish remains a real post-completion decision.
+  if (record.phase === "done") return record.publish?.status === "needs-approval" ? "needs-approval" : "finished";
   if (record.supervisor_waiting || record.pending_input) return "needs-approval";
   if (record.publish?.status === "needs-approval") return "needs-approval";
-  if (record.phase === "done") return "finished";
   if (record.error) return /Exited 1|429|RateLimit|Rate limit|usage limit|502|503|500|ENOTFOUND|EAI_AGAIN|ECONNREFUSED/i.test(record.error)
     ? "needs-retry" : "stopped";
   if (record.graph) {
@@ -3542,13 +3545,27 @@ export function pruneRun(config: Config, repo: string, id: string): { run_id: st
   const record = workflowRecord(config, repo, id);
   const state = runState(record);
   if (state !== "finished") throw new Error(`Run ${id} is ${state}; prune only finished runs.`);
-  const root = join(config.state_dir, "omp-runs", id);
+  const root = realpathSync(join(config.state_dir, "omp-runs", id));
+  // macOS reports /private/var for checkouts created under /var, so compare
+  // canonical paths instead of the literal spellings from records and Git.
+  const canonical = (path: string) => { try { return realpathSync(path); } catch { return path; } };
+  const stateRoot = canonical(config.state_dir);
+  const safe = (path: string) => { const p = canonical(path); return inside(p, stateRoot) && (inside(p, root) || inside(p, join(stateRoot, "worktrees"))); };
+  // Coder checkouts live under the shared worktrees directory, not the run
+  // directory. They are still owned by this run through their recorded worker.
+  const owned = new Set<string>();
+  for (const worker of Object.values(record.workers)) {
+    const cwd = worker.cwd;
+    if (cwd && safe(cwd) && !inside(canonical(cwd), root)) owned.add(canonical(cwd));
+  }
   const listing = execFileSync("git", ["-C", repo, "worktree", "list", "--porcelain"], { encoding: "utf8" });
   const worktrees = listing.split("\n").filter(line => line.startsWith("worktree ")).map(line => line.slice(9));
   const removed: string[] = [];
   const skipped: string[] = [];
   for (const path of worktrees) {
-    if (!inside(path, root)) continue;
+    // Compare the literal Git path: canonicalizing a directory that is about
+    // to be removed can resolve differently on case-insensitive filesystems.
+    if (!inside(path, root) && !owned.has(canonical(path))) continue;
     try {
       const dirty = execFileSync("git", ["-C", path, "status", "--porcelain"], { encoding: "utf8" }).trim();
       if (dirty) { skipped.push(`${path} (uncommitted changes)`); continue; }
