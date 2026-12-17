@@ -2692,7 +2692,10 @@ async function supervise(config: Config, record: RunRecord, ui: UIOps): Promise<
               return current;
             }
           } catch (error) {
-            if (!/unauthenticated/i.test(cleanError(error))) throw error;
+            // Only an authentication failure implies the session lapsed. An
+            // adapter without an identity command must keep its existing
+            // credential rather than being treated as expired.
+            if (!/unauthenticated/i.test(cleanError(error))) return current;
           }
           const issued = await cli<CredentialState>(config, config.supervisor_credential_file,
             ["credential", "reissue-agent", "--actor-id", actor,
@@ -3246,7 +3249,10 @@ export async function resumeRecord(config: Config, record: RunRecord, ui: UIOps,
   await reconcileResumeCheckpoints(config, record);
   for (const worker of cancelled) worker.attempt!.retry_authorized = true;
   const snapshot = record.spec.supervision?.enabled ? await supervisionSnapshot(config, record) : null;
-  if (snapshot) await syncDelegated(config, record, snapshot);
+  // Delegated-budget reconciliation is best effort here: a missing or
+  // unreachable run listing must not turn an otherwise resumable run into a
+  // hard failure before the controller even starts.
+  if (snapshot) await syncDelegated(config, record, snapshot).catch(() => undefined);
   const ledger = snapshot?.attempts ?? [];
   for (const worker of Object.values(record.workers)) {
     const attempt = worker.attempt;
