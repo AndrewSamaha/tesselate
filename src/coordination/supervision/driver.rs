@@ -545,6 +545,7 @@ pub(super) fn apply(
         }
         let identity = |ids: &Vec<FindingId>| {
             digest(&json!([
+                "prepared-frozen-install-v1",
                 import.purpose,
                 task,
                 candidate.commit_id,

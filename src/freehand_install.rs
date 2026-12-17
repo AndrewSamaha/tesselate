@@ -218,7 +218,7 @@ pub(in crate::cli) fn run(
         )
         .into());
     }
-    let driving = matches!(action, GraphAction::Start | GraphAction::Continue | GraphAction::Resume | GraphAction::Extend | GraphAction::Repair);
+    let driving = matches!(action, GraphAction::Start | GraphAction::Continue | GraphAction::Resume | GraphAction::Extend);
     // Capture stdin before detaching; private requests are intents, not run-state authority.
     let captured_request;
     let request = if driving && request == Some(Path::new("-")) {

@@ -2059,7 +2059,7 @@ async function registerRegressionPlans(config:Config,record:RunRecord,lane:TaskL
     await supervisionCommand(config,record,{kind:"register_regression",plan},`regression-plan:${plan.id}`);
   }
 }
-export // Bump when the controller changes how it prepares a probe checkout.
+// Bump together with PROBE_ENVIRONMENT in the coordinator.
 const PROBE_ENVIRONMENT = "prepared-frozen-install-v1";
 
 export async function ensureProbeDependencies(config: Config, cwd: string): Promise<void> {
@@ -2069,9 +2069,10 @@ export async function ensureProbeDependencies(config: Config, cwd: string): Prom
   // session prepared it. Frozen, script-free install keeps resolution
   // reproducible and runs no repository lifecycle hooks.
   if (existsSync(join(cwd, "node_modules/@ast-grep/cli/ast-grep"))) return;
-  if (!existsSync(join(cwd, "pnpm-lock.yaml"))) throw new Error("Regression probe checkout has no lockfile; cannot install the dependencies its command assumes.");
-  const installed = await runProcess("pnpm", ["install", "--frozen-lockfile", "--ignore-scripts"], cwd);
-  void installed;
+  // Repositories without a lockfile have no declared dependency set to
+  // prepare; their regressions are expected to use only the standard library.
+  if (!existsSync(join(cwd, "pnpm-lock.yaml"))) return;
+  await runProcess("pnpm", ["install", "--frozen-lockfile", "--ignore-scripts"], cwd);
   if (!existsSync(join(cwd, "node_modules"))) throw new Error("Regression probe dependency installation produced no node_modules directory.");
 }
 
@@ -2082,9 +2083,9 @@ async function regressionProbe(config:Config,record:RunRecord,lane:TaskLane,head
   }
   // An execution checks the whole immutable plan; reviewed groups may share its evidence.
   const coverage=[...new Set(plan?.finding_ids ?? findingIds)].sort();
-  // Probe identity includes the execution-environment contract. When that
-  // contract changes (for example, preparing dependencies in the checkout),
-  // old results describe a different environment and must not be reused.
+  // Probe identity includes the execution-environment contract: a result
+  // produced before probe checkouts were prepared describes a different
+  // environment and must not be reused as evidence about this one.
   const probeId = (ids:string[]) => `probe:${createHash("sha256").update(canonical([PROBE_ENVIRONMENT,purpose,lane.task_id,head,state.revisions.at(-1)!.revision,actionId,ids,plan?.id ?? null])).digest("hex")}`;
   const id=probeId(coverage);
   const prior=state.evidence?.find(e=>e.id===id);
