@@ -1796,7 +1796,67 @@ fn shared_plan_registration_cannot_change_payload_or_claim_unknown_findings() {
 }
 
 fn driver_repair(reason: &str) -> DriverRepair {
-    DriverRepair { reason: reason.into(), human_source: None, release_holds: vec![], supersede_checkpoints: vec![], retry_checkpoints: vec![], import_probes: vec![], retry_probes: vec![] }
+    DriverRepair { reason: reason.into(), human_source: None, release_holds: vec![], supersede_checkpoints: vec![], retry_checkpoints: vec![], import_probes: vec![], retry_probes: vec![], supersede_attempts: vec![] }
+}
+
+fn reserved_attempt(deadline_at: DateTime<Utc>, receipt: Option<String>) -> ExecutionAttempt {
+    ExecutionAttempt { id: Uuid::new_v4(), label: "supervisor-dead".into(), role: "supervisor".into(), task_id: None,
+        recovery: None, started_at: deadline_at - chrono::Duration::minutes(2), deadline_at,
+        outcome: AttemptOutcome::Reserved, receipt, retry_authorized: None }
+}
+
+#[test]
+fn driver_can_supersede_a_reserved_attempt_whose_process_is_gone() {
+    let f = Fixture::new(); f.initialize(Phase::Implementation);
+    let c = f.checkpoint(Action::Escalate { question: Question { question:"Proceed?".into(),choices:vec!["halt".into(),"record".into()],
+        recommendation:"record".into(),rationale:"The person owns it".into(),blocked:"implementation".into() } });
+    let run: Run = f.db.load(EntityKind::Run,&f.run.0.to_string()).unwrap().unwrap().0;
+    f.command(Command::RecordProjection {record:json!({"version":1,"run_id":f.run,"project_id":run.project_id,"phase":"coding","workers":{}})});
+    let mut state = f.state();
+    let dead = reserved_attempt(Utc::now() - chrono::Duration::minutes(1), None);
+    let dead_id = dead.id;
+    state.attempts.push(dead);
+    recovery_store(&f,EntityKind::Supervision,f.run.0.to_string(),json!(state));
+    let before = f.state();
+    for role in [Role::Supervisor, Role::Coder, Role::Reviewer, Role::Cli] {
+        let ctx = SessionContext::validated(SessionId::new(), ActorId::new(), role);
+        assert!(matches!(f.command_as(&ctx, Command::DriverRepair { repair: DriverRepair { supersede_attempts: vec![dead_id], ..driver_repair("Only the driver closes a dead attempt") } }), Err(CoreError::Forbidden)));
+    }
+    let repaired = f.command_as(&f.driver, Command::DriverRepair { repair: DriverRepair { supersede_attempts: vec![dead_id], ..driver_repair("Close a reserved attempt whose process exited without a receipt") } }).unwrap().value;
+    let closed = repaired.attempts.iter().find(|a| a.id == dead_id).unwrap();
+    assert_eq!(closed.outcome, AttemptOutcome::Interrupted);
+    assert!(closed.receipt.is_some());
+    assert_eq!(repaired.driver_repairs.last().unwrap().superseded_attempts, vec![dead_id]);
+    assert_eq!(repaired.attempts.len(), before.attempts.len());
+    assert!(repaired.checkpoints.iter().all(|c| c.status != CheckpointStatus::Decided || c.id != c.id || c.proposal != Some(c.proposal.clone().unwrap())));
+    assert_eq!(repaired.checkpoints.iter().find(|x| x.id == c.id).unwrap().status, CheckpointStatus::NeedsHuman);
+}
+
+#[test]
+fn superseding_an_attempt_never_fabricates_a_success_or_a_live_closure() {
+    let f = Fixture::new(); f.initialize(Phase::Implementation);
+    let run: Run = f.db.load(EntityKind::Run,&f.run.0.to_string()).unwrap().unwrap().0;
+    f.command(Command::RecordProjection {record:json!({"version":1,"run_id":f.run,"project_id":run.project_id,"phase":"coding","workers":{}})});
+    let mut state = f.state();
+    let live = reserved_attempt(Utc::now() + chrono::Duration::minutes(10), None);
+    let live_id = live.id;
+    state.attempts.push(live);
+    recovery_store(&f,EntityKind::Supervision,f.run.0.to_string(),json!(state));
+    let before = f.state();
+    let error = f.command_as(&f.driver, Command::DriverRepair { repair: DriverRepair { supersede_attempts: vec![live_id], ..driver_repair("Refuse to close a live attempt") } }).unwrap_err();
+    assert!(error.to_string().contains("neither receipted nor past its deadline"), "{error}");
+    assert_eq!(f.state(), before);
+
+    let mut finished = f.state();
+    finished.attempts.iter_mut().find(|a| a.id == live_id).unwrap().outcome = AttemptOutcome::Succeeded;
+    recovery_store(&f,EntityKind::Supervision,f.run.0.to_string(),json!(finished));
+    let before = f.state();
+    let error = f.command_as(&f.driver, Command::DriverRepair { repair: DriverRepair { supersede_attempts: vec![live_id], ..driver_repair("A terminal attempt is immutable") } }).unwrap_err();
+    assert!(error.to_string().contains("non-terminal"), "{error}");
+    assert_eq!(f.state(), before);
+
+    let error = f.command_as(&f.driver, Command::DriverRepair { repair: DriverRepair { supersede_attempts: vec![Uuid::new_v4()], ..driver_repair("Unknown id") } }).unwrap_err();
+    assert!(matches!(error, CoreError::NotFound), "{error}");
 }
 
 #[test]

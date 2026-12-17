@@ -30,6 +30,8 @@ pub struct DriverRepair {
     pub import_probes: Vec<ProbeImport>,
     #[serde(default)]
     pub retry_probes: Vec<String>,
+    #[serde(default)]
+    pub supersede_attempts: Vec<Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -172,6 +174,71 @@ pub struct DriverRepairReceipt {
     pub retried_probes: Vec<String>,
     #[serde(default)]
     pub attempt_budget_grants: Vec<AttemptBudgetGrant>,
+    #[serde(default)]
+    pub superseded_attempts: Vec<Uuid>,
+}
+
+/// A worker whose process vanished can leave a reserved attempt that no actor owns.
+/// Only an attached Driver may close it, and only when the retained evidence shows the
+/// attempt is not live: a terminal receipt on disk or an expired deadline. A success
+/// claim is refused so this cannot fabricate a pass.
+fn supersede_attempts(
+    state: &mut SupervisionState,
+    retained: &mut Value,
+    ids: &[Uuid],
+) -> CoreResult<()> {
+    let recorded: Vec<String> = retained["attempts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|a| a["id"].as_str().map(str::to_owned))
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    for id in ids {
+        if !seen.insert(*id) {
+            return Err(invalid("duplicate superseded attempt"));
+        }
+        if !recorded.iter().any(|value| value == &id.to_string()) {
+            return Err(CoreError::NotFound);
+        }
+        let attempt = state
+            .attempts
+            .iter_mut()
+            .find(|a| a.id == *id)
+            .ok_or(CoreError::NotFound)?;
+        if !matches!(
+            attempt.outcome,
+            AttemptOutcome::Reserved | AttemptOutcome::Running | AttemptOutcome::Unknown
+        ) {
+            return Err(invalid("only a non-terminal attempt can be superseded"));
+        }
+        let receipt_readable = attempt
+            .receipt
+            .as_ref()
+            .is_some_and(|path| Path::new(path).is_file());
+        if !receipt_readable && Utc::now() < attempt.deadline_at {
+            return Err(invalid(
+                "attempt is neither receipted nor past its deadline; reconcile it instead of superseding",
+            ));
+        }
+        let receipt = if receipt_readable {
+            attempt.receipt.clone().unwrap_or_default()
+        } else {
+            format!("superseded: no terminal receipt; deadline {} passed", attempt.deadline_at)
+        };
+        attempt.outcome = AttemptOutcome::Interrupted;
+        attempt.receipt = Some(receipt.clone());
+        if let Some(entry) = retained["attempts"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+            .find(|a| a["id"].as_str() == Some(id.to_string().as_str()))
+        {
+            entry["outcome"] = json!("interrupted");
+            entry["receipt"] = json!(receipt);
+        }
+    }
+    Ok(())
 }
 
 fn text<'a>(v: &'a Value, key: &str) -> CoreResult<&'a str> {
@@ -338,11 +405,13 @@ pub(super) fn apply(
     let count = repair.release_holds.len() + repair.supersede_checkpoints.len()
         + repair.retry_checkpoints.len()
         + repair.import_probes.len()
-        + repair.retry_probes.len();
+        + repair.retry_probes.len()
+        + repair.supersede_attempts.len();
     if count == 0 || count > 32 {
         return Err(invalid("driver repair requires 1..32 explicit operations"));
     }
-    let retained = authority::retained(db, run, state, guards)?;
+    let mut retained = authority::retained(db, run, state, guards)?;
+    supersede_attempts(state, &mut retained, &repair.supersede_attempts)?;
     authority::quiescent(&retained)?;
     let (projection, revision) = db
         .load::<ControllerRecord>(EntityKind::ControllerRecord, &run.id.0.to_string())
@@ -375,6 +444,7 @@ pub(super) fn apply(
         imported_probes: vec![],
         retried_probes: vec![],
         attempt_budget_grants: vec![],
+        superseded_attempts: repair.supersede_attempts.clone(),
     };
     let mut checkpoints = std::collections::HashSet::new();
     for id in &repair.release_holds {

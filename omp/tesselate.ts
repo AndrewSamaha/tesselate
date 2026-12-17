@@ -1180,9 +1180,10 @@ async function syncDelegated(config: Config, record: RunRecord, state: Supervisi
 export async function driverRepair(config: Config, record: RunRecord, request: {
   reason:string; human_source?:string; release_holds?:string[]; supersede_checkpoints?:string[]; retry_checkpoints?:string[];
   import_probes?:Array<{probe_id:string;plan_id:string;purpose:"regression_before"|"regression_after"}>; retry_probes?:string[];
+  supersede_attempts?:string[];
 }) {
   const repair={reason:request.reason,human_source:request.human_source,release_holds:request.release_holds ?? [],supersede_checkpoints:request.supersede_checkpoints ?? [],retry_checkpoints:request.retry_checkpoints ?? [],
-    import_probes:request.import_probes ?? [],retry_probes:request.retry_probes ?? []};
+    import_probes:request.import_probes ?? [],retry_probes:request.retry_probes ?? [],supersede_attempts:request.supersede_attempts ?? []};
   if (!repair.reason?.trim()) throw new Error("Supply a reason for the Driver repair.");
   const state=(await supervisionSnapshot(config,record))!;
   for (const item of repair.import_probes) {
