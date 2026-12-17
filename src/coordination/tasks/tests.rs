@@ -1161,7 +1161,7 @@ fn repair_retry_once_extends_zero_budget_and_reopens_task() {
 }
 
 fn supervision_spec() -> Specification {
-    Specification { goal: "fixture".into(), phase: Phase::Implementation, requirements: vec![], constraints: String::new(),
+    Specification { goal: "fixture".into(), phase: Phase::Implementation, requirements: vec![], constraints: String::new(), supervision: None,
         verification: "cargo test".into(), scope: "fixture".into(), references: vec![] }
 }
 fn save_supervision(db: &Database, run: &Run, ctx: &SessionContext, grant: Option<AttemptBudgetGrant>) {

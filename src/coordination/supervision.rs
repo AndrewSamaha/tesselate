@@ -27,6 +27,46 @@ fn is_false(value: &bool) -> bool {
 pub const MAX_PACKET_BYTES: usize = 32 * 1024;
 const MAX_STATE_BYTES: usize = 4 * 1024 * 1024;
 
+/// Timing budgets and retrieval ceilings for the reasoning supervisor. These live in
+/// the specification so an amendment can change them; they were previously fixed at
+/// intake, which left a run whose supervisor needed more time unable to obtain it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SupervisionTerms {
+    pub enabled: bool,
+    #[serde(default)]
+    pub max_checkpoint_seconds: Option<u32>,
+    #[serde(default)]
+    pub max_review_seconds: Option<u32>,
+    #[serde(default)]
+    pub max_worker_seconds: Option<u32>,
+    #[serde(default)]
+    pub review_soft_seconds: Option<u32>,
+    #[serde(default)]
+    pub retrieval_limits: Option<retrieval::RetrievalLimits>,
+}
+
+impl SupervisionTerms {
+    fn validate(&self) -> CoreResult<()> {
+        for (name, value, ceiling) in [
+            ("max_checkpoint_seconds", self.max_checkpoint_seconds, 7200),
+            ("max_review_seconds", self.max_review_seconds, 7200),
+            ("max_worker_seconds", self.max_worker_seconds, 7200),
+            ("review_soft_seconds", self.review_soft_seconds, 7200),
+        ] {
+            if let Some(seconds) = value {
+                if !(1..=ceiling).contains(&seconds) {
+                    return Err(invalid(format!("{name} must be 1..={ceiling} seconds")));
+                }
+            }
+        }
+        if let Some(limits) = &self.retrieval_limits {
+            limits.validate()?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Specification {
@@ -37,6 +77,8 @@ pub struct Specification {
     pub verification: String,
     pub scope: String,
     pub references: Vec<String>,
+    #[serde(default)]
+    pub supervision: Option<SupervisionTerms>,
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -559,6 +601,9 @@ fn bounded(text: &str, max: usize, name: &str) -> CoreResult<()> {
     Ok(())
 }
 fn validate_spec(spec: &Specification) -> CoreResult<()> {
+    if let Some(terms) = &spec.supervision {
+        terms.validate()?;
+    }
     bounded(&spec.goal, 4000, "goal")?;
     let constraints = spec.constraints.to_ascii_lowercase();
     if spec.phase == Phase::Implementation

@@ -1220,6 +1220,17 @@ function canonical(value:unknown):string {
   const ordered=(v:unknown):unknown => Array.isArray(v) ? v.map(ordered) : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).sort(([a],[b]) => a.localeCompare(b)).filter(([,v]) => v !== undefined).map(([k,v]) => [k,ordered(v)])) : v;
   return JSON.stringify(ordered(value));
 }
+// An amendment replaces the whole specification, so the caller's document describes
+// goals and requirements; supervision terms are operator policy and travel from the
+// run's own settings unless the amendment states new ones.
+export function withSupervisionTerms(specification: Record<string, unknown>, record: RunRecord): Record<string, unknown> {
+  if (specification.supervision !== undefined) return specification;
+  const current = record.spec.supervision as Record<string, unknown> | undefined;
+  if (!current || current.enabled !== true) return specification;
+  const { phase: _phase, ...terms } = current;
+  return { ...specification, supervision: { ...terms, enabled: true } };
+}
+
 // The preview context shipped the graph twice whenever a batch left it unchanged,
 // which is most amendments. Ship the original only when it actually differs.
 export function sameGraph(left: unknown, right: unknown): boolean {
@@ -1330,10 +1341,11 @@ export async function specificationChange(config: Config, record: RunRecord, req
   }
   if (request.mode === "preview") {
     if (!request.specification) throw new Error("Supply the complete proposed specification, not a partial patch.");
+    const specification = withSupervisionTerms(request.specification as Record<string, unknown>, record);
     if (adoption) await supervisionCommand(config, record, {kind:"pin_legacy_specification", specification:record.spec}, `pin-legacy:${createHash("sha256").update(canonical(record.spec)).digest("hex")}`);
     const id = randomUUID();
     const graph = request.batch === undefined ? record.graph.graph : appendGraph(record.graph, JSON.stringify(request.batch));
-    const state = await supervisionCommand(config, record, {kind:"preview", id, specification:request.specification,
+    const state = await supervisionCommand(config, record, {kind:"preview", id, specification,
       classification:request.classification ?? "product", adoption,
       context:{graph, ...(sameGraph(graph, record.graph.graph) ? {} : {original_graph:record.graph.graph}), results:record.graph.results, base:record.base, branch:record.branch,
         legacy_choice_owners:record.graph.graph.nodes.filter(n => n.kind === "choose").map(n => ({id:n.id, owner:n.owner})),
@@ -1360,8 +1372,10 @@ export async function resolveSpecificationPreview(config: Config, record: RunRec
   if(state.verification_alternatives?.some(a=>a.request.id===response.preview_id)) return supervisionCommand(config,record,{kind:"resolve_alternative",...response},`answer-alternative:${response.preview_id}:${response.approve}`,driverCredential(config));
   const preview = state.previews?.find(p => p.id === response.preview_id && p.hash === response.preview_hash);
   if (preview?.adoption && canonical(state.legacy_specification) !== canonical(record.spec)) throw new Error("Changed legacy specification preview");
-  const context = preview?.context as {original_graph?:unknown; results?:unknown} | undefined;
-  if (!context || canonical(context.original_graph) !== canonical(record.graph?.graph) || canonical(context.results) !== canonical(record.graph?.results)) throw new Error("Changed graph/results preview; renewed approval required.");
+  const context = preview?.context as {graph?:unknown; original_graph?:unknown; results?:unknown} | undefined;
+  // An omitted original_graph means the proposal did not change the graph.
+  const original = context?.original_graph === undefined ? context?.graph : context?.original_graph;
+  if (!context || canonical(original) !== canonical(record.graph?.graph) || canonical(context.results) !== canonical(record.graph?.results)) throw new Error("Changed graph/results preview; renewed approval required.");
   return supervisionCommand(config, record, {kind:"resolve_preview", ...response}, `answer-preview:${response.preview_id}:${response.approve}`, driverCredential(config));
 }
 async function projectSpecification(config: Config, record: RunRecord, state: SupervisionSnapshot) {
@@ -1401,6 +1415,11 @@ async function projectSpecification(config: Config, record: RunRecord, state: Su
   }
   record.spec.supervision ??= {enabled:true};
   record.spec.supervision.phase = revision.content.phase as "planning" | "implementation";
+  // Timing budgets travel with the revision so an amendment can change them.
+  const terms = (revision.content as {supervision?: Record<string, unknown>}).supervision;
+  if (terms) for (const key of ["max_checkpoint_seconds","max_review_seconds","max_worker_seconds","review_soft_seconds","retrieval_limits"] as const) {
+    if (key in terms) (record.spec.supervision as Record<string, unknown>)[key] = terms[key];
+  }
   record.supervision_revision = revision.revision;
   record.spec.goal = revision.content.goal;
   record.spec.acceptance_criteria = revision.content.requirements.map(r => `${r.id}: ${r.acceptance}`).join("\n");

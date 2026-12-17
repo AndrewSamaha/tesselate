@@ -264,7 +264,7 @@ fn spec(phase: Phase) -> Specification {
         constraints: "No shared services".into(),
         verification: "cargo test".into(),
         scope: "one feature".into(),
-        references: vec![],
+        references: vec![], supervision: None,
     }
 }
 fn question() -> Action {
@@ -2080,6 +2080,49 @@ fn recovery_timeout_defaults_do_not_guess_invalid_or_legacy_configuration() {
     for seconds in [1,600,7200] {
         let run = default_recovery_projection(&f,json!({"max_checkpoint_seconds":seconds}));
         assert_eq!(recovery::assessment_ceiling(&f.db,&run).unwrap(),Some(seconds));
+    }
+}
+
+#[test]
+fn an_amended_specification_can_raise_the_checkpoint_window() {
+    let f = Fixture::new();
+    f.initialize(Phase::Implementation);
+    let run = default_recovery_projection(&f, json!({"enabled": true, "max_checkpoint_seconds": 600}));
+    assert_eq!(recovery::assessment_ceiling(&f.db, &run).unwrap(), Some(600));
+
+    // The specification now carries supervision terms; a revision supersedes the pinned value.
+    let mut state = f.state();
+    let mut content = state.current().content.clone();
+    content.supervision = Some(SupervisionTerms {
+        enabled: true,
+        max_checkpoint_seconds: Some(1800),
+        max_review_seconds: None,
+        max_worker_seconds: None,
+        review_soft_seconds: None,
+        retrieval_limits: None,
+    });
+    let mut revision = state.current().clone();
+    revision.revision += 1;
+    revision.parent = Some(state.current().revision);
+    revision.content = content;
+    state.revisions.push(revision);
+    recovery_store(&f, EntityKind::Supervision, f.run.0.to_string(), json!(state));
+
+    assert_eq!(recovery::assessment_ceiling(&f.db, &run).unwrap(), Some(1800));
+}
+
+#[test]
+fn amended_supervision_terms_are_validated() {
+    for value in [0u32, 7201] {
+        let terms = SupervisionTerms {
+            enabled: true,
+            max_checkpoint_seconds: Some(value),
+            max_review_seconds: None,
+            max_worker_seconds: None,
+            review_soft_seconds: None,
+            retrieval_limits: None,
+        };
+        assert!(terms.validate().is_err(), "{value} must be rejected");
     }
 }
 

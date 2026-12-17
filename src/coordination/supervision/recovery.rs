@@ -24,10 +24,21 @@ pub struct RecoveryPreview {
 /// The pinned controller ceiling used for both the historical and replacement clocks.
 pub(super) fn assessment_ceiling(db: &Database, run: &Run) -> CoreResult<Option<u32>> {
     let Some((projection, _)) = db.load::<ControllerRecord>(EntityKind::ControllerRecord, &run.id.0.to_string()).map_err(storage)? else { return Ok(None) };
-    let seconds = match projection.record.pointer("/spec/supervision/max_checkpoint_seconds") {
-        Some(value) => value.as_u64().ok_or_else(|| invalid("invalid checkpoint ceiling"))?,
-        None if projection.record.pointer("/spec/supervision/enabled") == Some(&json!(true)) => 120,
-        None => return Ok(None),
+    let state = snapshot(db, run.id)?;
+    // A specification revision carries its own supervision terms; the projection is
+    // the fallback for runs pinned before the terms were amendable. The fallback keeps
+    // its original validation so a malformed pinned value is reported, not guessed.
+    let seconds = match state.as_ref().and_then(|(state, _)| state.current().content.supervision.as_ref()) {
+        Some(terms) => match (terms.enabled, terms.max_checkpoint_seconds) {
+            (true, Some(seconds)) => u64::from(seconds),
+            (true, None) => 120,
+            (false, _) => return Ok(None),
+        },
+        None => match projection.record.pointer("/spec/supervision/max_checkpoint_seconds") {
+            Some(value) => value.as_u64().ok_or_else(|| invalid("invalid checkpoint ceiling"))?,
+            None if projection.record.pointer("/spec/supervision/enabled") == Some(&json!(true)) => 120,
+            None => return Ok(None),
+        },
     };
     if !(1..=7200).contains(&seconds) { return Err(invalid("invalid checkpoint ceiling")); }
     Ok(Some(seconds as u32))
