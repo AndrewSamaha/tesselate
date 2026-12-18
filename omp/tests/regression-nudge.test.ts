@@ -14,6 +14,8 @@ assert.ok(source.includes("Your correction commit ${lane.last_head} includes reg
   "the nudge must state the exact omission and the commit");
 assert.ok(source.includes("lane.coder_summary = previous;"),
   "a rejected footer must be rolled back rather than left in the record");
-assert.ok(source.includes("A failed nudge must not mask the recorded alternative path below."),
+assert.ok(source.includes("A failed nudge must not mask the recorded alternative path below, but the"),
   "a failed nudge must not suppress the human alternative");
+assert.ok(source.includes("record.nudge_error = cleanError(error);"),
+  "the reason a nudge failed reaches the person rather than disappearing");
 console.log("regression footer nudge present");
