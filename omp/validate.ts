@@ -19,6 +19,7 @@ export const validationSteps = [
   ["bun", "omp/tests/preview-context.test.ts"],
   ["bun", "omp/tests/regression-footer.test.ts"],
   ["bun", "omp/tests/finding-id-uniqueness.test.ts"],
+  ["bun", "omp/tests/review-scope-feedback.test.ts"],
   ["bun", "omp/tests/review-retry-safety.test.ts"],
   ["bun", "omp/tests/resume-checkpoints.test.ts"],
   ["bun", "omp/run-tests.ts"],

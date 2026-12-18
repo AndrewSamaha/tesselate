@@ -557,6 +557,7 @@ const REPHRASABLE_PROPOSAL_ERRORS = [
   "missing field",
 ];
 const PROPOSAL_REPHRASE_LIMIT = 2;
+const REVIEW_SCOPE_REVISION_LIMIT = 2;
 
 function jsonResult<T>(text: string): T {
   const trimmed = text.trim();
@@ -652,6 +653,29 @@ function writeAdvisoryArtifact(config: Config, record: RunRecord, id: string, ma
   try { renameSync(pending, path); }
   catch (error) { unlinkSync(pending); throw error; }
   return { path, bytes: Buffer.byteLength(markdown) };
+}
+
+// Report which cited IDs are ineligible and the closest eligible ID, so a model that
+// retyped an ID can see the exact correction instead of a generic rejection.
+export function reviewScopeErrors(review: Review, priorFindingIds: string[] | undefined): string[] {
+  const allowed = priorFindingIds ?? [];
+  const errors: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of review.resolved_findings ?? []) {
+    const id = entry.finding_id;
+    if (!allowed.includes(id)) {
+      const near = allowed
+        .map(candidate => ({ candidate, distance: id.length === candidate.length
+          ? [...id].filter((char, index) => char !== candidate[index]).length
+          : Number.MAX_SAFE_INTEGER }))
+        .sort((left, right) => left.distance - right.distance)[0];
+      errors.push(near && near.distance <= 2
+        ? `${id} is not an eligible prior-round finding; ${near.candidate} differs by ${near.distance} character${near.distance === 1 ? "" : "s"} and looks intended`
+        : `${id} is not an eligible prior-round finding`);
+    }
+    if (!seen.add(id)) errors.push(`${id} is repeated`);
+  }
+  return errors;
 }
 
 export function validReviewScope(text: string, priorFindingIds: string[] | undefined): boolean {
@@ -2026,7 +2050,7 @@ async function performReviews(config: Config, record: RunRecord, lane: TaskLane,
       + `\n${ARTIFACT_EVIDENCE} Prerequisite evidence for the implementation: ${JSON.stringify(graphEvidence(state, subject))}` : "";
     const startedAt = Date.now();
     const tools = workerTools(config, record, label, lane.reviewer_credential_files[i]);
-    const text = await launch(record, config, label, "reviewer", cwd, lane.reviewer_credential_files[i], assignment,
+    let text = await launch(record, config, label, "reviewer", cwd, lane.reviewer_credential_files[i], assignment,
       `${prompt}${scope}${workerToolPrompt(tools)}
 COPY exact finding IDs byte-for-byte from the prior-round evidence when reconciling; never retype an ID.`, profile, lane.previous_finding_ids, tools);
     if (preset) {
@@ -2043,7 +2067,29 @@ COPY exact finding IDs byte-for-byte from the prior-round evidence when reconcil
       throw new Error(`Reviewer ${i + 1} did not end with valid JSON${failureHint(log)}; inspect ${log} before resuming.`);
     }
     if (!reviewValid(review)) throw new Error(`Reviewer ${i + 1} returned an invalid review; retain session for recovery.`);
-    if (!validReviewScope(text, lane.previous_finding_ids)) throw new Error(`Reviewer ${i + 1} cited finding IDs outside the prior round or repeated one; its assessment is incomplete, not a pass.`);
+    // A mistyped finding ID is a transcription slip the reviewer can fix: it holds the
+    // correct IDs in its prompt. Tell it exactly which ID is wrong and the likely
+    // intended one, up to REVIEW_SCOPE_REVISION_LIMIT times, then fail loudly.
+    for (let scopeAttempt = 0; ; scopeAttempt++) {
+      const scopeErrors = reviewScopeErrors(review, lane.previous_finding_ids);
+      if (scopeErrors.length === 0) break;
+      if (scopeAttempt >= REVIEW_SCOPE_REVISION_LIMIT) {
+        throw new Error(`Reviewer ${i + 1} cited ineligible finding IDs after ${REVIEW_SCOPE_REVISION_LIMIT} corrections: ${scopeErrors.join("; ")}`);
+      }
+      const scopeLabel = `${label}-scope-${scopeAttempt + 1}`;
+      const scopePrompt = `Your review JSON was rejected: ${scopeErrors.join("; ")}.\n`
+        + `Reply with ONLY the same JSON object, changing no verdict, no finding, and no other field. `
+        + `The only eligible prior-round IDs are:\n${(lane.previous_finding_ids ?? []).join("\n")}\n`
+        + `Copy the intended ID exactly from that list, character for character. If a resolved_findings entry does not correspond to one of them, remove that entry instead of inventing an ID.`;
+      const scopeText = await launch(record, config, scopeLabel, "reviewer", cwd, lane.reviewer_credential_files[i],
+        `${assignment} · id correction ${scopeAttempt + 1}/${REVIEW_SCOPE_REVISION_LIMIT}`, scopePrompt, profile, lane.previous_finding_ids, tools);
+      let scopeReview: Review;
+      try { scopeReview = jsonResult<Review>(scopeText); }
+      catch { throw new Error(`Reviewer ${i + 1} did not return valid JSON when correcting a finding ID; inspect ${record.workers[scopeLabel]?.log}.`); }
+      if (!reviewValid(scopeReview)) throw new Error(`Reviewer ${i + 1} returned an invalid review when correcting a finding ID.`);
+      review = scopeReview;
+      text = scopeText;
+    }
     // An oversized review is the author's to condense: it still holds the analysis
     // that produced the findings. Ask up to REVIEW_REVISION_LIMIT times, then apply
     // deterministic truncation so the packet ceiling can never reject the round.
