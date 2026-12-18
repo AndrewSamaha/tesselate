@@ -2385,7 +2385,7 @@ export function hasAppliedCorrectionForDispatch(state: SupervisionSnapshot,
   return pending && lane.current_finding_ids.every(id => covered.has(id));
 }
 
-async function registerRegressionPlans(config:Config,record:RunRecord,lane:TaskLane) {
+async function registerRegressionPlans(config:Config,record:RunRecord,lane:TaskLane,preferredActionId?:string) {
   if (!record.spec.supervision?.enabled) return;
   const state=(await supervisionSnapshot(config,record))!;
   // The controller knows which corrections are open on this task, so a coder never
@@ -2398,9 +2398,15 @@ async function registerRegressionPlans(config:Config,record:RunRecord,lane:TaskL
     const keys=Object.keys(raw).sort().join(",");
     if ((keys!=="action_id,command,path" && keys!=="command,path") || !/^\.tesselate-regressions\/[a-zA-Z0-9_-]+\.(?:cjs|mjs|js|ts)$/.test(raw.path) || !["node "+raw.path,"bun "+raw.path].includes(raw.command)) throw new Error("Invalid scoped regression manifest");
     if (raw.action_id !== undefined && !openActionIds.has(raw.action_id)) throw new Error(`Regression manifest names an action that is not an open correction on this task: ${raw.action_id}`);
+    // The controller knows which correction it is asking about, so a footer that
+    // omits action_id is attributed to that correction. Falling back to "the first
+    // open correction with a candidate" filed the evidence against an older
+    // correction that no longer had the open findings.
+    const preferred = preferredActionId === undefined ? undefined
+      : openActions.find(a=>a.id===preferredActionId && a.candidate);
     const action=raw.action_id !== undefined
       ? openActions.find(a=>a.id===raw.action_id && a.candidate)
-      : openActions.find(a=>a.candidate);
+      : preferred ?? openActions.find(a=>a.candidate);
     if (!action || !action.candidate) throw new Error("Regression manifest requires at least one open correction action with a candidate on this task");
     const payload={action_id:action.id,path:raw.path,command:raw.command};
     // Only newly authored regular test blobs may be overlaid onto pre-fix source.
@@ -2533,7 +2539,7 @@ async function nudgeForRegressionFooter(config:Config,record:RunRecord,lane:Task
   lane.coder_summary = summary;
   save(record, config);
   try {
-    await registerRegressionPlans(config, record, lane);
+    await registerRegressionPlans(config, record, lane, action.id);
   } catch (error) {
     lane.coder_summary = previous;
     save(record, config);

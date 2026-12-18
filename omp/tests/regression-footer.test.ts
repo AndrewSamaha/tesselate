@@ -23,4 +23,12 @@ assert.ok(source.includes('.filter(line => !before.includes(line));'),
   "a footer must only be offered for regressions new relative to the correction candidate");
 assert.ok(source.includes("adds no new .tesselate-regressions test relative to"),
   "a footer request that cannot be satisfied names why instead of asking the coder");
+// A footer that omits action_id is attributed to the correction the controller is
+// asking about, not to whichever open correction happens to come first.
+assert.ok(source.includes("async function registerRegressionPlans(config:Config,record:RunRecord,lane:TaskLane,preferredActionId?:string)"),
+  "registration accepts the correction under correction");
+assert.ok(source.includes("const preferred = preferredActionId === undefined ? undefined"),
+  "the preferred correction is resolved before falling back");
+assert.ok(source.includes("await registerRegressionPlans(config, record, lane, action.id);"),
+  "the footer nudge attributes its footers to the correction it was invoked for");
 console.log("regression footer inference present");
