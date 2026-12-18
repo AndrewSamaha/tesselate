@@ -105,7 +105,7 @@ type RunIntent = { version: 1; harness?: Harness; repository: string; project_id
 type Approval = { actor: string; at: string; tuple: string };
 type PublishState = { status: "unrequested" | "needs-approval" | "pushed" | "failed"; branch?: string; sha?: string; draft?: boolean;
   title?: string; body?: string; url?: string; error?: string; at?: string };
-type RunState = "running" | "needs-driver" | "needs-approval" | "needs-retry" | "finished" | "stopped" | "failed";
+type RunState = "running" | "idle" | "needs-driver" | "needs-approval" | "needs-retry" | "finished" | "stopped" | "failed";
 type Completion = { version: 1; run_id: string; phase: string; recorded_at: string; repository: string; branch: string;
   integration_dir: string; head?: string; validation_passed?: boolean; error?: string; summary: string };
 export type UIOps = { onRun?(runId: string): void; input(question: string): Promise<string | undefined>; select(question: string, choices: string[]): Promise<string | undefined>; confirm(question: string): Promise<boolean>; notify(message: string, level: "info" | "warning" | "error"): void };
@@ -3430,8 +3430,41 @@ export function runState(record: RunRecord): RunState {
     if (waiting?.kind === "human") return "needs-approval";
     if (record.graph.graph.output && Object.hasOwn(record.graph.results, record.graph.graph.output)) return "needs-driver";
   }
-  const active = Object.entries(record.workers).some(([, worker]) => !worker.finished && worker.pid && running(worker));
-  return active ? "running" : "needs-driver";
+  if (Object.entries(record.workers).some(([, worker]) => !worker.finished && worker.pid && running(worker))) return "running";
+  // No process is running and no decision is pending. That is not a request for the
+  // driver: resume continues the run without one. Reporting it as "needs-driver"
+  // made every crashed run look like a human decision.
+  return "idle";
+}
+
+// One answer to what is running, what last completed, what is blocked, who can
+// unblock it and how. The condition and remedy are named, not implied.
+function statusBlock(record: RunRecord, state: RunState, waiting: unknown, checkpoint?: SupervisionSnapshot["checkpoints"][number]) {
+  const active = Object.entries(record.workers).filter(([, worker]) => !worker.finished && worker.pid && running(worker)).map(([label]) => label);
+  const last = (record.graph?.graph.nodes ?? []).filter(node => Object.hasOwn(record.graph!.results, node.id)).at(-1);
+  const blocked =
+    state === "needs-approval" ? { condition: "a person must decide", object: (waiting as { preview_id?: string; checkpoint_id?: string } | undefined)?.preview_id ?? checkpoint?.id ?? "pending question",
+      remedy: "resolve the recorded preview or answer the checkpoint" } :
+    state === "needs-driver" ? { condition: "a driver decision is pending", object: (waiting as { node?: string } | undefined)?.node ?? "workflow",
+      remedy: "continue the run with the eligible choices and a reason" } :
+    state === "needs-retry" ? { condition: "the last attempt failed in a way that may be transient", object: record.error ?? "last employee run",
+      remedy: "inspect the named log, then resume with a driver reason" } :
+    state === "stopped" ? { condition: "the run cannot continue without correcting something", object: record.error ?? "run",
+      remedy: "inspect the named failure, correct it outside the run, then resume" } :
+    state === "idle" ? { condition: null, object: null, remedy: "resume continues this run; no decision is outstanding" } :
+    state === "finished" ? { condition: null, object: null, remedy: record.publish?.status === "needs-approval" ? "approve the publish" : "none" } : null;
+  return {
+    state, running: active, last_completed: last ? { node: last.id, summary: record.graph!.results[last.id].summary } : null,
+    blocked, unblocked_by: state === "needs-approval" ? "person" : state === "needs-driver" ? "driver" : state === "idle" ? "no one" : state === "needs-retry" ? "driver" : state === "stopped" ? "person or driver" : null,
+    remedies: state === "idle" ? ["resume"] : state === "needs-approval" ? ["resolve", "amend"] : state === "needs-driver" ? ["continue"] : state === "needs-retry" ? ["resume with reason"] : [],
+  };
+}
+// A machine-readable attention signal, derived from the authoritative status rather
+// than a second account of it. A driver can subscribe to this instead of polling.
+function attentionSignal(run: { run_id: string; state: RunState; updated: number } & ReturnType<typeof statusBlock>) {
+  if (!["needs-approval", "needs-driver", "needs-retry", "stopped"].includes(run.state)) return null;
+  return { run_id: run.run_id, sequence: run.updated, event: `attention.${run.state}`, condition: run.blocked?.condition ?? null,
+    object: run.blocked?.object ?? null, unblocked_by: run.unblocked_by, remedies: run.remedies };
 }
 
 function provisioningPolicy(config: Config, repo: string): string[] {
@@ -3903,7 +3936,7 @@ export async function approvePublish(config: Config, repo: string, id: string, a
 
 // Await is a polling state machine over the durable run record. It writes
 // nothing; the driver uses it to avoid sleeping and guessing.
-const AWAIT_STATES = ["needs-driver", "needs-approval", "needs-retry", "finished", "stopped", "failed"] as const;
+const AWAIT_STATES = ["idle", "needs-driver", "needs-approval", "needs-retry", "finished", "stopped", "failed"] as const;
 export type AwaitState = typeof AWAIT_STATES[number];
 export async function awaitRun(config: Config, repo: string, id: string,
   until: AwaitState[] = [...AWAIT_STATES], timeoutSeconds = 600, intervalMs = 1000): Promise<{ run_id: string; state: RunState; reason: string; error?: string }> {
@@ -4056,12 +4089,17 @@ export async function workflowStatus(config: Config, repo: string, id?: string) 
       record.supervisor_waiting = pending ? { checkpoint_id: pending.id, spec_revision: pending.spec_revision, evidence_version: pending.evidence_version, question: pending.proposal?.decision.question } : undefined;
     }
     const state = supervision.get(id);
+    const recorded = record ? runState(record) : undefined;
     const pendingAlternative=state?.verification_alternatives?.at(-1);
     const pendingPreview=state?.previews?.at(-1);
     const recovery=state?.recovery_previews?.at(-1);
     const recoveryWaiting=recovery && !recovery.answer && !recovery.applied_event && Date.parse(recovery.replacement_window_deadline)>Date.now() ? {kind:"checkpoint-recovery",preview_id:recovery.id,preview_hash:recovery.hash,preview:recovery,choices:["approve","decline"]}:undefined;
     const previewWaiting=recoveryWaiting ?? (pendingAlternative && !pendingAlternative.answer ? {kind:"verification-alternative",preview_id:pendingAlternative.request.id,preview_hash:pendingAlternative.hash,preview:pendingAlternative,choices:["approve","decline"]} : pendingPreview && !pendingPreview.answer && !pendingPreview.applied_revision ? {kind:"preview",preview_id:pendingPreview.id,preview_hash:pendingPreview.hash,preview:pendingPreview,choices:["approve","decline"]}:undefined);
+    const effective = (previewWaiting ? "needs-approval" : recorded) as RunState | undefined;
+    const reported = record && effective ? statusBlock(record, effective, previewWaiting ?? record.supervisor_waiting ?? record.pending_input ?? record.graph?.waiting,
+      state?.checkpoints.find(c => c.status === "needs-human")) : undefined;
     return record?.repository === repo ? [{ run_id: id, harness: record.harness ?? "omp", goal: record.spec.goal,
+      ...(reported ? { status: reported, attention: attentionSignal({ run_id: id, updated: recordUpdated(config, id), ...reported }) } : {}),
       phase: record.phase, state: previewWaiting?"needs-approval":runState(record), driver: record.driver, driver_attached: Boolean(record.driver && !record.driver.detached_at), waiting: previewWaiting ?? record.supervisor_waiting ?? record.pending_input ?? record.graph?.waiting, supervision: state ? { spec_revision: state.revisions.at(-1)?.revision, previews:state.previews, recovery_previews:state.recovery_previews, driver_repairs:state.driver_repairs, verification_alternatives:state.verification_alternatives, pending_questions:state.checkpoints.filter(c => c.status === "needs-human"), instruction_evidence:"prompt-bound / launch-observed / model-acknowledged; not runtime-certified", startup_acknowledgment:"optional legacy evidence only", attempts:state.attempts, milestones:state.milestones?.slice(-20), milestone_cursor:state.milestones?.at(-1)?.sequence, checkpoints: state.checkpoints.map(c => ({ id: c.id, reason: c.reason, status: c.status, attempts:c.attempts, attempt_limit:c.attempt_limit ?? 2, summary: c.proposal?.summary })), delivery_blocked: state.deliveries.filter(d => d.blocked).map(d => d.attempt_id), live_delivery: "unavailable", guidance_delivery:"next-invocation" } : undefined, error: record.error, branch: record.branch,
       integration_dir: record.integration_dir, validation_log: record.validation_log, validation_passed: record.validation_passed,
       publish: record.publish, approvals: Object.keys(readApprovals(config, repo)), updated: recordUpdated(config, id) }] : [];
