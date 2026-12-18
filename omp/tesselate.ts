@@ -88,6 +88,7 @@ export type RunRecord = TaskLane & ValidationState & {
   failed_worker_attempts?: Record<string, number>;
   probes?:Record<string,ValidationState>;
   pending_input?: { kind: string; question: string; choices?: string[] };
+  nudge_error?: string;
   supervisor_contexts?: Record<string, SupervisorCarryForward>;
   supervision_revision?: number;
   supervisor_waiting?: { checkpoint_id: string; spec_revision: number; evidence_version: string; question: unknown };
@@ -1641,8 +1642,16 @@ async function launchWorker(record: RunRecord, config: Config, label: string, ro
       checkpoint?.assessment_deadline_at ? Date.parse(checkpoint.assessment_deadline_at) : Infinity);
     worker.attempt!.deadline_at = attemptDeadline(worker.started_at!, seconds, runDeadline, checkpointDeadline);
     if (settings) {
-      await supervisionCommand(config, record, {kind:"reserve_attempt", attempt:{id:worker.attempt!.id, label, role, started_at:worker.started_at,
-        deadline_at:worker.attempt!.deadline_at, task_id:(role==="coder" || role==="reviewer")?(record.graph?.lanes[laneForWorker(record,label)] ?? record.comparison?.lanes.find(l=>l.task_id===laneForWorker(record,label)) ?? record).task_id:null, recovery:worker, outcome:"reserved", receipt:null}}, `reserve:${worker.attempt!.id}`);
+      try {
+        await supervisionCommand(config, record, {kind:"reserve_attempt", attempt:{id:worker.attempt!.id, label, role, started_at:worker.started_at,
+          deadline_at:worker.attempt!.deadline_at, task_id:(role==="coder" || role==="reviewer")?(record.graph?.lanes[laneForWorker(record,label)] ?? record.comparison?.lanes.find(l=>l.task_id===laneForWorker(record,label)) ?? record).task_id:null, recovery:worker, outcome:"reserved", receipt:null}}, `reserve:${worker.attempt!.id}`);
+      } catch (error) {
+        // A rejected reservation never owned a process, so the record must not keep a
+        // pending attempt: it would block every later repair as an ambiguous worker.
+        delete record.workers[label];
+        save(record, config);
+        throw error;
+      }
       faultInjector?.(`after-reservation-commit:${role}`);
     }
     record.workers[label] = worker;
@@ -2403,10 +2412,13 @@ async function regressionProbe(config:Config,record:RunRecord,lane:TaskLane,head
 // touched, so a coder that already did the work can comply cheaply.
 async function nudgeForRegressionFooter(config:Config,record:RunRecord,lane:TaskLane,
     action:{id:string}, findingIds:string[]):Promise<RegressionPlan|undefined> {
-  const committed = await git(record.repository, "ls-tree", "-r", "--name-only", lane.last_head!, "--", ".tesselate-regressions").catch(() => "");
-  const files = committed.split("\n").map(line => line.trim())
+  const listing = await git(record.repository, "ls-tree", "-r", "--name-only", lane.last_head!, "--", ".tesselate-regressions")
+    .catch(error => { throw new Error(`cannot list committed regressions for ${lane.last_head}: ${cleanError(error)}`); });
+  const files = listing.split("\n").map(line => line.trim())
     .filter(line => /^\.tesselate-regressions\/[\w.-]+\.(?:cjs|mjs|js|ts)$/.test(line));
-  if (!files.length) return undefined;
+  if (!files.length) {
+    throw new Error(`commit ${lane.last_head} has no committed .tesselate-regressions test, so a footer cannot be declared`);
+  }
   const label = laneKey(lane, `regression-footer-${lane.round}`);
   const prompt = `Your correction commit ${lane.last_head} includes regression tests but no TESSELATE_REGRESSION footer, so the controller cannot run them.\n`
     + `Committed regression files:\n${files.join("\n")}\n\n`
@@ -2454,6 +2466,12 @@ async function resolveCorrections(config:Config,record:RunRecord,lane:TaskLane,r
       continue;
     }
     let plan=state.regression_plans?.filter(p=>p.action_id===action.id && findingIds.every(id=>p.finding_ids.includes(id))).at(-1);
+    // A recorded alternative question is stale while this correction is still open:
+    // clear it so a resume tries the coder before asking the person again.
+    if (!plan && record.pending_input?.kind === "verification-alternative") {
+      record.pending_input = undefined;
+      save(record, config);
+    }
     // A coder that committed a regression but omitted the footer is one message away
     // from compliance: it has the file and the command, and only the machine-readable
     // declaration is missing. Ask it before escalating to a human alternative.
@@ -2461,19 +2479,21 @@ async function resolveCorrections(config:Config,record:RunRecord,lane:TaskLane,r
       try {
         plan = await nudgeForRegressionFooter(config,record,lane,action,findingIds);
       } catch (error) {
-        // A failed nudge must not mask the recorded alternative path below.
-        record.error = undefined;
+        // A failed nudge must not mask the recorded alternative path below, but the
+        // reason has to reach the person rather than disappearing into a question.
+        record.nudge_error = cleanError(error);
         save(record, config);
         plan = undefined;
       }
-      if(plan) state=(await supervisionSnapshot(config,record))!;
+      if(plan) { record.nudge_error = undefined; state=(await supervisionSnapshot(config,record))!; }
     }
     const before=await regressionProbe(config,record,lane,action.candidate!.commit_id,"regression_before",findingIds,action.id,plan);
     const after=await regressionProbe(config,record,lane,lane.last_head!,"regression_after",findingIds,action.id,plan);
     const refreshed=(await supervisionSnapshot(config,record))!;
     if(refreshed.evidence?.find(e=>e.id===before)?.exit_code===0 || refreshed.evidence?.find(e=>e.id===after)?.exit_code!==0) {
       if(requireAll) {
-        record.pending_input={kind:"verification-alternative",question:"Correction needs the same scoped regression to fail before and pass after. Author a TESSELATE_REGRESSION payload or present an exact reproduction and infeasible-automation alternative with feature amend. The full validation gate is unchanged."};save(record,config);
+        const reason = record.nudge_error ? ` Automatic footer recovery did not apply: ${record.nudge_error}.` : "";
+        record.pending_input={kind:"verification-alternative",question:`Correction needs the same scoped regression to fail before and pass after.${reason} Author a TESSELATE_REGRESSION payload or present an exact reproduction and infeasible-automation alternative with feature amend. The full validation gate is unchanged.`};save(record,config);
         throw new AwaitingInput(record.pending_input.question);
       }
       continue;
