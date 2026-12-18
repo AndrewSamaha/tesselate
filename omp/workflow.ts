@@ -8,7 +8,7 @@ import { join, resolve } from "node:path";
 type NodeLabel = { id: string; role: string; brief: string; model?: string; role_preset?: string };
 export type WorkflowNode = NodeLabel & (
   | { kind: "advisory"; after?: string[] }
-  | { kind: "code"; after?: string[]; base?: string; combine?: string[] }
+  | { kind: "code"; after?: string[]; base?: string; combine?: string[]; reviews?: "independent" | "none" }
   | { kind: "review"; subject: string }
   | { kind: "choose"; after?: string[]; alternatives: string[]; owner: "driver" | "human" | "worker" }
 );
@@ -75,8 +75,12 @@ function parseNode(value: unknown, index: number): WorkflowNode {
       return node;
     }
     case "code": {
-      onlyFields(raw, [...nodeFields, "after", "base", "combine"], label);
+      onlyFields(raw, [...nodeFields, "after", "base", "combine", "reviews"], label);
       const node: WorkflowNode = { kind: "code", ...common };
+      if (raw.reviews !== undefined) {
+        if (raw.reviews !== "independent" && raw.reviews !== "none") throw new Error(`${label}.reviews must be "independent" or "none"`);
+        node.reviews = raw.reviews;
+      }
       if (raw.after !== undefined) node.after = edges(raw.after, `${label}.after`);
       if (raw.base !== undefined) node.base = identifier(raw.base, `${label}.base`);
       if (raw.combine !== undefined) node.combine = edges(raw.combine, `${label}.combine`, 2);
@@ -147,7 +151,9 @@ export function parseWorkflowGraph(input: unknown): WorkflowGraph {
   for (let index = 0; index < ready.length; index++) {
     const node = ready[index];
     if (node.kind === "code") {
-      if ((reviewCounts.get(node.id) ?? 0) < 2) invalid(`code node ${node.id} needs at least two reviews.`);
+      if (node.reviews === "none") {
+        if ((reviewCounts.get(node.id) ?? 0) > 0) invalid(`code node ${node.id} declares no reviews, so it cannot carry review nodes.`);
+      } else if ((reviewCounts.get(node.id) ?? 0) < 2) invalid(`code node ${node.id} needs at least two reviews.`);
       if ((node.base !== undefined && !commits.has(node.base)) || node.combine?.some(id => !commits.has(id))) {
         invalid(`code node ${node.id} must use commit-producing nodes for base and combine.`);
       }

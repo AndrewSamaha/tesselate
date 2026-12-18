@@ -1822,7 +1822,12 @@ function graphReviews(record: RunRecord, lane: TaskLane): ReviewNode[] {
 }
 function reviewerCount(record: RunRecord, lane: TaskLane): number {
   if (record.review_quorum_override !== undefined) return record.review_quorum_override;
-  return lane.node_id ? graphReviews(record, lane).length : record.workflow?.reviewers_per_candidate ?? 2;
+  if (lane.node_id) {
+    const node = record.graph?.graph.nodes.find(candidate => candidate.id === lane.node_id);
+    if (node?.kind === "code" && node.reviews === "none") return 0;
+    return graphReviews(record, lane).length;
+  }
+  return record.workflow?.reviewers_per_candidate ?? 2;
 }
 async function checkConventionalCommits(repository: string, base: string, head: string, lane: TaskLane, ui: UIOps): Promise<void> {
   const commits = (await git(repository, "rev-list", "--reverse", `${base}..${head}`)).split("\n").filter(Boolean);
@@ -2029,6 +2034,7 @@ function laneDiff(config: Config, record: RunRecord, lane: TaskLane): string {
 async function performReviews(config: Config, record: RunRecord, lane: TaskLane, ui: UIOps): Promise<Review[]> {
   const profiles = graphReviews(record, lane);
   const count = reviewerCount(record, lane);
+  if (count === 0) return [];
   const brief = implementationBrief(record.plan);
   const diff = laneDiff(config, record, lane);
   if (!existsSync(diff)) writeFileSync(diff, await git(record.repository, "diff", record.base, lane.last_head!), { mode: 0o600, flag: "wx" });
@@ -2533,15 +2539,19 @@ async function superviseLane(config: Config, record: RunRecord, lane: TaskLane,
     } else if (lane.phase === "review") {
       await registerRegressionPlans(config,record,lane);
       if (!lane.commit_refs?.length) throw new Error("Missing captured commit refs; cannot review.");
-      if (task.status === "submitted") {
+      const exemption = record.graph?.graph.nodes.find(node => node.kind === "code" && node.id === lane.node_id);
+      const noReviewers = exemption?.kind === "code" && exemption.reviews === "none";
+      if (task.status === "submitted" && !noReviewers) {
         const round = await mutate<RoundState>(config, record, "reviews.request", { task_id: lane.task_id, commit_refs: lane.commit_refs, previous_finding_ids: lane.previous_finding_ids }, laneKey(lane, `round:${lane.round}`));
         lane.round_id = round.id; save(record, config);
+      } else if (task.status === "submitted" && noReviewers) {
+        // No review round exists for an exempt node; completion is recorded below.
       } else if (task.status !== "in_review") throw new Error(`Unexpected review task status ${task.status}.`);
-      if (!lane.round_id) {
+      if (!lane.round_id && !noReviewers) {
         const existing = await listed<RoundState>(config, config.supervisor_credential_file, "reviews.rounds.list", { task_id: lane.task_id });
         lane.round_id = existing.find(r => r.round === lane.round)?.id;
       }
-      if (!lane.round_id) throw new Error("Review round missing after restart.");
+      if (!lane.round_id && !noReviewers) throw new Error("Review round missing after restart.");
       const reviews = await performReviews(config, record, lane, ui);
       checkHeartbeat();
       const ids = (await listed<ReviewState>(config, config.supervisor_credential_file, "reviews.list", { task_id: lane.task_id }))
@@ -2575,10 +2585,15 @@ async function superviseLane(config: Config, record: RunRecord, lane: TaskLane,
         lane.round++; lane.phase = "revision"; lane.commit_refs = undefined; lane.round_id = undefined;
       } else {
         const count = reviewerCount(record, lane);
-        if (reviews.length !== count || reviews.some(r => !r.passed || r.unverified?.length)) throw new Error(`${count} independent passes are required before integration.`);
-        if (record.spec.supervision?.enabled) await resolveCorrections(config,record,lane);
-        await mutate(config, record, "tasks.disposition", { task_id: lane.task_id, outcome: "completed",
-          reason: `${count} distinct non-author reviewers passed the captured commits.` }, laneKey(lane, `complete-task:${lane.round}`));
+        if (count === 0) {
+          await mutate(config, record, "tasks.disposition", { task_id: lane.task_id, outcome: "completed",
+            reason: "This node declares reviews: none; the graph author exempted it from independent review." }, laneKey(lane, `complete-task:${lane.round}`));
+        } else {
+          if (reviews.length !== count || reviews.some(r => !r.passed || r.unverified?.length)) throw new Error(`${count} independent passes are required before integration.`);
+          if (record.spec.supervision?.enabled) await resolveCorrections(config,record,lane);
+          await mutate(config, record, "tasks.disposition", { task_id: lane.task_id, outcome: "completed",
+            reason: `${count} distinct non-author reviewers passed the captured commits.` }, laneKey(lane, `complete-task:${lane.round}`));
+        }
         lane.phase = "integrating";
       }
     } else throw new Error(`Unexpected task phase ${lane.phase}.`);
@@ -2808,13 +2823,16 @@ The summary must be at most ${ADVISORY_SUMMARY_LIMIT} characters. Include the op
           if (lane.phase !== "integrating" || !lane.last_head) throw new Error(`${node.id} did not produce reviewed work.`);
           const reviews = (await listed<ReviewState>(config, config.supervisor_credential_file, "reviews.list",
             { task_id: lane.task_id })).filter(review => review.round_id === lane.round_id);
-          for (const [index, worker] of graphReviews(record, lane).entries()) {
+          const codeNode = record.graph?.graph.nodes.find(candidate => candidate.id === lane.node_id);
+          const exempt = codeNode?.kind === "code" && codeNode.reviews === "none";
+          if (!exempt) for (const [index, worker] of graphReviews(record, lane).entries()) {
             const review = reviews.find(result => result.reviewer === lane.reviewer_actor_ids[index]);
             if (!review?.passed) throw new Error(`Missing independent pass for ${worker.id}.`);
             state.results[worker.id] = { summary: review.summary };
           }
           state.results[node.id] = { commit: lane.last_head, diff: laneDiff(config, record, lane),
-            summary: `${node.role} submitted ${lane.last_head}; independent reviews passed.` };
+            summary: exempt ? `${node.role} submitted ${lane.last_head}; reviewers were exempted for this node by explicit graph policy.`
+              : `${node.role} submitted ${lane.last_head}; independent reviews passed.` };
         }
         save(record, config);
       }));
@@ -3588,7 +3606,7 @@ function checkGraphReviewPolicy(graph: WorkflowGraph, minimum: number): void {
   if (!Number.isSafeInteger(minimum) || minimum < 1) throw new Error("Coordinator did not provide the project review minimum.");
   const counts = new Map<string, number>();
   for (const node of graph.nodes) if (node.kind === "review") counts.set(node.subject, (counts.get(node.subject) ?? 0) + 1);
-  for (const node of graph.nodes) if (node.kind === "code" && (counts.get(node.id) ?? 0) < minimum) {
+  for (const node of graph.nodes) if (node.kind === "code" && node.reviews !== "none" && (counts.get(node.id) ?? 0) < minimum) {
     throw new Error(`Project policy requires ${minimum} independent reviewers for ${node.id}. Add reviewers before running this workflow.`);
   }
 }
