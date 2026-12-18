@@ -2511,7 +2511,9 @@ async function superviseLane(config: Config, record: RunRecord, lane: TaskLane,
         await mutate(config, record, "reviews.disposition", { task_id: lane.task_id,
           dispositions: ids.map(id => ({ finding_id: id, disposition: record.spec.supervision?.enabled ? "correction_required" : "fixed", reason: "Requires a new commit and independent review round." })) }, laneKey(lane, `disposition:${lane.round}`));
         faultInjector?.("after-finding-disposition");
-        lane.previous_finding_ids.push(...ids);
+        // An unresolved finding keeps its ID into the next round, so accumulated history
+        // repeats IDs; the controller requires the request list to be unique.
+        lane.previous_finding_ids = [...new Set([...lane.previous_finding_ids, ...ids])];
         if (limits && (lane.round >= limits.max_review_rounds || (task.attempts ?? 0) > limits.max_task_retries)) {
           if (!await repairOrContinue("Review round or coding retry budget exhausted with unresolved findings.")) return;
           lane.round++;
