@@ -2085,6 +2085,41 @@ fn recovery_timeout_defaults_do_not_guess_invalid_or_legacy_configuration() {
 }
 
 #[test]
+fn a_graph_only_amendment_is_not_budget_blocked_but_a_content_change_is() {
+    let f = Fixture::new();
+    f.initialize(Phase::Implementation);
+    let run: Run = f.db.load(EntityKind::Run, &f.run.0.to_string()).unwrap().unwrap().0;
+    f.command(Command::RecordProjection { record: json!({"version":1,"run_id":f.run,"project_id":run.project_id,"phase":"coding","workers":{}}) });
+    // Spend the task budget so the guard has something to block on.
+    let mut spent = f.state();
+    let current = spent.current().content.clone();
+    let task = Task {
+        id: TaskId::new(), run_id: f.run, title: "work".into(), goal: "goal".into(),
+        status: TaskStatus::RevisionRequired, owner: Some(f.ctx.actor_id()), progress: None,
+        attempts: run.limits.max_task_retries + 1, submitted_commits: vec![], result: None,
+    };
+    f.db.commit_mutation(MutationInput {
+        context: &f.ctx, operation: "task.seed", idempotency_key: &IdempotencyKey("seed-spent".into()),
+        request: &(), preconditions: vec![], result: &task,
+        changes: vec![StateChange::insert(EntityKind::Task, task.id.0.to_string(),
+            EntityScope { project_id: Some(run.project_id.0.to_string()), run_id: Some(f.run.0.to_string()), ..Default::default() }, &task).unwrap()],
+        event: NewEvent::from_context(&f.ctx, "test", EventScope { project_id: Some(run.project_id), run_id: Some(f.run), task_id: Some(task.id) }, "task.seeded", json!({})),
+    }).unwrap();
+    recovery_store(&f, EntityKind::Supervision, f.run.0.to_string(), json!(spent));
+
+    let context = json!({"graph": {"format": 1, "nodes": []}, "results": {}, "base": "b", "branch": "x"});
+    let same = Command::Preview { id: Uuid::new_v4(), specification: current.clone(), classification: Amendment::Engineering, adoption: false, context: context.clone() };
+    let outcome = f.command_as(&f.driver, same);
+    assert!(outcome.is_ok(), "an unchanged specification must not be budget-blocked: {:?}", outcome.err());
+
+    let mut changed = current;
+    changed.constraints = "A new constraint the person required".into();
+    let different = Command::Preview { id: Uuid::new_v4(), specification: changed, classification: Amendment::Engineering, adoption: false, context };
+    let error = f.command_as(&f.driver, different).unwrap_err().to_string();
+    assert!(error.contains("budget-blocked"), "a content change must still be blocked: {error}");
+}
+
+#[test]
 fn the_driver_can_set_run_policy_after_the_run_has_started() {
     let f = Fixture::new();
     f.initialize(Phase::Implementation);

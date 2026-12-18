@@ -1255,6 +1255,27 @@ export function withSupervisionTerms(specification: Record<string, unknown>, rec
   return { ...specification, supervision: { ...terms, enabled: true } };
 }
 
+// The preview authorizes a specification and graph, not the advisory prose behind
+// them. Summaries are bounded so a completed node's analysis cannot push the
+// authorization context over its ceiling; the full results stay in the run record.
+export function previewResults(results: Record<string, unknown>): Record<string, unknown> {
+  const bounded: Record<string, unknown> = {};
+  for (const [id, value] of Object.entries(results ?? {})) {
+    const entry = value as Record<string, unknown>;
+    const summary = typeof entry.summary === "string" ? entry.summary : undefined;
+    bounded[id] = { ...entry, ...(summary === undefined ? {} : { summary: summary.slice(0, 512) }) };
+  }
+  return bounded;
+}
+
+// An append-only batch leaves every prior node untouched, so the caller already knows
+// the original and the preview does not need to repeat it.
+export function appendOnly(graph: unknown, original: { nodes?: unknown[] }): boolean {
+  const nodes = (graph as { nodes?: unknown[] }).nodes ?? [];
+  const prior = original.nodes ?? [];
+  return nodes.length > prior.length && prior.every((node, index) => canonical(node) === canonical(nodes[index]));
+}
+
 // The preview context shipped the graph twice whenever a batch left it unchanged,
 // which is most amendments. Ship the original only when it actually differs.
 export function sameGraph(left: unknown, right: unknown): boolean {
@@ -1377,7 +1398,9 @@ export async function specificationChange(config: Config, record: RunRecord, req
     const graph = request.batch === undefined ? record.graph.graph : appendGraph(record.graph, JSON.stringify(request.batch));
     const state = await supervisionCommand(config, record, {kind:"preview", id, specification,
       classification:request.classification ?? "product", adoption,
-      context:{graph, ...(sameGraph(graph, record.graph.graph) ? {} : {original_graph:record.graph.graph}), results:record.graph.results, base:record.base, branch:record.branch,
+      // A batch that only appends nodes leaves every prior node unchanged, so the caller
+      // already knows the original; the context copies it only when earlier nodes differ.
+      context:{graph, ...(appendOnly(graph, record.graph.graph) ? {} : {original_graph:record.graph.graph}), results:previewResults(record.graph.results), base:record.base, branch:record.branch,
         legacy_choice_owners:record.graph.graph.nodes.filter(n => n.kind === "choose").map(n => ({id:n.id, owner:n.owner})),
         reconciliation:"Preserve all commits and historical evidence; require a new budgeted coder attempt, independent reviews and validation for every affected task. No receipt is backdated."}}, `preview:${id}`, driverCredential(config));
     return {status:"needs-approval", preview:state.previews!.at(-1), choices:[{id:"approve",effect:"authorize_exact_preview"},{id:"decline",effect:"no_change"}],
@@ -3901,9 +3924,16 @@ export async function continueWorkflow(config: Config, record: RunRecord, ui: UI
     const project = await ensureRegisteredProject(config, record.repository);
     if (project.project_id !== record.project_id || project.repository_id !== record.repository_id) throw new Error("Run project identity changed.");
   }
+  if (change.batch !== undefined && record.pending_input) {
+    // A driver batch supersedes the exhausted-budget question: the graph changes
+    // instead of replaying the same node, so the answer is no longer meaningful.
+    record.pending_input = undefined;
+    save(record, config);
+  }
   if (change.batch !== undefined) {
-    if (change.decision !== undefined || change.reason !== undefined || state.waiting?.kind !== "batch") {
-      throw new Error("Append a batch only while the run is waiting for its next batch.");
+    const awaitingBatch = state.waiting?.kind === "batch" || Boolean(record.pending_input);
+    if (change.decision !== undefined || change.reason !== undefined || !awaitingBatch) {
+      throw new Error("Append a batch only while the run is waiting for its next batch or a required answer.");
     }
     state.graph = appendGraph(state, JSON.stringify(change.batch));
     state.waiting = undefined;

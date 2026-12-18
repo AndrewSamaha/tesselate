@@ -22,6 +22,7 @@ export const validationSteps = [
   ["bun", "omp/tests/review-scope-feedback.test.ts"],
   ["bun", "omp/tests/run-policy.test.ts"],
   ["bun", "omp/tests/review-exemption.test.ts"],
+  ["bun", "omp/tests/mid-run-batch.test.ts"],
   ["bun", "omp/tests/review-retry-safety.test.ts"],
   ["bun", "omp/tests/resume-checkpoints.test.ts"],
   ["bun", "omp/run-tests.ts"],

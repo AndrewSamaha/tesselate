@@ -272,10 +272,14 @@ pub(super) fn retained(
 /// A bare "too large" forces the operator to measure by hand. Report the limit,
 /// the total, each component's share, and which graph briefs dominate, so the
 /// person knows whether to shorten prose or change policy.
-fn preview_context_oversize(context: &Value) -> CoreResult<Option<String>> {
+fn preview_context_oversize(context: &Value, graph_only: bool) -> CoreResult<Option<String>> {
+    // Approving a graph change means reviewing node ids, roles and briefs; the
+    // evidence that produced earlier results is not part of that decision. A
+    // specification review keeps the tighter ceiling.
     const LIMIT: usize = 16 * 1024;
+    let limit = if graph_only { 48 * 1024 } else { LIMIT };
     let total = serde_json::to_vec(context).map_err(serialization)?.len();
-    if total <= LIMIT {
+    if total <= limit {
         return Ok(None);
     }
     let len = |value: &Value| serde_json::to_vec(value).map(|bytes| bytes.len()).unwrap_or(0);
@@ -314,8 +318,8 @@ fn preview_context_oversize(context: &Value) -> CoreResult<Option<String>> {
     let duplicated = context.get("graph").zip(context.get("original_graph"))
         .is_some_and(|(graph, original)| graph == original);
     Ok(Some(format!(
-        "preview context is {total} bytes, over the {LIMIT} limit by {}; no scope was truncated. Components: {}.          Largest node briefs: {}. {} Shorten the named briefs or reduce the graph; the context is regenerated from          the proposal, not hand-edited.",
-        total - LIMIT,
+        "preview context is {total} bytes, over the {limit} limit by {}; no scope was truncated. Components: {}.          Largest node briefs: {}. {} Shorten the named briefs or reduce the graph; the context is regenerated from          the proposal, not hand-edited.",
+        total - limit,
         shares.join(", "),
         if largest.is_empty() { "(none)".to_owned() } else { largest.join(", ") },
         if duplicated {
@@ -547,11 +551,22 @@ pub(super) fn apply(
                     ));
                 }
             }
-            if let Some(breakdown) = preview_context_oversize(context)? {
+            let graph_only = state
+                .revisions
+                .last()
+                .is_some_and(|current| current.content == *specification);
+            if let Some(breakdown) = preview_context_oversize(context, graph_only)? {
                 return Err(invalid(breakdown));
             }
             let retained = retained(db, run, state, guards)?;
             quiescent(&retained)?;
+            // A graph-only change alters which assignments run, not what is required, so
+            // it must not consume the guarantee that a specification amendment cannot
+            // grant itself fresh attempts. Only a content change is budget-checked.
+            let content_changed = state
+                .revisions
+                .last()
+                .is_none_or(|current| current.content != *specification);
             for value in retained["records"]["Task"].as_array().into_iter().flatten() {
                 let t = value.get("task").unwrap_or(value);
                 let task: Task = serde_json::from_value(t.clone()).map_err(serialization)?;
@@ -563,8 +578,9 @@ pub(super) fn apply(
                     .filter_map(|r| r["round"].as_u64())
                     .max()
                     .unwrap_or(0);
-                if task.attempts > run.limits.max_task_retries
-                    || spent >= run.limits.max_review_rounds as u64
+                if content_changed
+                    && (task.attempts > run.limits.max_task_retries
+                        || spent >= run.limits.max_review_rounds as u64)
                 {
                     return Err(invalid("adoption/amendment reconciliation is budget-blocked; no attempts, review rounds or run clock may be reset"));
                 }
