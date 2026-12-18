@@ -2398,6 +2398,41 @@ async function regressionProbe(config:Config,record:RunRecord,lane:TaskLane,head
     command:plan?.command ?? record.spec.validation_command,worktree:cwd,dirty:false,started_at:check.validation_started_at,finished_at:check.validation_finished_at,exit_code:exit,log:check.validation_log}},`probe:${id}`);
   return id;
 }
+// Ask the coder to restate its committed regression as the exact footer Tesselate
+// needs. The reply is text only; no new commit is required and the worktree is not
+// touched, so a coder that already did the work can comply cheaply.
+async function nudgeForRegressionFooter(config:Config,record:RunRecord,lane:TaskLane,
+    action:{id:string}, findingIds:string[]):Promise<RegressionPlan|undefined> {
+  const committed = await git(record.repository, "ls-tree", "-r", "--name-only", lane.last_head!, "--", ".tesselate-regressions").catch(() => "");
+  const files = committed.split("\n").map(line => line.trim())
+    .filter(line => /^\.tesselate-regressions\/[\w.-]+\.(?:cjs|mjs|js|ts)$/.test(line));
+  if (!files.length) return undefined;
+  const label = laneKey(lane, `regression-footer-${lane.round}`);
+  const prompt = `Your correction commit ${lane.last_head} includes regression tests but no TESSELATE_REGRESSION footer, so the controller cannot run them.\n`
+    + `Committed regression files:\n${files.join("\n")}\n\n`
+    + `Reply with ONLY the footer lines, one per file, in this exact shape and nothing else:\n`
+    + `TESSELATE_REGRESSION {"path":"<file from the list above>","command":"node <same file>"}\n\n`
+    + `Use the path exactly as listed. Do not create a commit, do not edit files, and do not include an action_id: the controller attributes the regression to the open correction itself.`;
+  const reply = await launch(record, config, label, "coder", lane.workspace_dir, lane.coder_credential_file,
+    "regression footer", prompt);
+  const lines = reply.split(/\r?\n/).filter(line => line.trim().startsWith("TESSELATE_REGRESSION "));
+  if (!lines.length) return undefined;
+  const summary = `${lane.coder_summary ?? ""}\n${lines.join("\n")}`;
+  const previous = lane.coder_summary;
+  lane.coder_summary = summary;
+  save(record, config);
+  try {
+    await registerRegressionPlans(config, record, lane);
+  } catch (error) {
+    lane.coder_summary = previous;
+    save(record, config);
+    throw error;
+  }
+  const refreshed = (await supervisionSnapshot(config, record))!;
+  return refreshed.regression_plans?.filter(plan => plan.action_id === action.id
+    && findingIds.every(id => plan.finding_ids.includes(id))).at(-1);
+}
+
 async function resolveCorrections(config:Config,record:RunRecord,lane:TaskLane,requireAll=true) {
   let state=(await supervisionSnapshot(config,record))!;
   const reviews=(await listed<ReviewState>(config,config.supervisor_credential_file,"reviews.list",{task_id:lane.task_id})).filter(r=>r.round_id===lane.round_id);
@@ -2418,7 +2453,21 @@ async function resolveCorrections(config:Config,record:RunRecord,lane:TaskLane,r
       state=await supervisionCommand(config,record,{kind:"resolve_findings",resolution:{action_id:action.id,finding_ids:[...alternative.request.finding_ids].sort(),candidate:alternative.request.candidate,evidence_ids:[alternative.request.id]}},`resolve-alternative:${alternative.request.id}`);
       continue;
     }
-    const plan=state.regression_plans?.filter(p=>p.action_id===action.id && findingIds.every(id=>p.finding_ids.includes(id))).at(-1);
+    let plan=state.regression_plans?.filter(p=>p.action_id===action.id && findingIds.every(id=>p.finding_ids.includes(id))).at(-1);
+    // A coder that committed a regression but omitted the footer is one message away
+    // from compliance: it has the file and the command, and only the machine-readable
+    // declaration is missing. Ask it before escalating to a human alternative.
+    if(!plan) {
+      try {
+        plan = await nudgeForRegressionFooter(config,record,lane,action,findingIds);
+      } catch (error) {
+        // A failed nudge must not mask the recorded alternative path below.
+        record.error = undefined;
+        save(record, config);
+        plan = undefined;
+      }
+      if(plan) state=(await supervisionSnapshot(config,record))!;
+    }
     const before=await regressionProbe(config,record,lane,action.candidate!.commit_id,"regression_before",findingIds,action.id,plan);
     const after=await regressionProbe(config,record,lane,lane.last_head!,"regression_after",findingIds,action.id,plan);
     const refreshed=(await supervisionSnapshot(config,record))!;
