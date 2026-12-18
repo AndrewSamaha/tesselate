@@ -460,6 +460,12 @@ fn terminal(record: &Value, run: &Run, probe_id: &str) -> CoreResult<(Value, Val
     Ok((e.clone(), receipt))
 }
 
+/// Read the terminal receipt a runner recorded, rejecting symlinks, oversized
+/// files and unreadable JSON. This is the only reader of attempt receipts.
+pub(super) fn receipt(path: &Path) -> CoreResult<Value> {
+    read_json(path)
+}
+
 pub(super) fn apply(
     db: &Database,
     ctx: &SessionContext,

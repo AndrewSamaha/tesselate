@@ -1563,6 +1563,21 @@ async function recordAttemptResult(config: Config, record: RunRecord, label: str
     { kind: "worker_attempt_finished", attempt_id: attempt.id, worker: label, ...attempt.result }, `${attempt.id}:${attempt.result.outcome}`);
 }
 
+// An open ledger entry is settled from its own evidence: a terminal receipt, or
+// the fact that no process was launched. The coordinator decides; the caller only
+// names the attempt.
+async function reconcileOpenAttempts(config: Config, record: RunRecord): Promise<void> {
+  if (!record.spec.supervision?.enabled) return;
+  const snapshot = await supervisionSnapshot(config, record);
+  const open = (snapshot?.attempts ?? []).filter(a => ["reserved", "running", "unknown"].includes(a.outcome));
+  const blocked: string[] = [];
+  for (const attempt of open) {
+    try { await supervisionCommand(config, record, { kind: "reconcile_attempt", attempt_id: attempt.id }, `reconcile:${attempt.id}`); }
+    catch (error) { blocked.push(`${attempt.label} (${attempt.role}): ${cleanError(error)}`); }
+  }
+  if (blocked.length) throw new Error(`Open attempts need attention before this run can continue:\n${blocked.join("\n")}`);
+}
+
 async function finishAttempt(config: Config, record: RunRecord, label: string, worker: Worker, result: AttemptResult): Promise<void> {
   if (worker.attempt) { worker.attempt.result = result; worker.attempt.finished_at ??= worker.attempt.transport_receipt?.finished_at ?? new Date().toISOString(); }
   save(record, config); // Replay the same observation on resume if the coordinator write fails.
@@ -1600,7 +1615,7 @@ async function launchWorker(record: RunRecord, config: Config, label: string, ro
         await finishAttempt(config,record,label,worker,worker.attempt.result);
     }
     await recordAttemptResult(config, record, label, worker);
-    if (worker.attempt?.result?.outcome === "interrupted" && !worker.attempt.retry_authorized) throw new Error("Worker was cancelled; preserve its checkout and resume with retry=true and a driver reason after reconciliation.");
+    if (worker.attempt?.result?.outcome === "interrupted" && !worker.attempt.retry_authorized) throw new Error("Worker was cancelled; preserve its checkout and resume the run, which reconciles the attempt before asking for retry=true with a driver reason.");
     if (worker.attempt?.result?.outcome === "timed_out" && !worker.attempt.retry_authorized) throw new Error(`${role} hard execution budget exhausted; assessment is incomplete, not a pass.`);
     if (worker.attempt?.result?.outcome === "timed_out" && worker.attempt.retry_authorized) {
       const archive=join(dirname(worker.log),`${label}.log.attempt-${worker.attempt.id}.timed-out`);
@@ -1609,7 +1624,7 @@ async function launchWorker(record: RunRecord, config: Config, label: string, ro
     }
     if (worker?.finished && !record.spec.supervision?.enabled) return workerResult(worker.log, record.harness);
     if (worker?.attempt?.result && worker.attempt.result.outcome !== "succeeded") {
-      if (worker.attempt.result.outcome === "unknown") throw new Error(`Worker ${label} has unknown exit/launch identity; reconcile without relaunching.`);
+      if (worker.attempt.result.outcome === "unknown") throw new Error(`Worker ${label} has unknown exit/launch identity; run resume to reconcile it from its receipt instead of relaunching.`);
       const failures = record.failed_worker_attempts ??= {};
       // Count the immutable attempt once; re-reading a failed record must not charge another retry.
       const ledger = record.spec.supervision?.enabled ? (await supervisionSnapshot(config, record))?.attempts ?? [] : [];
@@ -1666,7 +1681,7 @@ async function launchWorker(record: RunRecord, config: Config, label: string, ro
     // No log means a new intent never got as far as spawning. Once a log exists,
     // a missing PID is ambiguous and cannot safely be retried automatically.
     if (!worker.attempt || existsSync(worker.log)) {
-      throw new Error(`Worker ${label} has a persisted launch intent but no PID. Inspect ${worker.session_dir} and ${worker.log}; do not relaunch until its status is reconciled.`);
+      throw new Error(`Worker ${label} has a persisted launch intent but no PID. Run resume for this run: it settles the attempt from its receipt or closes a launch that never spawned. Inspect ${worker.session_dir} if it reports the launch as ambiguous.`);
     }
     if (record.spec.supervision?.enabled && (role === "coder" || role === "reviewer")) {
       prompt += await assignmentManifest(config, record, worker, label, role);
@@ -1753,7 +1768,7 @@ async function launchWorker(record: RunRecord, config: Config, label: string, ro
     try { receipt = JSON.parse(readFileSync(worker.attempt.receipt, "utf8")); }
     catch {
       await finishAttempt(config, record, label, worker, {outcome:"unknown"});
-      throw new Error(`Worker ${label} has no verified terminal exit receipt; preserve its output and reconcile, do not relaunch.`);
+      throw new Error(`Worker ${label} has no verified terminal exit receipt; preserve its output and run resume to reconcile the attempt, do not relaunch.`);
     }
     if (receipt.id !== worker.attempt.id || receipt.log_hash !== createHash("sha256").update(readFileSync(worker.log)).digest("hex")) throw new Error("Worker terminal receipt identity/content mismatch.");
     faultInjector?.(`after-terminal-receipt:${role}`);
@@ -3590,6 +3605,7 @@ export async function resumeRecord(config: Config, record: RunRecord, ui: UIOps,
   if (record.phase === "done") { writeCompletion(config, record); return record; }
   const validationStates=[record,...Object.values(record.graph?.lanes ?? {}),...(record.comparison?.lanes ?? [])];
   for (const state of [...validationStates,...Object.values(record.probes ?? {})]) await reconcileValidation(record,config,state);
+  await reconcileOpenAttempts(config, record);
   const failedValidation = [record, ...Object.values(record.graph?.lanes ?? {}), ...(record.comparison?.lanes ?? [])]
     .some(state => Boolean(state.validation_log && !state.validation_passed && state.validation_execution?.outcome!=="succeeded"));
   const cancelled = Object.values(record.workers).filter(w => w.attempt?.result?.outcome === "interrupted" && !w.attempt.retry_authorized);

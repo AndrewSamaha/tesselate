@@ -1,5 +1,6 @@
 //! Controller-owned previews and execution ledger. Files and PIDs are observations only.
 use super::*;
+use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Preview {
@@ -844,6 +845,96 @@ pub(super) fn apply(
                 }
             }
         }
+        Command::ReconcileAttempt { attempt_id } => {
+            let a = state
+                .attempts
+                .iter()
+                .find(|a| a.id == *attempt_id)
+                .ok_or(CoreError::NotFound)?;
+            if !matches!(
+                a.outcome,
+                AttemptOutcome::Reserved | AttemptOutcome::Running | AttemptOutcome::Unknown
+            ) {
+                return Ok(());
+            }
+            let launched = state
+                .deliveries
+                .iter()
+                .any(|d| d.attempt_id == *attempt_id && d.has_launch_evidence());
+            let recorded = a
+                .receipt
+                .as_deref()
+                .map(Path::new)
+                .map(driver::receipt)
+                .transpose()?;
+            // A verified terminal receipt settles the attempt even before its deadline:
+            // a process that recorded its own exit is not still running. Without a
+            // receipt, only an attempt that never launched can be closed early; a
+            // launched attempt stays open until its deadline because it may still run.
+            let (outcome, reason) = match recorded {
+                Some(receipt) => {
+                    if receipt["id"] != json!(a.id) || receipt["launched"] != json!(true) {
+                        return Err(invalid(
+                            "retained receipt does not describe this launch; preserve it for inspection",
+                        ));
+                    }
+                    let finished_at = chrono::DateTime::parse_from_rfc3339(
+                        receipt["finished_at"]
+                            .as_str()
+                            .ok_or_else(|| invalid("retained receipt has no finish time"))?,
+                    )
+                    .map_err(|_| invalid("invalid retained receipt finish time"))?
+                    .with_timezone(&Utc);
+                    if finished_at < a.started_at || finished_at > Utc::now() + chrono::Duration::seconds(5) {
+                        return Err(invalid("retained receipt finish time is outside the attempt"));
+                    }
+                    let outcome = if receipt["cancelled"] == json!(true)
+                        || receipt["timed_out"] == json!(true)
+                    {
+                        AttemptOutcome::Interrupted
+                    } else if receipt["error"].is_null() && receipt["code"] == json!(0) {
+                        AttemptOutcome::Succeeded
+                    } else {
+                        AttemptOutcome::Failed
+                    };
+                    if outcome == AttemptOutcome::Succeeded && finished_at > a.deadline_at {
+                        return Err(invalid("a success cannot complete after its deadline"));
+                    }
+                    let log = receipt["log_hash"].as_str().unwrap_or("no-log-hash");
+                    (
+                        outcome,
+                        format!(
+                            "reconciled {}:{}:{log} finished_at {finished_at}",
+                            serde_json::to_string(&outcome).map_err(serialization)?.trim_matches('"'),
+                            receipt["code"]
+                                .as_i64()
+                                .map_or_else(|| "no-exit-code".into(), |c| c.to_string()),
+                        ),
+                    )
+                }
+                None if a.receipt.is_none() && !launched => (
+                    AttemptOutcome::Failed,
+                    format!("reconciled: no process was launched; reservation from {} closed", a.started_at),
+                ),
+                None if a.deadline_at > Utc::now() => {
+                    return Err(invalid(
+                        "reconciliation-blocked: a launch with no terminal receipt may still be running before its deadline",
+                    ))
+                }
+                None => (
+                    AttemptOutcome::Interrupted,
+                    format!("reconciled: no terminal receipt by the {} deadline", a.deadline_at),
+                ),
+            };
+            bounded(&reason, 2000, "attempt receipt")?;
+            let a = state
+                .attempts
+                .iter_mut()
+                .find(|a| a.id == *attempt_id)
+                .expect("attempt checked above");
+            a.outcome = outcome;
+            a.receipt = Some(reason);
+        }
         Command::BindPrompt {
             attempt_id,
             manifest_hash,
@@ -913,6 +1004,18 @@ pub(super) fn apply(
                     p.launch_log_hash = Some(log_hash.clone());
                 }
                 _ => unreachable!(),
+            }
+            if matches!(command, Command::ObserveLaunch { .. }) {
+                let attempt = state
+                    .attempts
+                    .iter_mut()
+                    .find(|a| a.id == *attempt_id)
+                    .expect("attempt checked above");
+                match attempt.outcome {
+                    AttemptOutcome::Reserved => attempt.outcome = AttemptOutcome::Running,
+                    AttemptOutcome::Running => {}
+                    _ => return Err(invalid("launch evidence cannot reopen a terminal attempt")),
+                }
             }
         }
         Command::Startup {

@@ -788,6 +788,340 @@ fn two_hour_attempt_boundary_accepts_exact_budget_and_rejects_setup_extension() 
 }
 
 #[test]
+fn launch_evidence_moves_a_reservation_to_running() {
+    let f = Fixture::new();
+    f.initialize(Phase::Implementation);
+    let now = Utc::now();
+    let attempt = ExecutionAttempt {
+        id: Uuid::new_v4(),
+        label: "default-worker".into(),
+        role: "coder".into(),
+        task_id: None,
+        recovery: None,
+        started_at: now,
+        deadline_at: now + chrono::Duration::minutes(30),
+        outcome: AttemptOutcome::Reserved,
+        receipt: None,
+        retry_authorized: None,
+    };
+    f.command(Command::ReserveAttempt {
+        attempt: attempt.clone(),
+    });
+    let task = f.task();
+    let checkpoint = f.checkpoint(Action::Continue {});
+    f.command(Command::Apply {
+        checkpoint_id: checkpoint.id,
+    });
+    f.command(Command::Deliver {
+        stock: true,
+        attempt_id: attempt.id,
+        task_id: task,
+        actor: f.ctx.actor_id(),
+        candidate: None,
+    });
+    let prompt = digest(&"prompt").unwrap();
+    let manifest = f.state().deliveries[0].manifest_hash.clone();
+    f.command(Command::BindPrompt {
+        attempt_id: attempt.id,
+        manifest_hash: manifest.clone(),
+        prompt_hash: prompt.clone(),
+    });
+    assert_eq!(f.state().attempts[0].outcome, AttemptOutcome::Reserved);
+    f.command(Command::ObserveLaunch {
+        attempt_id: attempt.id,
+        manifest_hash: manifest,
+        prompt_hash: prompt.clone(),
+        log_hash: digest(&"log").unwrap(),
+    });
+    assert_eq!(f.state().attempts[0].outcome, AttemptOutcome::Running);
+    f.command(Command::FinishAttempt {
+        attempt_id: attempt.id,
+        outcome: AttemptOutcome::Succeeded,
+        receipt: "terminal".into(),
+        finished_at: Utc::now(),
+    });
+    assert!(f
+        .command_as(
+            &f.ctx,
+            Command::ObserveLaunch {
+                attempt_id: attempt.id,
+                manifest_hash: f.state().deliveries[0].manifest_hash.clone(),
+                prompt_hash: prompt,
+                log_hash: digest(&"log").unwrap(),
+            },
+        )
+        .is_err());
+}
+
+#[test]
+fn a_rejected_attempt_intake_leaves_nothing_behind() {
+    let f = Fixture::new();
+    f.initialize(Phase::Implementation);
+    let now = Utc::now();
+    let invalid = ExecutionAttempt {
+        id: Uuid::new_v4(),
+        label: "default-worker".into(),
+        role: "coder".into(),
+        task_id: None,
+        recovery: None,
+        started_at: now,
+        deadline_at: now - chrono::Duration::seconds(1),
+        outcome: AttemptOutcome::Reserved,
+        receipt: None,
+        retry_authorized: None,
+    };
+    let version = f.state().version;
+    assert!(f
+        .command_as(&f.ctx, Command::ReserveAttempt { attempt: invalid })
+        .is_err());
+    assert!(f.state().attempts.is_empty());
+    assert_eq!(f.state().version, version);
+    // The corrected request is not blocked by the rejected one.
+    let valid = ExecutionAttempt {
+        id: Uuid::new_v4(),
+        label: "default-worker".into(),
+        role: "coder".into(),
+        task_id: None,
+        recovery: None,
+        started_at: now,
+        deadline_at: now + chrono::Duration::minutes(30),
+        outcome: AttemptOutcome::Reserved,
+        receipt: None,
+        retry_authorized: None,
+    };
+    f.command(Command::ReserveAttempt { attempt: valid });
+    assert_eq!(f.state().attempts.len(), 1);
+}
+
+#[test]
+fn reconcile_closes_a_pre_launch_reservation_without_a_receipt() {
+    let f = Fixture::new();
+    f.initialize(Phase::Implementation);
+    let now = Utc::now();
+    let attempt = ExecutionAttempt {
+        id: Uuid::new_v4(),
+        label: "default-worker".into(),
+        role: "coder".into(),
+        task_id: None,
+        recovery: None,
+        started_at: now,
+        deadline_at: now + chrono::Duration::minutes(30),
+        outcome: AttemptOutcome::Reserved,
+        receipt: None,
+        retry_authorized: None,
+    };
+    f.command(Command::ReserveAttempt {
+        attempt: attempt.clone(),
+    });
+    let state = f.command(Command::ReconcileAttempt {
+        attempt_id: attempt.id,
+    });
+    let settled = &state.attempts[0];
+    assert_eq!(settled.outcome, AttemptOutcome::Failed);
+    assert!(settled
+        .receipt
+        .as_deref()
+        .is_some_and(|r| r.contains("no process was launched")));
+    // Closed once; replaying the reconciliation is a no-op.
+    assert_eq!(
+        f.command(Command::ReconcileAttempt {
+            attempt_id: attempt.id
+        })
+        .attempts,
+        state.attempts
+    );
+}
+
+#[test]
+fn reconcile_refuses_an_unreceipted_launch_before_its_deadline() {
+    let f = Fixture::new();
+    f.initialize(Phase::Implementation);
+    let now = Utc::now();
+    let attempt = ExecutionAttempt {
+        id: Uuid::new_v4(),
+        label: "default-worker".into(),
+        role: "coder".into(),
+        task_id: None,
+        recovery: None,
+        started_at: now,
+        deadline_at: now + chrono::Duration::minutes(30),
+        outcome: AttemptOutcome::Reserved,
+        receipt: None,
+        retry_authorized: None,
+    };
+    f.command(Command::ReserveAttempt {
+        attempt: attempt.clone(),
+    });
+    let task = f.task();
+    let checkpoint = f.checkpoint(Action::Continue {});
+    f.command(Command::Apply {
+        checkpoint_id: checkpoint.id,
+    });
+    f.command(Command::Deliver {
+        stock: true,
+        attempt_id: attempt.id,
+        task_id: task,
+        actor: f.ctx.actor_id(),
+        candidate: None,
+    });
+    let manifest = f.state().deliveries[0].manifest_hash.clone();
+    let prompt = digest(&"prompt").unwrap();
+    f.command(Command::BindPrompt {
+        attempt_id: attempt.id,
+        manifest_hash: manifest.clone(),
+        prompt_hash: prompt.clone(),
+    });
+    f.command(Command::ObserveLaunch {
+        attempt_id: attempt.id,
+        manifest_hash: manifest,
+        prompt_hash: prompt,
+        log_hash: digest(&"log").unwrap(),
+    });
+    // Ambiguity is narrow: a launched attempt without a receipt is not closed early.
+    let error = f
+        .command_as(
+            &f.ctx,
+            Command::ReconcileAttempt {
+                attempt_id: attempt.id,
+            },
+        )
+        .unwrap_err();
+    assert!(
+        format!("{error}").contains("no terminal receipt"),
+        "{error}"
+    );
+    assert_eq!(f.state().attempts[0].outcome, AttemptOutcome::Running);
+}
+
+#[test]
+fn reconcile_consumes_a_verified_terminal_receipt() {
+    let f = Fixture::new();
+    f.initialize(Phase::Implementation);
+    let now = Utc::now() - chrono::Duration::minutes(5);
+    let attempt = ExecutionAttempt {
+        id: Uuid::new_v4(),
+        label: "default-worker".into(),
+        role: "coder".into(),
+        task_id: None,
+        recovery: None,
+        started_at: now,
+        deadline_at: now + chrono::Duration::minutes(30),
+        outcome: AttemptOutcome::Reserved,
+        receipt: None,
+        retry_authorized: None,
+    };
+    f.command(Command::ReserveAttempt {
+        attempt: attempt.clone(),
+    });
+    let task = f.task();
+    let checkpoint = f.checkpoint(Action::Continue {});
+    f.command(Command::Apply {
+        checkpoint_id: checkpoint.id,
+    });
+    f.command(Command::Deliver {
+        stock: true,
+        attempt_id: attempt.id,
+        task_id: task,
+        actor: f.ctx.actor_id(),
+        candidate: None,
+    });
+    let manifest = f.state().deliveries[0].manifest_hash.clone();
+    let prompt = digest(&"prompt").unwrap();
+    f.command(Command::BindPrompt {
+        attempt_id: attempt.id,
+        manifest_hash: manifest.clone(),
+        prompt_hash: prompt.clone(),
+    });
+    f.command(Command::ObserveLaunch {
+        attempt_id: attempt.id,
+        manifest_hash: manifest,
+        prompt_hash: prompt,
+        log_hash: digest(&"log").unwrap(),
+    });
+    let path = std::env::temp_dir().join(format!("tesselate-receipt-{}.json", Uuid::new_v4()));
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&json!({
+            "id": attempt.id, "launched": true, "finished_at": (now + chrono::Duration::minutes(4)).to_rfc3339(),
+            "code": 0, "signal": null, "timed_out": false, "cancelled": false, "error": null,
+            "log_hash": digest(&"log").unwrap(),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut with_receipt = f.state();
+    with_receipt.attempts[0].receipt = Some(path.display().to_string());
+    recovery_store(
+        &f,
+        EntityKind::Supervision,
+        f.run.0.to_string(),
+        json!(with_receipt),
+    );
+    let state = f.command(Command::ReconcileAttempt {
+        attempt_id: attempt.id,
+    });
+    assert_eq!(state.attempts[0].outcome, AttemptOutcome::Succeeded);
+    assert!(state.attempts[0]
+        .receipt
+        .as_deref()
+        .is_some_and(|r| r.starts_with("reconciled succeeded:0:")));
+    std::fs::remove_file(path).ok();
+}
+
+#[test]
+fn reconcile_refuses_a_receipt_for_another_attempt() {
+    let f = Fixture::new();
+    f.initialize(Phase::Implementation);
+    let now = Utc::now() - chrono::Duration::minutes(5);
+    let attempt = ExecutionAttempt {
+        id: Uuid::new_v4(),
+        label: "default-worker".into(),
+        role: "coder".into(),
+        task_id: None,
+        recovery: None,
+        started_at: now,
+        deadline_at: now + chrono::Duration::minutes(30),
+        outcome: AttemptOutcome::Reserved,
+        receipt: None,
+        retry_authorized: None,
+    };
+    f.command(Command::ReserveAttempt {
+        attempt: attempt.clone(),
+    });
+    let path = std::env::temp_dir().join(format!("tesselate-receipt-{}.json", Uuid::new_v4()));
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&json!({
+            "id": Uuid::new_v4(), "launched": true, "finished_at": Utc::now().to_rfc3339(),
+            "code": 0, "signal": null, "timed_out": false, "cancelled": false, "error": null,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut state = f.state();
+    state.attempts[0].receipt = Some(path.display().to_string());
+    recovery_store(
+        &f,
+        EntityKind::Supervision,
+        f.run.0.to_string(),
+        json!(state),
+    );
+    let error = f
+        .command_as(
+            &f.ctx,
+            Command::ReconcileAttempt {
+                attempt_id: attempt.id,
+            },
+        )
+        .unwrap_err();
+    assert!(
+        format!("{error}").contains("does not describe this launch"),
+        "{error}"
+    );
+    std::fs::remove_file(path).ok();
+}
+
+#[test]
 fn absolute_deadlines_capacity_and_terminal_timeout_survive_replay() {
     let f = Fixture::new();
     f.initialize(Phase::Implementation);

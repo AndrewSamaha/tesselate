@@ -313,6 +313,16 @@ new implementation run and not permission to fabricate a pass.
   after controller death. Its private terminal receipt pins attempt and log hash.
   Graceful zero-exit output after timeout remains timed out. Recovery does not
   signal an unverifiable PID or infer a successful exit from a final log.
+- Attempt lifecycle is `reserved → running → terminal`, and each step needs
+  evidence. A reservation is validated before it is stored, so a rejected intake
+  leaves no attempt behind. Observed launch evidence moves a reservation to
+  running; only that observation does, so a bound prompt alone is not a launch.
+  `reconcile_attempt` settles an open attempt from its own evidence: a verified
+  terminal receipt decides the outcome even before the deadline, a reservation
+  that never launched and holds no receipt is closed as pre-launch, and a launched
+  attempt without a receipt stays open until its deadline. Only that last case is
+  ambiguous, and it is the only one `resume` reports as needing a person. `resume`
+  reconciles every open attempt before it decides whether to ask for a retry.
 - Duplicate groups retain original finding/reviewer attribution. Correction
   briefs are reconstructed from durable current actions, not all historical
   findings. Resolution requires a later candidate and the project's required number of

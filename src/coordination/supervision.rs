@@ -490,6 +490,9 @@ pub enum Command {
         #[serde(default = "Utc::now")]
         finished_at: DateTime<Utc>,
     },
+    ReconcileAttempt {
+        attempt_id: Uuid,
+    },
     ControlReceipt {
         instruction_id: Uuid,
         attempt_id: Uuid,
@@ -1212,6 +1215,7 @@ pub fn execute(
         | Command::ApplyPreview { .. }
         | Command::ReserveAttempt { .. }
         | Command::FinishAttempt { .. }
+        | Command::ReconcileAttempt { .. }
         | Command::Startup { .. }
         | Command::BindPrompt { .. }
         | Command::ObserveLaunch { .. } => {
@@ -1767,7 +1771,7 @@ pub fn execute(
             require_task(db, run.id, *task_id)?;
             if !state.attempts.iter().any(|a| {
                 a.id == *attempt_id
-                    && a.outcome == AttemptOutcome::Reserved
+                    && matches!(a.outcome, AttemptOutcome::Reserved | AttemptOutcome::Running)
                     && a.deadline_at > Utc::now()
             }) {
                 return Err(invalid(
@@ -1981,6 +1985,7 @@ pub fn execute(
         Command::Queue { .. } => Some("instruction-queued"),
         Command::Evidence { .. } => Some("check-recorded"),
         Command::FinishAttempt { .. } => Some("attempt-finished"),
+        Command::ReconcileAttempt { .. } => Some("attempt-reconciled"),
         Command::Propose { proposal } if matches!(proposal.decision, Action::Escalate { .. }) => {
             Some("needs-human")
         }
