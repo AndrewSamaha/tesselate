@@ -20,6 +20,7 @@ export type Spec = { goal: string; acceptance_criteria: string; constraints: str
   accept_provisioning?: boolean; publish_branch?: string; independent_work?:boolean; predecessor_run_id?:string; supervision?: { enabled: true; phase?: "planning" | "implementation"; max_checkpoint_seconds?: number; max_review_seconds?: number; max_worker_seconds?: number; review_soft_seconds?:number; retrieval_limits?:{max_count:number;max_bytes:number;max_seconds:number} } };
 type Workflow = { candidates: 1 | 2; reviewers_per_candidate: number; comparison_reviewers?: 1; winner_approval?: "human" };
 type AttemptResult = { outcome: "interrupted" | "timed_out" | "unknown" | "succeeded" | "invalid_output" | "exit_failure" | "launch_failure" | "no_final_result"; exit_code?: number; failure_code?: "usage_limit_reached" };
+type AttemptSettlement = { label: string; outcome: string; receipt?: string | null };
 type WorkerAttempt = { prompt_hash?: string; retry_authorized?: boolean; prompt_path?: string; id: string; model?: string; result?: AttemptResult; manifest_hash?: string; acknowledged?: boolean; finished_at?:string; deadline_at?: string; receipt?: string; transport_receipt?:RunnerReceipt };
 type Worker = { capacity_wait_ms?: number; role: "planner" | "UX designer" | "plan selector" | "design reconciler" | "coder" | "reviewer" | "comparison reviewer" | "advisory" | "decision" | "supervisor"; job_role?: string; cwd: string; credential_file?: string; log: string; session_dir: string; pid?: number; finished?: boolean; assignment?: string; started_at?: string; session_id?: string; attempt?: WorkerAttempt };
 type Heartbeat = { version: 1; run_id: string; agent: string; role: string; assignment: string; status: string; state: "working" | "waiting" | "finished" | "failed" | "stopped"; pid?: number; started_at: string; updated_at: string; working: boolean; error?: string };
@@ -1566,16 +1567,22 @@ async function recordAttemptResult(config: Config, record: RunRecord, label: str
 // An open ledger entry is settled from its own evidence: a terminal receipt, or
 // the fact that no process was launched. The coordinator decides; the caller only
 // names the attempt.
-async function reconcileOpenAttempts(config: Config, record: RunRecord): Promise<void> {
-  if (!record.spec.supervision?.enabled) return;
+async function reconcileOpenAttempts(config: Config, record: RunRecord): Promise<AttemptSettlement[]> {
+  if (!record.spec.supervision?.enabled) return [];
   const snapshot = await supervisionSnapshot(config, record);
   const open = (snapshot?.attempts ?? []).filter(a => ["reserved", "running", "unknown"].includes(a.outcome));
   const blocked: string[] = [];
+  const settled: AttemptSettlement[] = [];
   for (const attempt of open) {
-    try { await supervisionCommand(config, record, { kind: "reconcile_attempt", attempt_id: attempt.id }, `reconcile:${attempt.id}`); }
+    try {
+      const state = await supervisionCommand(config, record, { kind: "reconcile_attempt", attempt_id: attempt.id }, `reconcile:${attempt.id}`);
+      const recorded = state.attempts.find(a => a.id === attempt.id);
+      if (recorded) settled.push({ label: attempt.label, outcome: recorded.outcome, receipt: recorded.receipt });
+    }
     catch (error) { blocked.push(`${attempt.label} (${attempt.role}): ${cleanError(error)}`); }
   }
   if (blocked.length) throw new Error(`Open attempts need attention before this run can continue:\n${blocked.join("\n")}`);
+  return settled;
 }
 
 async function finishAttempt(config: Config, record: RunRecord, label: string, worker: Worker, result: AttemptResult): Promise<void> {
@@ -3605,7 +3612,16 @@ export async function resumeRecord(config: Config, record: RunRecord, ui: UIOps,
   if (record.phase === "done") { writeCompletion(config, record); return record; }
   const validationStates=[record,...Object.values(record.graph?.lanes ?? {}),...(record.comparison?.lanes ?? [])];
   for (const state of [...validationStates,...Object.values(record.probes ?? {})]) await reconcileValidation(record,config,state);
-  await reconcileOpenAttempts(config, record);
+  const settled = await reconcileOpenAttempts(config, record);
+  // A reservation that never launched failed without producing work or a claim.
+  // Reconciliation just closed it from evidence, so it is not a reason to ask a
+  // person for a retry decision; the same assignment can start again.
+  const prelaunch = settled.filter(a => a.outcome === "failed" && a.receipt?.includes("no process was launched"));
+  if (prelaunch.length && record.error) {
+    delete record.workers[prelaunch[0].label];
+    record.error = undefined;
+    save(record, config);
+  }
   const failedValidation = [record, ...Object.values(record.graph?.lanes ?? {}), ...(record.comparison?.lanes ?? [])]
     .some(state => Boolean(state.validation_log && !state.validation_passed && state.validation_execution?.outcome!=="succeeded"));
   const cancelled = Object.values(record.workers).filter(w => w.attempt?.result?.outcome === "interrupted" && !w.attempt.retry_authorized);
