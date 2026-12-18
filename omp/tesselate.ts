@@ -994,6 +994,7 @@ async function supervisorPacket(config:Config,record:RunRecord,state:Supervision
   // action and finding IDs without duplicating their full correction prose.
   const appliedCorrections = dispatchOnly ? [...new Set(corrections.map(group => group.action_id))]
     .map(id => ({ action_id:id, finding_ids:corrections.filter(group => group.action_id === id).flatMap(group => group.finding_ids) })) : [];
+  const reviewArtifacts = await admitReviewArtifacts(config, record, state, reviews, lane);
   const packet = {
     ...(dispatchOnly ? { dispatch_only: true, applied_corrections: appliedCorrections } : {}),
     prerequisite_summaries: prerequisites.map(p => ({ id: p.id, summary: p.summary, artifact_id: p.artifact?.id ?? null })),
@@ -1001,11 +1002,18 @@ async function supervisorPacket(config:Config,record:RunRecord,state:Supervision
     candidate: (lane?.last_head ?? record.last_head) || null,
     unresolved_groups: dispatchOnly ? [] : corrections,
     resolutions: state.resolutions ?? [],
-    // Reviews recorded before the size budget existed can still be oversized. Apply
-    // the same deterministic truncation at the packet boundary so a stored review
-    // cannot permanently block the round; new reviews are bounded at submission.
-    reviews: reviews.map(r => truncateReview({ id:r.id, task_id:r.task_id, round_id:r.round_id, candidate:r.candidate, task_author:r.task_author, required_reviewers:r.required_reviewers, resolved_findings:r.resolved_findings, reviewer: r.reviewer, passed: r.passed, summary: r.summary, findings: r.findings, unverified: r.unverified } as unknown as Review)),
-    limits: record.limits, round: lane?.round, validation: { passed: record.validation_passed ?? false },
+    // Evidence is referenced, not inlined. Each review reaches the supervisor as its
+    // identity, verdict, locations, severities and one-line claims; a body whose
+    // prose does not fit the packet is an immutable artifact retrieved by ID.
+    // Nothing here shortens stored evidence.
+    reviews: reviews.map(r => packetReview(r, reviewArtifacts[r.id] ?? null)),
+    // A supervisor must be able to tell a failing check from one that never ran: a
+    // compile failure on the old commit says nothing about the new behaviour.
+    limits: record.limits, round: lane?.round, validation: {
+      passed: record.validation_passed ?? false,
+      outcome: record.validation_execution?.outcome ?? (record.validation_log ? "unverified" : "not_run"),
+      log: record.validation_log ?? null,
+    },
     prior_decisions: state.checkpoints.filter(c => c.spec_revision === spec.revision && (c.status === "applied" || (c.answer && state.driver_repairs?.some(r => r.released_holds?.includes(c.id))))).slice(-4)
       .map(c => ({ id:c.id, reason:c.reason, decision:c.proposal?.decision.action ?? null,
         correction_action:c.proposal?.decision.action === "correct" ? (state.actions ?? []).find(a => a.checkpoint_id === c.id)?.id ?? null : null,
@@ -1019,6 +1027,44 @@ async function supervisorPacket(config:Config,record:RunRecord,state:Supervision
       .map(a => ({id:a.id,hash:a.hash,bytes:Buffer.byteLength(a.content),kind:"advisory_markdown"})),
   };
   return packet;
+}
+
+// The packet carries the claims a decision needs; the artifact holds the prose.
+function packetReview(review: ReviewState, fullArtifactId: string | null) {
+  const body = JSON.stringify(review);
+  const claims = { id:review.id, round_id:review.round_id, reviewer:review.reviewer, task_author:review.task_author,
+    required_reviewers:review.required_reviewers, candidate:review.candidate, passed:review.passed,
+    resolved_findings:review.resolved_findings, unverified:review.unverified,
+    findings:(review.findings ?? []).map(f => ({ id:f.id, severity:f.severity, location:f.location, claim:shortText(f.evidence, 200) })) };
+  return body.length <= REVIEW_BODY_INLINE_LIMIT
+    ? { ...claims, summary:review.summary, findings:(review.findings ?? []).map(f => ({ id:f.id, severity:f.severity, location:f.location, evidence:f.evidence, proposed_correction:f.proposed_correction })), full_artifact_id:null }
+    : { ...claims, summary:shortText(review.summary, 400), full_artifact_id:fullArtifactId };
+}
+
+// A review whose prose does not fit the packet is stored once as an immutable
+// artifact and referenced by ID, so an assessment is never truncated and never
+// silently shortened. Admission refuses rather than shortening anything.
+async function admitReviewArtifacts(config: Config, record: RunRecord, state: SupervisionSnapshot,
+    reviews: ReviewState[], lane?: TaskLane): Promise<Record<string, string>> {
+  const artifacts: Record<string, string> = {};
+  if (!record.spec.supervision?.enabled) return artifacts;
+  for (const review of reviews) {
+    const body = JSON.stringify(review, null, 2);
+    if (body.length <= REVIEW_BODY_INLINE_LIMIT) continue;
+    const hash = createHash("sha256").update(body).digest("hex");
+    const known = (state.artifacts ?? []).find(a => a.hash === hash && a.kind === "advisory_markdown");
+    if (known) { artifacts[review.id] = known.id; continue; }
+    if (Buffer.byteLength(body) > REVIEW_ARTIFACT_LIMIT) {
+      throw new Error(`Review ${review.id} is ${Buffer.byteLength(body)} bytes, over the ${REVIEW_ARTIFACT_LIMIT}-byte evidence ceiling. Its author must condense it; it will not be stored shortened.`);
+    }
+    const id = randomUUID();
+    state = await supervisionCommand(config, record, { kind: "admit_artifact", artifact: {
+      id, checkpoint_id: "00000000-0000-0000-0000-000000000000", spec_revision: state.revisions.at(-1)!.revision,
+      candidate: null, kind: "advisory_markdown", content: body, hash } }, `review-artifact:${review.id}`);
+    if (!state.artifacts?.some(a => a.id === id)) throw new Error("Review artifact was not admitted");
+    artifacts[review.id] = id;
+  }
+  return artifacts;
 }
 
 async function supervisorCheckpoint(config: Config, record: RunRecord, key: string, reason: string, lane?: TaskLane, failure?: string): Promise<SupervisorProposal> {
@@ -2038,6 +2084,10 @@ function implementationBrief(plan: SelectedPlan | undefined): string {
 // plus the base packet previously exceeded the 32 KiB ceiling, which nothing could
 // act on because the rejection happened two layers away from the author.
 const REVIEW_BYTE_LIMIT = 4096;
+// Above this, a review body is stored as an artifact and referenced by ID. Below it
+// the inline copy and the artifact are the same evidence, so no artifact is created.
+const REVIEW_BODY_INLINE_LIMIT = 2048;
+const REVIEW_ARTIFACT_LIMIT = 64 * 1024;
 const REVIEW_REVISION_LIMIT = 3;
 
 export function reviewBytes(review: Review): number {
@@ -2046,34 +2096,6 @@ export function reviewBytes(review: Review): number {
 
 // Condensation may shrink prose but must never silently drop evidence: the verdict,
 // the finding count, and every severity/location survive truncation.
-export function truncateReview(review: Review): Review {
-  if (reviewBytes(review) <= REVIEW_BYTE_LIMIT) return review;
-  const clamp = (text: string, max: number) => {
-    const value = String(text ?? "");
-    return value.length <= max ? value : `${value.slice(0, max).trimEnd()}…`;
-  };
-  const condensed: Review = {
-    ...review,
-    summary: clamp(review.summary, 1200),
-    findings: (review.findings ?? []).map(finding => ({
-      ...finding,
-      evidence: clamp(finding.evidence, 600),
-      proposed_correction: clamp(finding.proposed_correction, 400),
-    })),
-    ...(review.unverified ? { unverified: review.unverified.map(item => clamp(item, 300)) } : {}),
-  };
-  return reviewBytes(condensed) <= REVIEW_BYTE_LIMIT ? condensed : {
-    ...condensed,
-    summary: clamp(condensed.summary, 400),
-    findings: condensed.findings.map(finding => ({
-      ...finding,
-      evidence: clamp(finding.evidence, 240),
-      proposed_correction: clamp(finding.proposed_correction, 160),
-    })),
-    ...(condensed.unverified ? { unverified: condensed.unverified.map(item => clamp(item, 160)) } : {}),
-  };
-}
-
 function reviewValid(review: Review): boolean {
   return typeof review?.summary === "string" && review.summary.trim().length > 0 && typeof review.passed === "boolean" &&
     (!review.resolved_findings || (Array.isArray(review.resolved_findings) && review.resolved_findings.length<=100 && review.resolved_findings.every(a=>nonblankText(a.finding_id) && nonblankText(a.reason)))) &&
@@ -2216,10 +2238,10 @@ Cite prior findings by their ref number; the controller resolves the exact ident
       size = reviewBytes(review);
     }
     if (size > REVIEW_BYTE_LIMIT) {
-      review = truncateReview(review);
-      size = reviewBytes(review);
-      ui.notify(`Review ${label} remained over ${REVIEW_BYTE_LIMIT} bytes after ${REVIEW_REVISION_LIMIT} condensation attempts; prose truncated with all findings and locations preserved (${size} bytes).`, "warning");
-      if (size > REVIEW_BYTE_LIMIT) throw new Error(`Reviewer ${i + 1} review is ${size} bytes even after truncation; findings are too numerous for the packet budget.`);
+      // The author declined to shorten it, so the review is stored whole and the
+      // supervisor receives it by artifact reference. Nothing is truncated.
+      if (size > REVIEW_ARTIFACT_LIMIT) throw new Error(`Reviewer ${i + 1} review is ${size} bytes after ${REVIEW_REVISION_LIMIT} condensation attempts, over the ${REVIEW_ARTIFACT_LIMIT}-byte evidence ceiling; its assessment is incomplete, not a pass.`);
+      ui.notify(`Review ${label} remained over the ${REVIEW_BYTE_LIMIT}-byte packet budget after ${REVIEW_REVISION_LIMIT} condensation attempts; it is stored whole and referenced by artifact.`, "warning");
     }
     // Native review validation is the authority. Reject an over-broad or
     // mistyped reconciliation here with the reviewer's own attempt, rather

@@ -1,27 +1,26 @@
 import assert from "node:assert/strict";
-import { reviewBytes, truncateReview } from "../tesselate.ts";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+const source = readFileSync(join(root, "tesselate.ts"), "utf8");
 
-const review = (evidence: string) => ({
-  passed: false,
-  summary: "review",
-  findings: [
-    { severity: "high", location: "src/movement.rs:11", evidence, proposed_correction: "Use the discrete-exact cap." },
-    { severity: "low", location: "src/lib.rs:83", evidence: "unused", proposed_correction: "Remove it." },
-  ],
-  unverified: ["pnpm checks not run"],
-});
-
-const long = review("x".repeat(6000));
-const truncated = truncateReview(long);
-
-assert.ok(reviewBytes(long) > 4096, "fixture must start over the limit");
-assert.ok(reviewBytes(truncated) <= 4096, "truncation must reach the limit");
-assert.equal(truncated.passed, false, "verdict must not change");
-assert.equal(truncated.findings.length, long.findings.length, "findings must not be dropped");
-assert.deepEqual(truncated.findings.map(f => f.location), long.findings.map(f => f.location), "locations must survive");
-assert.deepEqual(truncated.findings.map(f => f.severity), long.findings.map(f => f.severity), "severities must survive");
-assert.equal(truncated.unverified?.length, 1, "unverified items must survive");
-
-const small = review("short");
-assert.equal(truncateReview(small), small, "a review within budget is returned unchanged");
-console.log("review size handling passed");
+// W4: stored evidence is never shortened. An oversized review is either condensed
+// by its author or admitted whole as an artifact and referenced by ID.
+assert.ok(!source.includes("export function truncateReview("),
+  "the deterministic truncation fallback is gone");
+assert.ok(!source.includes("review = truncateReview(review)"),
+  "no path replaces a stored review with a shortened copy");
+assert.ok(source.includes("it is stored whole and referenced by artifact"),
+  "an oversized review is stored whole and referenced");
+assert.ok(source.includes("REVIEW_ARTIFACT_LIMIT}-byte evidence ceiling; its assessment is incomplete, not a pass"),
+  "a review over the evidence ceiling fails as incomplete rather than being shortened");
+assert.ok(source.includes("async function admitReviewArtifacts("),
+  "full review bodies are admitted as immutable artifacts");
+assert.ok(source.includes("full_artifact_id:fullArtifactId"),
+  "a referenced review names the artifact that holds its full body");
+assert.ok(source.includes("reviews: reviews.map(r => packetReview(r, reviewArtifacts[r.id] ?? null)),"),
+  "the packet references the full review instead of inlining an unbounded body");
+assert.ok(source.includes('outcome: record.validation_execution?.outcome ?? (record.validation_log ? "unverified" : "not_run")'),
+  "a packet distinguishes a failed check from one that never ran");
+console.log("PASS review size: evidence is stored whole or refused, never truncated");

@@ -316,6 +316,12 @@ new implementation run and not permission to fabricate a pass.
   is not reported as model activity. Independent reviewers use distinct exact-SHA
   checkouts and identities. A
   durable incomplete review preserves unverified items and contributes no pass.
+- Evidence is referenced, not inlined. Full review bodies, advisories and check logs
+  are immutable, hashed artifacts with stable IDs; a decision packet carries
+  candidate identity, verdicts, finding IDs, severity, location and short claims, and
+  the supervisor retrieves supporting prose by ID within explicit bounds. An oversized
+  review is condensed by its author or admitted whole; it is never truncated. A packet
+  distinguishes a failing check from one that never ran.
 - A separate runner owns its child process group and absolute deadline, including
   after controller death. Its private terminal receipt pins attempt and log hash.
   Graceful zero-exit output after timeout remains timed out. Recovery does not

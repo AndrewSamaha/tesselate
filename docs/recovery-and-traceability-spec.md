@@ -1,6 +1,6 @@
 # Recovery and traceability specification
 
-Status: Agreed direction. W1-W3 implemented; W4-W5 pending.
+Status: Agreed direction. W1-W4 implemented; W5 pending.
 Date: 2026-12-18
 Source: the Bitwars acceleration retrospective
 (`bitwars/docs/retrospectives/tesselate-acceleration-launch-2026-12-17.md`), which
