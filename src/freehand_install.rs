@@ -232,7 +232,7 @@ pub(in crate::cli) fn run(
         private_file(&captured_request, &bytes)?;
         Some(captured_request.as_path())
     } else { request };
-    let request_value: Value = if driving || matches!(action, GraphAction::Status) {
+    let request_value: Value = if driving {
         request.filter(|p| !p.as_os_str().is_empty())
             .map(|p| -> Result<Value, CliError> { Ok(serde_json::from_slice(&fs::read(p)?)?) })
             .transpose()?.unwrap_or_else(|| json!({}))

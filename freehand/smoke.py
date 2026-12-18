@@ -144,6 +144,7 @@ with tempfile.TemporaryDirectory(prefix='tess-fh-smoke-') as temp:
     q = paused['prompts'][0]
     status = cli('feature', 'status', request=ref)
     assert status['state'] == 'needs-approval' and status['waiting']['kind'] == 'select', status
+    assert status['waiting']['id'] == q['id']
     assert status['waiting']['question'] == q['question'] and status['waiting']['choices'] == q['choices']
     assert next(n for n in status['graph']['nodes'] if n['id'] == 'human')['owner'] == 'human'
     assert 'human' not in status['results']

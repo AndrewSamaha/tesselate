@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 const source = readFileSync(new URL("../tesselate.ts", import.meta.url), "utf8");
-assert.match(source, /role === "reviewer"\s*\?\s*validReviewScope\(result, laneForLabel\?\.previous_finding_ids\)/,
+assert.match(source, /role === "reviewer"\s*\?\s*validReviewScope\(result\.replace.*choices \?\? laneForLabel\?\.previous_finding_ids, reviewScope\)/,
   "a reviewer must satisfy the prior-round scope rule before the attempt is marked successful");
 assert.match(source, /terminal attempt outcome is immutable|review_rejection/,
   "an ineligible verdict is detected before the success mark rather than overwritten afterwards");

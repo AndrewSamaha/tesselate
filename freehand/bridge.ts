@@ -1,7 +1,6 @@
-import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync, renameSync } from "node:fs";
 import { isAbsolute } from "node:path";
-import { AwaitingInput, attachDriver, extendPolicy, approvePublish, awaitRun, continueWorkflow, isRunId, publishRun, reconcileRun, repoFor,
+import { promptId as identifyPrompt, AwaitingInput, attachDriver, extendPolicy, approvePublish, awaitRun, continueWorkflow, isRunId, publishRun, reconcileRun, repoFor,
   pruneRun, driverRepair, checkpointRecovery, specificationChange, reviseSupervisorQuestion, resolveSpecificationPreview, resolveSupervisor, resumeFeature, startFeature, steerRun, workflowRecord, workflowSettings, workflowStatus } from "./tesselate.ts";
 import type { Config, Spec, UIOps } from "./tesselate.ts";
 import { parseWorkflowGraph } from "./workflow.ts";
@@ -82,7 +81,7 @@ async function main(): Promise<void> {
   const model = string(request.model, "model", true);
   const ask = (kind: "text" | "select" | "confirm", question: string, choices?: string[]): string => {
     const scope = runId ? { runId } : { action, repo, request };
-    const promptId = createHash("sha256").update(JSON.stringify({ scope, kind, question, choices })).digest("hex");
+    const promptId = identifyPrompt(scope, kind, question, choices);
     const answer = Object.hasOwn(answers, promptId) ? string(answers[promptId], "answer") : undefined;
     if (answer === undefined) {
       if (!prompts.some(prompt => prompt.id === promptId)) prompts.push({ id: promptId, kind, question, choices });

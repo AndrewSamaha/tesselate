@@ -109,13 +109,18 @@ impl ReviewCoordinator {
             return Ok(prior);
         }
         require_role(ctx, Role::Supervisor)?;
-        let (task_record, _) = self.load_task(request.task_id)?;
-        if task_record.task.status != TaskStatus::Submitted {
+        let (task_record, task_revision) = self.load_task(request.task_id)?;
+        let expected = if request.recheck_of.is_some() {
+            TaskStatus::RevisionRequired
+        } else {
+            TaskStatus::Submitted
+        };
+        if task_record.task.status != expected {
             return Err(CoreError::Invalid(
-                "reviews can only be requested for a submitted task".into(),
+                format!("task {} must be {expected:?} for this review request", request.task_id.0),
             ));
         }
-        let (run, _) = self.load_run(task_record.task.run_id)?;
+        let (run, run_revision) = self.load_run(task_record.task.run_id)?;
         if run.status != RunStatus::Active {
             return Err(CoreError::Invalid("run is not active".into()));
         }
@@ -142,13 +147,33 @@ impl ReviewCoordinator {
                 "maximum review rounds reached".into(),
             ));
         }
-        self.validate_previous_findings(request.task_id, &rounds, &request.previous_finding_ids)?;
+        let mut guards = Vec::new();
+        let mut previous = request.previous_finding_ids.clone();
+        let recheck = if let Some(source_id) = request.recheck_of {
+            let source = rounds.iter().max_by_key(|round| round.round)
+                .filter(|round| round.id == source_id && round.recheck.is_none())
+                .ok_or_else(|| CoreError::Invalid(format!("recheck requires the latest full round, not {}", source_id.0)))?;
+            if task_record.task.result.as_deref() != Some("findings require revision")
+                || submitted != &request.commit_refs || source.commit_refs != *submitted {
+                return Err(CoreError::Invalid("recheck requires unchanged submitted commits after finding disposition, not a repair or amendment".into()));
+            }
+            if let Some(guard) = super::supervision::dispatch_guard(&self.db, run.id, Some(request.task_id))? {
+                guards.push(guard);
+            }
+            let scope = self.recheck_scope(&run, source, &previous)?;
+            previous.extend(source.previous_finding_ids.iter().filter(|id| !request.previous_finding_ids.contains(id)));
+            Some(scope)
+        } else {
+            None
+        };
+        self.validate_previous_findings(request.task_id, &rounds, &previous)?;
         let round = ReviewRound {
+            recheck,
             id: ReviewRoundId::new(),
             task_id: request.task_id,
             round: next_round,
             commit_refs: request.commit_refs.clone(),
-            previous_finding_ids: request.previous_finding_ids.clone(),
+            previous_finding_ids: previous,
         };
         let (prepared, mut changes) = tasks.prepare_review_transition(
             ctx,
@@ -156,9 +181,13 @@ impl ReviewCoordinator {
             TaskStatus::InReview,
             "review requested",
         )?;
-        if run.comparison.is_some() && prepared.submitted_commits != round.commit_refs {
+        if changes.iter().any(|change| match change.kind {
+            EntityKind::Task => change.expected_revision != Some(task_revision),
+            EntityKind::Run => change.expected_revision != Some(run_revision),
+            _ => false,
+        }) || ((run.comparison.is_some() || round.recheck.is_some()) && prepared.submitted_commits != round.commit_refs) {
             return Err(CoreError::Recoverable(
-                "comparison candidate submission changed; retry review request".into(),
+                "candidate submission changed; retry review request".into(),
             ));
         }
         changes.push(
@@ -175,10 +204,38 @@ impl ReviewCoordinator {
             run.project_id,
             run.id,
             Some(request.task_id),
-            "review.round_requested",
-            json!({"round":round.round,"commit_refs":round.commit_refs,"previous_finding_ids":round.previous_finding_ids}),
+            if round.recheck.is_some() { "review.recheck_requested" } else { "review.round_requested" },
+            json!({"round":round.round,"commit_refs":round.commit_refs,"previous_finding_ids":round.previous_finding_ids,"recheck":round.recheck}),
         );
-        self.commit(ctx, OP, &key, &request, &round, changes, vec![], event)
+        self.commit(ctx, OP, &key, &request, &round, changes, guards, event)
+    }
+
+    fn recheck_scope(&self, run: &Run, source: &ReviewRound, ids: &[FindingId]) -> CoreResult<ScopedRecheck> {
+        if ids.is_empty() || ids.len() > 100 {
+            return Err(CoreError::Invalid("name 1..100 prior findings to recheck".into()));
+        }
+        let reviews = self.reviews_for_round(source.id)?;
+        let authors = self.authors.authors(&source.commit_refs)?;
+        let minimum = match &run.comparison {
+            Some(c) => c.workflow.reviewers_per_candidate,
+            None => self.project_policy(run.project_id)?.min_independent_reviewers,
+        };
+        if reviews.iter().any(|r| !r.passed || !r.findings.is_empty() || !r.unverified.is_empty() || authors.contains(&r.reviewer))
+            || reviews.iter().map(|r| r.reviewer).collect::<HashSet<_>>().len() < minimum as usize {
+            return Err(CoreError::Invalid(format!("round {} lacks a complete independent pass; submit a revision instead", source.round)));
+        }
+        let recorded = self.dispositions_for_task(source.task_id)?;
+        if recorded.len() != self.findings_for_task(source.task_id)?.len() {
+            return Err(CoreError::Invalid("disposition every finding before requesting a scoped recheck".into()));
+        }
+        let dispositions = ids.iter().map(|id| {
+            recorded.iter().find(|d| d.disposition.finding_id == *id)
+                .map(|d| d.disposition.clone())
+                .ok_or_else(|| CoreError::Invalid(format!("finding {} is not dispositioned on task {}", id.0, source.task_id.0)))
+        }).collect::<CoreResult<Vec<_>>>()?;
+        let delivery_start = super::supervision::snapshot(&self.db, run.id)?
+            .map_or(0, |(state, _)| state.deliveries.len());
+        Ok(ScopedRecheck { source_round_id: source.id, dispositions, delivery_start })
     }
 
     /// Stores an explicit reviewer result and all findings. The round revision serializes
@@ -211,8 +268,15 @@ impl ReviewCoordinator {
             || a.reason.trim().is_empty() || a.reason.len() > 2000) {
             return Err(CoreError::Invalid("resolved findings need unique prior-round IDs and explicit scoped reviewer assessments".into()));
         }
+        if let Some(scope) = &round.recheck {
+            let required = scope.dispositions.iter().map(|d| d.finding_id).collect::<HashSet<_>>();
+            if !assessed.is_subset(&required) || (request.passed && assessed != required) {
+                return Err(CoreError::Invalid(format!("round {} requires an explicit assessment for each scoped finding to pass", round.round)));
+            }
+        }
         let (task_record, task_revision) = self.load_task(round.task_id)?;
         if task_record.task.status != TaskStatus::InReview
+            || self.rounds_for_task(round.task_id)?.iter().any(|other| other.round > round.round)
             || !same_refs(&task_record.task.submitted_commits, &round.commit_refs)
         {
             return Err(CoreError::Invalid(
@@ -321,6 +385,15 @@ impl ReviewCoordinator {
             expected_revision: task_revision,
         }];
         if let Some(guard) = super::supervision::submission_guard(&self.db, run.id, round.task_id, ctx.actor_id(), Some(&round.commit_refs))? { preconditions.push(guard); }
+        if let Some(scope) = &round.recheck {
+            if let Some((state, _)) = super::supervision::snapshot(&self.db, run.id)? {
+                if !state.revisions.is_empty() && !state.deliveries.iter().skip(scope.delivery_start).any(|d|
+                    d.actor == ctx.actor_id() && d.task_id == round.task_id && d.role == Role::Reviewer
+                        && d.candidate.as_ref() == round.commit_refs.last()) {
+                    return Err(CoreError::Invalid("scoped recheck requires a fresh reviewer delivery on the exact head".into()));
+                }
+            }
+        }
         self.commit(
             ctx,
             OP,
@@ -750,6 +823,12 @@ impl ReviewCompletionGate for ReviewCoordinator {
                 CoreError::Recoverable("current submitted commits have no review round".into())
             })?;
         let reviews = self.reviews_for_round(current.id)?;
+        if let Some(scope) = &current.recheck {
+            if reviews.iter().any(|r| !r.passed || !r.findings.is_empty() || scope.dispositions.iter().any(|d|
+                !r.resolved_findings.iter().any(|a| a.finding_id == d.finding_id))) {
+                return Err(CoreError::Recoverable("scoped recheck lacks explicit independent passes for every requested finding".into()));
+            }
+        }
         let authors = self.authors.authors(&task.submitted_commits)?;
         if reviews.iter().any(|r| !r.unverified.is_empty()) {
             return Err(CoreError::Recoverable("incomplete review is not a pass; preserve unverified evidence".into()));

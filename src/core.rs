@@ -347,7 +347,15 @@ pub struct CommitRef {
     pub commit_id: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ScopedRecheck {
+    pub source_round_id: ReviewRoundId,
+    pub dispositions: Vec<FindingDisposition>,
+    pub delivery_start: usize,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ReviewRound {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recheck: Option<ScopedRecheck>,
     pub id: ReviewRoundId,
     pub task_id: TaskId,
     pub round: u32,
@@ -478,6 +486,8 @@ pub struct WorkspaceRequest {
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ReviewRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recheck_of: Option<ReviewRoundId>,
     pub task_id: TaskId,
     pub commit_refs: Vec<CommitRef>,
     pub previous_finding_ids: Vec<FindingId>,

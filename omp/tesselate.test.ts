@@ -283,9 +283,11 @@ if(role==='supervisor') {
     review.summary='Seed assertion contradicts the accepted literal';
     for(const finding of review.findings) Object.assign(finding,{location:'verify-feature.cjs:1',evidence:'The accepted requirement uses lowercase feature.txt is committed; the seed asserts uppercase while the implementation already preserves the required literal',proposed_correction:'Correct only the seed literal and preserve the accepted implementation and coverage'});
   }
-  if(process.env.FIXTURE_SUPERVISION==='1' && prompt.includes('Prior unresolved groups for explicit reconciliation: ')) {
-    const groups=JSON.parse(prompt.split('Prior unresolved groups for explicit reconciliation: ')[1].split('. Assess each prior finding')[0]);
-    if(!(process.env.FIXTURE_HOLD_A==='1' && round===2)) review.resolved_findings=groups.flatMap(g=>g.finding_ids.map(finding_id=>({finding_id,reason:'Independently checked corrected code and scoped regression on this SHA'})));
+  const references = 'Prior unresolved findings for explicit reconciliation, each with a stable short reference: ';
+  if(process.env.FIXTURE_SUPERVISION==='1' && prompt.includes(references)) {
+    const groups=JSON.parse(prompt.split(references)[1].split(/\. (?:Assess each prior finding|This is a scoped re-review)/)[0]);
+    if(!(process.env.FIXTURE_HOLD_A==='1' && round===2)) review.resolved_findings=groups.map(g=>({ref:g.ref,reason:'Independently checked disposition and scoped evidence on this SHA'}));
+    if(prompt.includes('This is a scoped re-review')) for(const assessment of review.resolved_findings) assessment.reason += ' Specific test evidence.'.repeat(45);
     if(process.env.FIXTURE_PARTIAL_RECONCILIATION==='1' && round===2 && prompt.startsWith('Independent reviewer 2')) review.resolved_findings.pop();
   }
   if(process.env.FIXTURE_MULTI_DEFECT==='1' && round===2){review.passed=false;review.summary='New uncovered defect B';review.findings=[{severity:'medium',location:'feature.txt:1',evidence:'BAD marker is forbidden',proposed_correction:'Remove BAD without regressing acceptance phrase'}];}
@@ -964,7 +966,7 @@ export async function runWorkflowSmoke(binary: string): Promise<void> {
   }
 }
 
-export async function runReasoningSmoke(binary: string, capacity = 2, missingAck = false, detached = false, escalate = false, transition?: "delegated-policy" | "phase" | "adopt" | "timeout" | "final-only" | "retrieval" | "retrieval-notes" | "retrieval-repeat" | "correction-dispatch" | "crash-correction-dispatch" | "soft" | "crash-ack" | "crash-apply" | "crash-review" | "crash-reserve" | "crash-final-ack" | "crash-disposition" | "crash-validation" | "crash-complete" | "clarification" | "adopt-decline" | "adopt-verification" | "global-stop" | "crash-reservation-commit" | "crash-terminal-projection" | "new-regression" | "cross-round" | "two-corrections" | "alternative" | "crash-validation-live" | "crash-terminal-failure" | "review-policy" | "alternative-groups" | "crash-validation-reservation" | "launcher-recovery" | "public-status" | "fixture-repair" | "fixture-ambiguity" | "happy-path" | "stock-guidance" | "stock-cancel" | "stock-squad" | "stock-mismatched-ack" | "stock-unknown" | "checkpoint-recovery" | "shared-regression" | "shared-regression-crash" | "shared-regression-partial" | "shared-regression-legacy" | "driver-repair" | "readiness-reassessment" | "default-worker-deadline" | "resume-reconciliation" | "resume-pending-checkpoints" | "resume-auto-recovery" | "resume-malformed-recovery" | "resume-malformed-bound"): Promise<void> {
+export async function runReasoningSmoke(binary: string, capacity = 2, missingAck = false, detached = false, escalate = false, transition?: "scoped-recheck" | "delegated-policy" | "phase" | "adopt" | "timeout" | "final-only" | "retrieval" | "retrieval-notes" | "retrieval-repeat" | "correction-dispatch" | "crash-correction-dispatch" | "soft" | "crash-ack" | "crash-apply" | "crash-review" | "crash-reserve" | "crash-final-ack" | "crash-disposition" | "crash-validation" | "crash-complete" | "clarification" | "adopt-decline" | "adopt-verification" | "global-stop" | "crash-reservation-commit" | "crash-terminal-projection" | "new-regression" | "cross-round" | "two-corrections" | "alternative" | "crash-validation-live" | "crash-terminal-failure" | "review-policy" | "alternative-groups" | "crash-validation-reservation" | "launcher-recovery" | "public-status" | "fixture-repair" | "fixture-ambiguity" | "happy-path" | "stock-guidance" | "stock-cancel" | "stock-squad" | "stock-mismatched-ack" | "stock-unknown" | "checkpoint-recovery" | "shared-regression" | "shared-regression-crash" | "shared-regression-partial" | "shared-regression-legacy" | "driver-repair" | "readiness-reassessment" | "default-worker-deadline" | "resume-reconciliation" | "resume-pending-checkpoints" | "resume-auto-recovery" | "resume-malformed-recovery" | "resume-malformed-bound"): Promise<void> {
   binary = resolve(binary);
   const root = realpathSync(mkdtempSync(join(tmpdir(), "tesselate-reasoning-")));
   const repo = join(root, "sample"), state_dir = join(root, "state"), bin = join(root, "bin");
@@ -1024,6 +1026,62 @@ min_independent_reviewers = ${reviewerMinimum}
     if(["retrieval","retrieval-notes","retrieval-repeat"].includes(transition!)) graph.nodes.splice(1,0,{id:"check",kind:"advisory",role:"Compatibility scout",brief:"Inspect current behavior"});
     const spec = { goal: "Write feature.txt", acceptance_criteria: "feature.txt is committed", constraints: "No shared services", base_branch: "main", validation_command: "node verify-feature.cjs", supervision: { enabled: true, max_checkpoint_seconds: 20, max_review_seconds: 20, ...(defaultWorkerDeadline ? {} : {max_worker_seconds: ["crash-validation-live","crash-validation-reservation"].includes(transition!)?3:20}) } };
     const ui = { input: async () => { throw Error("Unexpected input"); }, select: async (_: string, choices: string[]) => choices.includes("main") ? "main" : choices[0], confirm: async () => true, notify: () => {} };
+    if (transition === "scoped-recheck") {
+      const pause = (point: string) => { if (point === "after-round-verdicts") throw new ext.AwaitingInput("historical fixture"); };
+      ext.setFaultInjectorForTests(pause);
+      await assert.rejects(ext.startFeature(config,repo,spec,ui,undefined,{graph}), /historical fixture/);
+      const id = readdirSync(join(state_dir,"omp-runs")).find(ext.isRunId)!;
+      const load = () => ext.workflowRecord(config, repo, id);
+      const record = load();
+      const lane = record.graph.lanes.build;
+      const task_id = lane.task_id;
+      const call = (op: string, params: unknown) => JSON.parse(cli("--credential-file",credential_file,"call",
+        `tesselate.v1.${op}`,"--params",JSON.stringify(params),"--idempotency-key",randomUUID()));
+      const page = {limit:100,after:null};
+      const reviews = () => call("reviews.list",{task_id,page}).items;
+      const task = () => call("tasks.list",{run_id:id,page}).items.find(t=>t.id===task_id);
+      const ids = reviews().flatMap(r=>r.findings.map(f=>f.id));
+      assert.equal(ids.length,2);
+      config.driver_credential_file = JSON.parse(cli("--credential-file",credential_file,"credential","issue","--role","driver",
+        "--actor-name","recheck-driver","--idempotency-key","recheck-driver")).credential_file;
+      await ext.attachDriver(config,record,"Supervise fixture recovery");
+      const reason = "Reproduce an earlier revision before disposition";
+      await ext.extendPolicy(config,record,{reason,human_source:"Fixture authorizes a historical coding repair",task_id,repair:{authorize:true}});
+      call("tasks.repair",{run_id:id,task_id,mode:"retry_once",reason});
+      Object.assign(lane,{phase:"revision",round:2,round_id:undefined,commit_refs:undefined,previous_finding_ids:[]});
+      await assert.rejects(ext.resumeRecord(config,record,ui), /historical fixture/);
+      const before = task();
+      call("reviews.disposition",{task_id,dispositions:ids.map((finding_id,index)=>({finding_id,
+        disposition:index ? "accepted" : "fixed",reason:"Fixture inspection after full review"}))});
+      ext.setFaultInjectorForTests(()=>{});
+      const ask = {...ui,select:async()=>{throw new ext.AwaitingInput("show scope");}};
+      await assert.rejects(ext.resumeRecord(config,load(),ask),/show scope/);
+      const prompt = (await ext.workflowStatus(config,repo,id)).waiting;
+      assert.equal(prompt.choices[0],"Re-review unchanged commits");
+      assert.equal(prompt.id,ext.promptId({runId:id},prompt.kind,prompt.question,prompt.choices));
+      for (const finding of ids) assert.ok(prompt.question.includes(finding));
+      ext.setFaultInjectorForTests((point:string)=>{if(point==="after-recheck-request") throw new ext.AwaitingInput("crash after native request");});
+      await assert.rejects(ext.resumeRecord(config,load(),ui),/crash after native request/);
+      ext.setFaultInjectorForTests(()=>{});
+      const done = await ext.resumeRecord(config,load(),ask);
+      assert.equal(done.phase,"done");
+      assert.equal(done.validation_passed,true);
+      assert.deepEqual(task().submitted_commits,before.submitted_commits);
+      assert.equal(task().attempts,before.attempts);
+      const rounds = call("reviews.rounds.list",{task_id,page}).items;
+      assert.equal(rounds.length,3);
+      const recheck = rounds.find(r=>r.recheck);
+      assert.deepEqual(recheck.recheck.dispositions.map(d=>d.disposition).sort(),["accepted","fixed"]);
+      const fresh = reviews().filter(r=>r.round_id===recheck.id);
+      assert.equal(fresh.length,2);
+      const ready = call("supervision.snapshot",{run_id:id}).checkpoints.find(c=>c.reason==="before-readiness");
+      for (const item of ready.packet.reviews) {
+        assert.equal(item.recheck_of,recheck.recheck.source_round_id);
+        assert.ok(ready.packet.artifact_manifest.some(a=>a.id===item.full_artifact_id));
+      }
+      for (const review of fresh) assert.deepEqual(review.resolved_findings.map(a=>a.finding_id).sort(),ids.sort());
+      return;
+    }
     if (["resume-reconciliation","resume-pending-checkpoints","resume-auto-recovery","resume-malformed-recovery","resume-malformed-bound"].includes(transition!)) {
       let injected = false;
       ext.setFaultInjectorForTests(point => {
