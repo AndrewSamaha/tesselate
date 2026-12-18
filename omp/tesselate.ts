@@ -24,7 +24,7 @@ type AttemptSettlement = { label: string; outcome: string; receipt?: string | nu
 type WorkerAttempt = { prompt_hash?: string; retry_authorized?: boolean; prompt_path?: string; id: string; model?: string; result?: AttemptResult; manifest_hash?: string; acknowledged?: boolean; finished_at?:string; deadline_at?: string; receipt?: string; transport_receipt?:RunnerReceipt };
 type Worker = { capacity_wait_ms?: number; role: "planner" | "UX designer" | "plan selector" | "design reconciler" | "coder" | "reviewer" | "comparison reviewer" | "advisory" | "decision" | "supervisor"; job_role?: string; cwd: string; credential_file?: string; log: string; session_dir: string; pid?: number; finished?: boolean; assignment?: string; started_at?: string; session_id?: string; attempt?: WorkerAttempt };
 type Heartbeat = { version: 1; run_id: string; agent: string; role: string; assignment: string; status: string; state: "working" | "waiting" | "finished" | "failed" | "stopped"; pid?: number; started_at: string; updated_at: string; working: boolean; error?: string };
-type Review = { resolved_findings?:Array<{finding_id:string;reason:string}>; unverified?: string[]; passed: boolean; summary: string; findings: Array<{ severity: "low" | "medium" | "high" | "critical"; location: string; evidence: string; proposed_correction: string }> };
+type Review = { resolved_findings?:Array<{finding_id:string;reason:string;ref?:number}>; unverified?: string[]; passed: boolean; summary: string; findings: Array<{ severity: "low" | "medium" | "high" | "critical"; location: string; evidence: string; proposed_correction: string }> };
 type CandidateSlot = "A" | "B";
 type Recommendation = { recommendation: CandidateSlot | "neither"; reason: string };
 type Winner = { task_id: string; commit_id: string; reason: string };
@@ -2085,6 +2085,41 @@ function reviewValid(review: Review): boolean {
 function laneDiff(config: Config, record: RunRecord, lane: TaskLane): string {
   return join(config.state_dir, "omp-runs", record.run_id, laneKey(lane, `round-${lane.round}.diff`));
 }
+// A reviewer names a prior finding by the short ref it was given. The controller
+// holds the exact identity, so a mistyped reference can never resolve to a
+// different finding. When a cited ref is not one of the listed ones the reviewer is
+// asked once which it meant; the controller never picks silently.
+async function bindFindingReferences(record: RunRecord, config: Config, lane: TaskLane, review: Review,
+    reconciliation: Array<{ finding_ids: string[]; resolution?: string; classification?: string }>,
+    label: string, cwd: string, index: number, profile: Pick<WorkflowNode, "role" | "model"> | undefined,
+    tools: WorkerTool[]): Promise<Review> {
+  type Citation = { finding_id?: string; ref?: number; reason: string };
+  const entries: Citation[] = review.resolved_findings ?? [];
+  if (!entries.length) return review;
+  const groupOf = (ref: number | undefined) => Number.isInteger(ref) ? reconciliation[ref! - 1] : undefined;
+  const cite = (entry: Citation): string[] | undefined => {
+    const group = groupOf(entry.ref);
+    if (group) return group.finding_ids;
+    if (entry.finding_id && (lane.previous_finding_ids ?? []).includes(entry.finding_id)) return [entry.finding_id];
+    return undefined;
+  };
+  let unresolved = entries.filter(entry => !cite(entry));
+  if (unresolved.length) {
+    const listed = reconciliation.map((group, position) => `${position + 1}: ${group.resolution ?? group.classification ?? "prior finding"}`);
+    const reply = await launch(record, config, `${label}-ref`, "reviewer", cwd, lane.reviewer_credential_files[index],
+      `${label} · finding reference`,
+      `Your resolved_findings cite prior findings the controller cannot identify: ${unresolved.map(entry => entry.ref ?? entry.finding_id ?? "(none)").join(", ")}.\n`
+      + `Reply with ONLY JSON {"refs":[{"cited":"<the value you used>","ref":<one of the numbers below>}]}. Change nothing else: this only says which prior finding an entry you already wrote refers to.\n`
+      + `Listed refs:\n${listed.join("\n") || "(none)"}`, profile, lane.previous_finding_ids, tools);
+    const mapping = jsonResult<{ refs?: Array<{ cited: string; ref: number }> }>(reply).refs ?? [];
+    const chosen = new Map(mapping.filter(item => groupOf(item.ref)).map(item => [item.cited, item.ref]));
+    const rebound = entries.map(entry => ({ ...entry, ref: chosen.get(String(entry.ref ?? entry.finding_id ?? "")) ?? entry.ref }));
+    unresolved = rebound.filter(entry => !cite(entry));
+    if (!unresolved.length) return { ...review, resolved_findings: rebound.flatMap(entry => (cite(entry) ?? []).map(finding_id => ({ finding_id, reason: entry.reason }))) };
+  }
+  throw new Error(`Reviewer ${index + 1} could not identify prior findings it claims to have resolved: ${unresolved.map(entry => entry.ref ?? entry.finding_id ?? "(none)").join(", ")}. The review remains unverified, not a pass.`);
+}
+
 async function performReviews(config: Config, record: RunRecord, lane: TaskLane, ui: UIOps): Promise<Review[]> {
   const profiles = graphReviews(record, lane);
   const count = reviewerCount(record, lane);
@@ -2101,7 +2136,7 @@ async function performReviews(config: Config, record: RunRecord, lane: TaskLane,
     if (recorded) {
       return { resolved_findings:recorded.resolved_findings, passed: recorded.passed, summary: recorded.summary, findings: recorded.findings, unverified: recorded.unverified };
     }
-    const prompt = `Independent reviewer ${i + 1} for Tesselate task ${lane.task_id}, review round ${lane.round}. Read AGENTS.md and the diff at ${diff}; inspect relevant sources in this detached checkout. Goal: ${record.spec.goal}\nAcceptance: ${record.spec.acceptance_criteria}\nConstraints: ${record.spec.constraints}${brief}\nWhen a brief is present, check the diff against its architecture and any agreed player flow, edge states, and verification. The approved specification takes precedence.\nCoder-reported checks from this round (claims to verify, not evidence): ${lane.coder_summary ? shortText(lane.coder_summary, 1500) : "(none reported)"}\nPrior unresolved groups for explicit reconciliation: ${JSON.stringify(reconciliation)}. Assess each prior finding against this exact candidate. Include resolved_findings:[{"finding_id":"<one value copied from finding_ids>","reason":"specific code and verification establishing the fix"}] only for findings you independently verified fixed. A finding_id must be copied from a group's finding_ids array; never use an action ID or any other identifier. Omission is not proof of resolution. New unrelated findings may still reject this candidate. Inspect any supplied regression test and required checks, not just its report. Review only this candidate. ${evidenceTools(config)} Reply ONLY JSON {"passed":boolean,"summary":"...","findings":[{"severity":"low|medium|high|critical","location":"path:line","evidence":"specific evidence","proposed_correction":"specific fix"}]}. A pass requires no findings or unverified checks; an incomplete review sets passed:false and lists unverified checks in an unverified string array. A complete failure requires findings. Report concrete in-scope defects; distinguish demonstrated bugs, missing verification and optional suggestions without waiving project policy. Check corrections for regressions, not unrelated redesign. Output size budget: the JSON review must be at most ${REVIEW_BYTE_LIMIT} bytes, or you will be asked to condense it. Quote the smallest decisive snippet per finding; prefer a precise location plus a one-sentence correction over long prose, and never omit a finding to save space. Soft time budget: aim for a verdict within ${record.review_soft_override ?? record.spec.supervision?.review_soft_seconds ?? Math.min(600,(record.review_seconds_override ?? record.spec.supervision?.max_review_seconds ?? 1200)*0.8)} seconds or 20 tool calls; return explicit unverified items rather than exploring indefinitely. Use tighter role-specific or remaining-run budgets where supplied. No runtime reminder is promised. This is an adversarial review, not a summary.`;
+    const prompt = `Independent reviewer ${i + 1} for Tesselate task ${lane.task_id}, review round ${lane.round}. Read AGENTS.md and the diff at ${diff}; inspect relevant sources in this detached checkout. Goal: ${record.spec.goal}\nAcceptance: ${record.spec.acceptance_criteria}\nConstraints: ${record.spec.constraints}${brief}\nWhen a brief is present, check the diff against its architecture and any agreed player flow, edge states, and verification. The approved specification takes precedence.\nCoder-reported checks from this round (claims to verify, not evidence): ${lane.coder_summary ? shortText(lane.coder_summary, 1500) : "(none reported)"}\nPrior unresolved findings for explicit reconciliation, each with a stable short reference: ${JSON.stringify(reconciliation.map((group,index)=>({ref:index+1,...group})))}. Assess each prior finding against this exact candidate. Include resolved_findings:[{"ref":<one of the listed ref numbers>,"reason":"specific code and verification establishing the fix"}] only for findings you independently verified fixed. Cite the ref number; do not transcribe finding IDs. Omission is not proof of resolution. New unrelated findings may still reject this candidate. Inspect any supplied regression test and required checks, not just its report. Review only this candidate. ${evidenceTools(config)} Reply ONLY JSON {"passed":boolean,"summary":"...","findings":[{"severity":"low|medium|high|critical","location":"path:line","evidence":"specific evidence","proposed_correction":"specific fix"}]}. A pass requires no findings or unverified checks; an incomplete review sets passed:false and lists unverified checks in an unverified string array. A complete failure requires findings. Report concrete in-scope defects; distinguish demonstrated bugs, missing verification and optional suggestions without waiving project policy. Check corrections for regressions, not unrelated redesign. Output size budget: the JSON review must be at most ${REVIEW_BYTE_LIMIT} bytes, or you will be asked to condense it. Quote the smallest decisive snippet per finding; prefer a precise location plus a one-sentence correction over long prose, and never omit a finding to save space. Soft time budget: aim for a verdict within ${record.review_soft_override ?? record.spec.supervision?.review_soft_seconds ?? Math.min(600,(record.review_seconds_override ?? record.spec.supervision?.max_review_seconds ?? 1200)*0.8)} seconds or 20 tool calls; return explicit unverified items rather than exploring indefinitely. Use tighter role-specific or remaining-run budgets where supplied. No runtime reminder is promised. This is an adversarial review, not a summary.`;
     const label = laneKey(lane, `reviewer-${i}-round-${lane.round}`);
     const assignment = `${lane.slot ? `${lane.slot} · ` : ""}review · round ${lane.round} · reviewer ${i + 1}/${count}`;
     const profile = profiles[i];
@@ -2118,7 +2153,7 @@ async function performReviews(config: Config, record: RunRecord, lane: TaskLane,
     const tools = workerTools(config, record, label, lane.reviewer_credential_files[i]);
     let text = await launch(record, config, label, "reviewer", cwd, lane.reviewer_credential_files[i], assignment,
       `${prompt}${scope}${workerToolPrompt(tools)}
-COPY exact finding IDs byte-for-byte from the prior-round evidence when reconciling; never retype an ID.`, profile, lane.previous_finding_ids, tools);
+Cite prior findings by their ref number; the controller resolves the exact identity.`, profile, lane.previous_finding_ids, tools);
     if (preset) {
       const toolCalls = countWorkerToolCalls(record.workers[label]?.log);
       const minutes = (Date.now() - startedAt) / 60_000;
@@ -2133,6 +2168,7 @@ COPY exact finding IDs byte-for-byte from the prior-round evidence when reconcil
       throw new Error(`Reviewer ${i + 1} did not end with valid JSON${failureHint(log)}; inspect ${log} before resuming.`);
     }
     if (!reviewValid(review)) throw new Error(`Reviewer ${i + 1} returned an invalid review; retain session for recovery.`);
+    review = await bindFindingReferences(record, config, lane, review, reconciliation, label, cwd, i, profile, tools);
     // A mistyped finding ID is a transcription slip the reviewer can fix: it holds the
     // correct IDs in its prompt. Tell it exactly which ID is wrong and the likely
     // intended one, up to REVIEW_SCOPE_REVISION_LIMIT times, then fail loudly.
@@ -2145,8 +2181,8 @@ COPY exact finding IDs byte-for-byte from the prior-round evidence when reconcil
       const scopeLabel = `${label}-scope-${scopeAttempt + 1}`;
       const scopePrompt = `Your review JSON was rejected: ${scopeErrors.join("; ")}.\n`
         + `Reply with ONLY the same JSON object, changing no verdict, no finding, and no other field. `
-        + `The only eligible prior-round IDs are:\n${(lane.previous_finding_ids ?? []).join("\n")}\n`
-        + `Copy the intended ID exactly from that list, character for character. If a resolved_findings entry does not correspond to one of them, remove that entry instead of inventing an ID.`;
+        + `The only eligible prior findings are these refs:\n${reconciliation.map((group, index) => `${index + 1}: ${group.resolution ?? group.classification}`).join("\n") || "(none)"}\n`
+        + `Use one of those ref numbers. If a resolved_findings entry does not correspond to one of them, remove that entry instead of guessing.`;
       const scopeText = await launch(record, config, scopeLabel, "reviewer", cwd, lane.reviewer_credential_files[i],
         `${assignment} · id correction ${scopeAttempt + 1}/${REVIEW_SCOPE_REVISION_LIMIT}`, scopePrompt, profile, lane.previous_finding_ids, tools);
       let scopeReview: Review;
@@ -2447,9 +2483,19 @@ async function nudgeForRegressionFooter(config:Config,record:RunRecord,lane:Task
     + `Reply with ONLY the footer lines, one per file, in this exact shape and nothing else:\n`
     + `TESSELATE_REGRESSION {"path":"<file from the list above>","command":"node <same file>"}\n\n`
     + `Use the path exactly as listed. Do not create a commit, do not edit files, and do not include an action_id: the controller attributes the regression to the open correction itself.`;
-  const reply = await launch(record, config, label, "coder", lane.workspace_dir, lane.coder_credential_file,
+  let reply = await launch(record, config, label, "coder", lane.workspace_dir, lane.coder_credential_file,
     "regression footer", prompt);
-  const lines = reply.split(/\r?\n/).filter(line => line.trim().startsWith("TESSELATE_REGRESSION "));
+  const footer = (text: string) => text.split(/\r?\n/).filter(line => line.trim().startsWith("TESSELATE_REGRESSION "));
+  let lines = footer(reply);
+  // A reply that names no footer is a formatting miss, not a failed correction:
+  // the coder already committed the work, so ask once more in place rather than
+  // replaying the round.
+  if (!lines.length) {
+    reply = await launch(record, config, `${label}-restate`, "coder", lane.workspace_dir, lane.coder_credential_file,
+      "regression footer · restated",
+      `${prompt}\nYour previous reply contained no TESSELATE_REGRESSION line. Reply again with only the footer lines for these files:\n${files.join("\n")}`);
+    lines = footer(reply);
+  }
   if (!lines.length) return undefined;
   const summary = `${lane.coder_summary ?? ""}\n${lines.join("\n")}`;
   const previous = lane.coder_summary;

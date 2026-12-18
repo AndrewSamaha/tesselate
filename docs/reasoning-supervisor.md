@@ -298,6 +298,13 @@ new implementation run and not permission to fabricate a pass.
   An unrelated task's Continue cannot dispatch work. Unresolved questions and
   stops block affected dispatch; current-spec completion and independent reviews
   remain separate from a model's Ready recommendation.
+- Context is bound at dispatch. The controller holds finding, action and attempt
+  identities, so a reviewer cites a prior finding by the short ref supplied in its
+  prompt and the controller resolves the exact identity; a citation outside the
+  listed refs is corrected in place or left unverified, never mapped to a different
+  finding by guesswork. A coder names the open correction implicitly, and a missing
+  `TESSELATE_REGRESSION` footer is one formatting correction turn rather than a
+  replayed round.
 - Immutable manifests include current specification and queued instructions;
   live controls do not rewrite them. Old attempt controls do not control a retry.
   A prompt binding, observed launch, model acknowledgment and implementation
