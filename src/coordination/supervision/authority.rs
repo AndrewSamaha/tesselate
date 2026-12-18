@@ -857,6 +857,15 @@ pub(super) fn apply(
             ) {
                 return Ok(());
             }
+            // A reservation is also legal input to a dispatch that has not happened yet:
+            // the owner reserves, then binds a prompt, then launches. Closing such a
+            // reservation because it has no delivery yet would kill live work, so an
+            // attempt inside its deadline is only settled from a receipt.
+            if a.deadline_at > Utc::now() && a.receipt.is_none() {
+                return Err(invalid(
+                    "reconciliation-blocked: the attempt is inside its deadline and has no receipt",
+                ));
+            }
             let launched = state
                 .deliveries
                 .iter()

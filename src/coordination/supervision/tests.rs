@@ -894,9 +894,11 @@ fn a_rejected_attempt_intake_leaves_nothing_behind() {
 }
 
 #[test]
-fn reconcile_closes_a_pre_launch_reservation_without_a_receipt() {
+fn reconcile_closes_a_pre_launch_reservation_after_its_deadline() {
     let f = Fixture::new();
     f.initialize(Phase::Implementation);
+    // A reservation cannot be created already expired, so age it: this is the
+    // pre-launch crash whose deadline passed before anyone resumed.
     let now = Utc::now();
     let attempt = ExecutionAttempt {
         id: Uuid::new_v4(),
@@ -913,6 +915,10 @@ fn reconcile_closes_a_pre_launch_reservation_without_a_receipt() {
     f.command(Command::ReserveAttempt {
         attempt: attempt.clone(),
     });
+    let mut aged = f.state();
+    aged.attempts[0].started_at = Utc::now() - chrono::Duration::minutes(40);
+    aged.attempts[0].deadline_at = Utc::now() - chrono::Duration::minutes(10);
+    recovery_store(&f, EntityKind::Supervision, f.run.0.to_string(), json!(aged));
     let state = f.command(Command::ReconcileAttempt {
         attempt_id: attempt.id,
     });
@@ -987,10 +993,42 @@ fn reconcile_refuses_an_unreceipted_launch_before_its_deadline() {
         )
         .unwrap_err();
     assert!(
-        format!("{error}").contains("no terminal receipt"),
+        format!("{error}").contains("inside its deadline"),
         "{error}"
     );
     assert_eq!(f.state().attempts[0].outcome, AttemptOutcome::Running);
+}
+
+#[test]
+fn reconcile_never_closes_a_reservation_that_may_still_be_dispatched() {
+    let f = Fixture::new();
+    f.initialize(Phase::Implementation);
+    let now = Utc::now();
+    let attempt = ExecutionAttempt {
+        id: Uuid::new_v4(),
+        label: "default-worker".into(),
+        role: "coder".into(),
+        task_id: None,
+        recovery: None,
+        started_at: now,
+        deadline_at: now + chrono::Duration::minutes(30),
+        outcome: AttemptOutcome::Reserved,
+        receipt: None,
+        retry_authorized: None,
+    };
+    f.command(Command::ReserveAttempt { attempt: attempt.clone() });
+    // The owner reserves, then binds a prompt, then launches. A resume in between
+    // must not close the attempt the owner is about to dispatch.
+    let error = f
+        .command_as(
+            &f.ctx,
+            Command::ReconcileAttempt {
+                attempt_id: attempt.id,
+            },
+        )
+        .unwrap_err();
+    assert!(format!("{error}").contains("inside its deadline"), "{error}");
+    assert_eq!(f.state().attempts[0].outcome, AttemptOutcome::Reserved);
 }
 
 #[test]
