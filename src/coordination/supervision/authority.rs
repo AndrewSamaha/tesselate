@@ -94,15 +94,20 @@ pub(super) fn register_regression(
             Err(invalid("immutable regression plan identity conflict"))
         };
     }
+    // A correction recorded under an earlier specification revision still owns the
+    // findings it raised: an amendment does not retire them, and the regression the
+    // coder wrote is evidence about that same correction. Requiring the current
+    // revision rejected a valid footer with a bare "resource not found".
     let action = state
         .actions
         .iter()
-        .find(|a| {
-            a.id == plan.action_id
-                && a.spec_revision == state.current().revision
-                && matches!(a.decision.decision, Action::Correct { .. })
-        })
-        .ok_or(CoreError::NotFound)?;
+        .find(|a| a.id == plan.action_id && matches!(a.decision.decision, Action::Correct { .. }))
+        .ok_or_else(|| {
+            invalid(format!(
+                "regression names correction {} which is not a recorded correction on this run",
+                plan.action_id
+            ))
+        })?;
     let task = action
         .task_id
         .ok_or_else(|| invalid("regression needs task scope"))?;
@@ -1119,8 +1124,13 @@ pub(super) fn resolve_findings(
     let action = state
         .actions
         .iter()
-        .find(|a| a.id == resolution.action_id && a.spec_revision == state.current().revision)
-        .ok_or(CoreError::NotFound)?;
+        .find(|a| a.id == resolution.action_id)
+        .ok_or_else(|| {
+            invalid(format!(
+                "resolution names correction {} which is not a recorded correction on this run",
+                resolution.action_id
+            ))
+        })?;
     let task = action
         .task_id
         .ok_or_else(|| invalid("correction lacks task scope"))?;

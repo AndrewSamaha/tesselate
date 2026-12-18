@@ -2096,6 +2096,72 @@ fn expired_assessment_windows_cannot_be_started() {
     assert_eq!(state.checkpoints.last().unwrap().attempts, 1);
 }
 
+#[test]
+fn a_regression_registers_against_a_correction_from_an_earlier_revision() {
+    let (f, checkpoint) = recovery_fixture();
+    // The fixture's correction is recorded under revision 1; a later amendment moves
+    // the run to revision 2. The correction still owns its findings, so a footer the
+    // coder writes for it must register rather than fail as not found.
+    let action = f.state().actions[0].clone();
+    assert_eq!(action.spec_revision, 1);
+    let mut specification = f.state().current().content.clone();
+    specification.scope = "amended scope".into();
+    f.command(Command::Preview {
+        id: Uuid::new_v4(),
+        specification,
+        classification: Amendment::Engineering,
+        adoption: false,
+        context: json!({"amendment": "later"}),
+    });
+    let preview = f.state().previews.last().unwrap().clone();
+    let approved = PreviewAnswer {
+        approve: true,
+        human_source: "fixture amendment".into(),
+        actor: f.ctx.actor_id(),
+        at: Utc::now(),
+    };
+    let mut state = f.state();
+    state.previews.last_mut().unwrap().answer = Some(approved);
+    recovery_store(&f, EntityKind::Supervision, f.run.0.to_string(), json!(state));
+    let p = f.state().previews.last().unwrap().clone();
+    f.command(Command::ApplyPreview { preview_id: p.id, preview_hash: p.hash.clone() });
+    assert_eq!(f.state().current().revision, 2, "the run has moved past the correction's revision");
+
+    let mut plan = RegressionPlan {
+        id: String::new(),
+        action_id: action.id.clone(),
+        finding_ids: action.decision.finding_groups.iter().flat_map(|g| g.finding_ids.clone()).collect(),
+        source: checkpoint.candidate.unwrap(),
+        path: ".tesselate-regressions/earlier-revision.cjs".into(),
+        command: "node .tesselate-regressions/earlier-revision.cjs".into(),
+        content: "process.exit(1);\n".into(),
+        payload_hash: String::new(),
+    };
+    plan.payload_hash = format!("{:x}", Sha256::digest(plan.content.as_bytes()));
+    plan.id = digest(&(&plan.action_id, &plan.source, &plan.command, &plan.path, &plan.payload_hash)).unwrap();
+    let state = f.command(Command::RegisterRegression { plan: plan.clone() });
+    assert!(state.regression_plans.iter().any(|registered| registered.id == plan.id));
+}
+
+#[test]
+fn a_regression_for_an_unknown_correction_names_the_object() {
+    let (f, checkpoint) = recovery_fixture();
+    let mut plan = RegressionPlan {
+        id: String::new(),
+        action_id: "not-a-recorded-correction".into(),
+        finding_ids: vec![FindingId::new()],
+        source: checkpoint.candidate.unwrap(),
+        path: ".tesselate-regressions/unknown.cjs".into(),
+        command: "node .tesselate-regressions/unknown.cjs".into(),
+        content: "process.exit(1);\n".into(),
+        payload_hash: String::new(),
+    };
+    plan.payload_hash = format!("{:x}", Sha256::digest(plan.content.as_bytes()));
+    plan.id = digest(&(&plan.action_id, &plan.source, &plan.command, &plan.path, &plan.payload_hash)).unwrap();
+    let error = f.command_as(&f.ctx, Command::RegisterRegression { plan }).unwrap_err();
+    assert!(error.to_string().contains("not-a-recorded-correction"), "{error}");
+}
+
 fn shared_plan_evidence_fixture() -> (Fixture, RegressionPlan, CheckEvidence) {
     let (f, checkpoint) = recovery_fixture();
     let action = f.state().actions[0].clone();
