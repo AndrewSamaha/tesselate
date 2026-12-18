@@ -13,4 +13,14 @@ assert.ok(source.includes("const openActions=(state.actions ?? []).filter"),
   "registration must infer the attribution from open corrections");
 assert.ok(source.includes("if (raw.action_id !== undefined && !openActionIds.has(raw.action_id))"),
   "a supplied action_id is still validated");
+
+// Only a test the correction adds can be overlaid on the pre-fix source. Offering a
+// file that already existed at the candidate makes the footer fail for a reason
+// unrelated to the finding, which cost a whole coder round.
+assert.ok(source.includes("const listRegressions = (sha: string) =>"),
+  "the footer offer must compare both commits");
+assert.ok(source.includes('.filter(line => !before.includes(line));'),
+  "a footer must only be offered for regressions new relative to the correction candidate");
+assert.ok(source.includes("adds no new .tesselate-regressions test relative to"),
+  "a footer request that cannot be satisfied names why instead of asking the coder");
 console.log("regression footer inference present");

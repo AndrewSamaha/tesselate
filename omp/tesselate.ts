@@ -2492,12 +2492,21 @@ async function regressionProbe(config:Config,record:RunRecord,lane:TaskLane,head
 // touched, so a coder that already did the work can comply cheaply.
 async function nudgeForRegressionFooter(config:Config,record:RunRecord,lane:TaskLane,
     action:{id:string}, findingIds:string[]):Promise<RegressionPlan|undefined> {
-  const listing = await git(record.repository, "ls-tree", "-r", "--name-only", lane.last_head!, "--", ".tesselate-regressions")
-    .catch(error => { throw new Error(`cannot list committed regressions for ${lane.last_head}: ${cleanError(error)}`); });
+  const listRegressions = (sha: string) => git(record.repository, "ls-tree", "-r", "--name-only", sha, "--", ".tesselate-regressions")
+    .catch(error => { throw new Error(`cannot list committed regressions for ${sha}: ${cleanError(error)}`); });
+  const listing = await listRegressions(lane.last_head!);
+  // Only a test the correction itself adds can be overlaid onto the pre-fix source:
+  // a file that already existed at the correction's candidate cannot be replayed
+  // before the fix, so offering it as a footer would fail for a reason unrelated
+  // to the finding. The candidate is the pre-fix commit the correction starts from.
+  const before = action.candidate
+    ? (await listRegressions(action.candidate.commit_id)).split("\n").map(line => line.trim())
+    : [];
   const files = listing.split("\n").map(line => line.trim())
-    .filter(line => /^\.tesselate-regressions\/[\w.-]+\.(?:cjs|mjs|js|ts)$/.test(line));
+    .filter(line => /^\.tesselate-regressions\/[\w.-]+\.(?:cjs|mjs|js|ts)$/.test(line))
+    .filter(line => !before.includes(line));
   if (!files.length) {
-    throw new Error(`commit ${lane.last_head} has no committed .tesselate-regressions test, so a footer cannot be declared`);
+    throw new Error(`commit ${lane.last_head} adds no new .tesselate-regressions test relative to ${action.candidate?.commit_id ?? "its candidate"}, so a fail-before/pass-after footer cannot be declared`);
   }
   const label = laneKey(lane, `regression-footer-${lane.round}`);
   const prompt = `Your correction commit ${lane.last_head} includes regression tests but no TESSELATE_REGRESSION footer, so the controller cannot run them.\n`
