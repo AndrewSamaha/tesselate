@@ -2991,7 +2991,7 @@ The summary must be at most ${ADVISORY_SUMMARY_LIMIT} characters. Include the op
             state.results[worker.id] = { summary: review.summary };
           }
           state.results[node.id] = { commit: lane.last_head, diff: laneDiff(config, record, lane),
-            summary: exempt ? `${node.role} submitted ${lane.last_head}; reviewers were exempted for this node by explicit graph policy.`
+            summary: exempt ? `${node.role} submitted ${lane.last_head}; not independently reviewed - the graph declares no reviewers for this node, so its work is unverified by policy.`
               : `${node.role} submitted ${lane.last_head}; independent reviews passed.` };
         }
         save(record, config);
@@ -3601,7 +3601,9 @@ function completionSummary(record: RunRecord): string {
   if (record.phase === "done") {
     const head = record.last_head ? ` at ${record.last_head}` : "";
     const validation = record.validation_passed ? "validation passed" : "validation not verified";
-    return `Tesselate run ${record.run_id}: done. Integration branch ${record.branch}${head}; ${validation}. No push or main merge.`;
+    const exempt = (record.graph?.graph.nodes ?? []).filter(node => node.kind === "code" && node.reviews === "none").map(node => node.id);
+    const review = exempt.length ? `; not independently reviewed: ${exempt.join(", ")}` : "";
+    return `Tesselate run ${record.run_id}: done. Integration branch ${record.branch}${head}; ${validation}${review}. No push or main merge.`;
   }
   if (record.error) return `Tesselate run ${record.run_id} paused: ${record.error}`;
   const waiting = record.graph?.waiting;
