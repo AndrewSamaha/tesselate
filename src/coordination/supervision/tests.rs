@@ -1069,6 +1069,39 @@ fn reconcile_consumes_a_verified_terminal_receipt() {
 }
 
 #[test]
+fn reconcile_settles_a_runner_that_failed_to_spawn() {
+    let f = Fixture::new();
+    f.initialize(Phase::Implementation);
+    let now = Utc::now() - chrono::Duration::minutes(5);
+    let attempt = ExecutionAttempt {
+        id: Uuid::new_v4(),
+        label: "default-worker".into(),
+        role: "coder".into(),
+        task_id: None,
+        recovery: None,
+        started_at: now,
+        deadline_at: now + chrono::Duration::minutes(30),
+        outcome: AttemptOutcome::Reserved,
+        receipt: None,
+        retry_authorized: None,
+    };
+    f.command(Command::ReserveAttempt { attempt: attempt.clone() });
+    let path = std::env::temp_dir().join(format!("tesselate-spawn-{}.json", Uuid::new_v4()));
+    std::fs::write(&path, serde_json::to_vec(&json!({
+        "id": attempt.id, "launched": false, "finished_at": Utc::now().to_rfc3339(),
+        "code": null, "signal": null, "timed_out": false, "cancelled": false,
+        "error": "spawn ENOENT", "log_hash": digest(&"log").unwrap(),
+    })).unwrap()).unwrap();
+    let mut state = f.state();
+    state.attempts[0].receipt = Some(path.display().to_string());
+    recovery_store(&f, EntityKind::Supervision, f.run.0.to_string(), json!(state));
+    let state = f.command(Command::ReconcileAttempt { attempt_id: attempt.id });
+    assert_eq!(state.attempts[0].outcome, AttemptOutcome::Failed);
+    assert!(state.attempts[0].receipt.as_deref().is_some_and(|r| r.contains("no process was launched")));
+    std::fs::remove_file(path).ok();
+}
+
+#[test]
 fn reconcile_refuses_a_receipt_for_another_attempt() {
     let f = Fixture::new();
     f.initialize(Phase::Implementation);

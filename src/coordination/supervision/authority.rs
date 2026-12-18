@@ -872,8 +872,12 @@ pub(super) fn apply(
             // receipt, only an attempt that never launched can be closed early; a
             // launched attempt stays open until its deadline because it may still run.
             let (outcome, reason) = match recorded {
+                Some(receipt) if receipt["id"] == json!(a.id) && receipt["launched"] != json!(true) => (
+                    AttemptOutcome::Failed,
+                    format!("reconciled: no process was launched; runner recorded {} at {}", receipt["error"], receipt["finished_at"]),
+                ),
                 Some(receipt) => {
-                    if receipt["id"] != json!(a.id) || receipt["launched"] != json!(true) {
+                    if receipt["id"] != json!(a.id) {
                         return Err(invalid(
                             "retained receipt does not describe this launch; preserve it for inspection",
                         ));
