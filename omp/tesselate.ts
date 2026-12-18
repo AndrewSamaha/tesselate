@@ -1030,7 +1030,7 @@ async function supervisorPacket(config:Config,record:RunRecord,state:Supervision
 }
 
 // The packet carries the claims a decision needs; the artifact holds the prose.
-function packetReview(review: ReviewState, fullArtifactId: string | null) {
+export function packetReview(review: ReviewState, fullArtifactId: string | null) {
   const body = JSON.stringify(review);
   const claims = { id:review.id, round_id:review.round_id, reviewer:review.reviewer, task_author:review.task_author,
     required_reviewers:review.required_reviewers, candidate:review.candidate, passed:review.passed,
@@ -3439,7 +3439,7 @@ export function runState(record: RunRecord): RunState {
 
 // One answer to what is running, what last completed, what is blocked, who can
 // unblock it and how. The condition and remedy are named, not implied.
-function statusBlock(record: RunRecord, state: RunState, waiting: unknown, checkpoint?: SupervisionSnapshot["checkpoints"][number]) {
+export function statusBlock(record: RunRecord, state: RunState, waiting: unknown, checkpoint?: SupervisionSnapshot["checkpoints"][number]) {
   const active = Object.entries(record.workers).filter(([, worker]) => !worker.finished && worker.pid && running(worker)).map(([label]) => label);
   const last = (record.graph?.graph.nodes ?? []).filter(node => Object.hasOwn(record.graph!.results, node.id)).at(-1);
   const blocked =
@@ -3461,7 +3461,7 @@ function statusBlock(record: RunRecord, state: RunState, waiting: unknown, check
 }
 // A machine-readable attention signal, derived from the authoritative status rather
 // than a second account of it. A driver can subscribe to this instead of polling.
-function attentionSignal(run: { run_id: string; state: RunState; updated: number } & ReturnType<typeof statusBlock>) {
+export function attentionSignal(run: { run_id: string; state: RunState; updated: number } & ReturnType<typeof statusBlock>) {
   if (!["needs-approval", "needs-driver", "needs-retry", "stopped"].includes(run.state)) return null;
   return { run_id: run.run_id, sequence: run.updated, event: `attention.${run.state}`, condition: run.blocked?.condition ?? null,
     object: run.blocked?.object ?? null, unblocked_by: run.unblocked_by, remedies: run.remedies };
