@@ -1,6 +1,6 @@
 # Recovery and traceability specification
 
-Status: Agreed direction. W1-W4 implemented; W5 pending.
+Status: W1-W5 implemented on `fix/supervision-run-robustness`.
 Date: 2026-12-18
 Source: the Bitwars acceleration retrospective
 (`bitwars/docs/retrospectives/tesselate-acceleration-launch-2026-12-17.md`), which
@@ -201,6 +201,19 @@ Each scenario runs end to end against a coordinator with no manual intervention.
 | Acceptance edit | New revision with human approval; prior evidence retained and labelled |
 | Blocked status | Names the condition, the object, and the supported remedy |
 | Attention signal | Driver notified without polling; event sequence replays the path |
+
+## Implementation record
+
+| Item | Behaviour now | Checked by |
+| --- | --- | --- |
+| W1 | `reserved → running` on observed launch only; `reconcile_attempt` settles from a terminal receipt, a failed-spawn receipt, or a reservation that never launched; `resume` reconciles every open attempt first and clears a failure a pre-launch reservation caused | six coordinator tests in `supervision/tests.rs`, `omp/tests/open-attempt-recovery.test.ts` |
+| W2 | reviewers cite prior findings by ref number and the controller binds identities; an unlisted ref gets one bounded clarification or stays unverified; a missing regression footer gets one correction turn | `omp/tests/finding-references.test.ts`, `omp/tests/review-retry-safety.test.ts` |
+| W3 | a reshaped graph still passes review policy; a code node without reviewers is reported as not independently reviewed in its result and the completion summary | `omp/tests/plan-edit-authority.test.ts`, `omp/tests/review-exemption.test.ts` |
+| W4 | oversized review bodies are immutable artifacts referenced by ID; the truncation fallback is removed; packets separate failed from never-run checks | `omp/tests/finding-references.test.ts`, `omp/tests/review-size.test.ts` |
+| W5 | `idle` is distinct from `needs-driver`; status names condition, object, `unblocked_by` and remedies; a discriminating attention signal is null unless a person or driver is genuinely needed | `omp/tests/status-signal.test.ts`, `omp/tests/run-state.test.ts`, `src/status.rs` |
+
+Known limits: the attention signal is derived from status rather than a separate
+subscription stream, and the lightweight resume path does not reconcile attempts.
 
 ## Open questions
 
