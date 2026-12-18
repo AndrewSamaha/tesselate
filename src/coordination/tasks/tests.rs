@@ -292,6 +292,7 @@ fn create_run_replays_and_dependency_unblocks_atomically() {
     let run_request = CreateRun {
         project_id: project,
         goal: "ship feature".into(),
+        policy: None,
     };
     let run_key = IdempotencyKey("create-run".into());
     let first = engine
@@ -473,6 +474,7 @@ fn concurrency_and_retry_limits_are_enforced() {
         .create_run(
             &supervisor,
             CreateRun {
+                policy: None,
                 project_id: project,
                 goal: "work".into(),
             },
@@ -590,6 +592,7 @@ fn renewal_between_expiry_read_and_reassignment_commit_is_fenced() {
         .create_run(
             &supervisor,
             CreateRun {
+                policy: None,
                 project_id: project,
                 goal: "lease race".into(),
             },
@@ -709,6 +712,7 @@ fn available_work_allows_supervisors_and_persists_expired_run_stop() {
         .create_run(
             &supervisor,
             CreateRun {
+                policy: None,
                 project_id: project,
                 goal: "expires".into(),
             },
@@ -824,6 +828,7 @@ fn human_gate_receives_specific_run_completion_context() {
         .create_run(
             &supervisor,
             CreateRun {
+                policy: None,
                 project_id: project,
                 goal: "complete".into(),
             },
@@ -861,6 +866,7 @@ fn coder_cannot_create_run() {
         engine(db).create_run(
             &ctx,
             CreateRun {
+                policy: None,
                 project_id: project,
                 goal: "x".into()
             },
@@ -1292,6 +1298,7 @@ fn driver_attachment_history_fences_stale_sessions_and_survives_reopen() {
         .create_run(
             &supervisor,
             CreateRun {
+                policy: None,
                 project_id: project,
                 goal: "driver run".into(),
             },
@@ -1440,7 +1447,7 @@ fn only_the_attached_session_or_a_supervisor_can_detach_a_driver() {
         std::sync::Arc::new(Stale(stale.clone())),
     );
     let run = engine
-        .create_run(&supervisor, CreateRun { project_id: project, goal: "recover".into() },
+        .create_run(&supervisor, CreateRun { project_id: project, goal: "recover".into(), policy: None },
             IdempotencyKey("run".into()))
         .unwrap()
         .value;
@@ -1489,7 +1496,7 @@ fn driver_choice_requires_attachment_and_records_the_selection() {
     let project = seed_project(&db, &supervisor);
     let engine = engine(db.clone());
     let run = engine
-        .create_run(&supervisor, CreateRun { project_id: project, goal: "choose".into() },
+        .create_run(&supervisor, CreateRun { project_id: project, goal: "choose".into(), policy: None },
             IdempotencyKey("run".into()))
         .unwrap()
         .value;
@@ -1520,7 +1527,7 @@ fn select_candidate_requires_an_attached_driver() {
     let project = seed_project(&db, &supervisor);
     let engine = engine(db.clone());
     let run = engine
-        .create_run(&supervisor, CreateRun { project_id: project, goal: "compare".into() },
+        .create_run(&supervisor, CreateRun { project_id: project, goal: "compare".into(), policy: None },
             IdempotencyKey("run".into()))
         .unwrap()
         .value;

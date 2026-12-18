@@ -1265,11 +1265,17 @@ export async function extendPolicy(config: Config, record: RunRecord, request: {
   review_seconds?: number; worker_seconds?: number; retry_timed_out?: string[];
   attempts_per_label?: number; review_quorum?: number; task_id?: string; candidate?: string;
   repair?: { authorize: boolean };
+  min_independent_reviewers?: number; max_review_rounds?: number;
+  max_task_retries?: number; max_concurrent_assignments?: number;
 }) {
   const policy = {reason:request.reason,grant_id:request.grant_id ?? null,human_source:request.human_source ?? null,
     extend_run_hours:request.extend_run_hours ?? null,review_seconds:request.review_seconds ?? null,worker_seconds:request.worker_seconds ?? null,
     retry_timed_out:request.retry_timed_out ?? [],attempts_per_label:request.attempts_per_label ?? null,
     review_quorum:request.review_quorum ?? null,task_id:request.task_id ?? null,
+    min_independent_reviewers:request.min_independent_reviewers ?? null,
+    max_review_rounds:request.max_review_rounds ?? null,
+    max_task_retries:request.max_task_retries ?? null,
+    max_concurrent_assignments:request.max_concurrent_assignments ?? null,
     candidate:request.candidate ? {repository_id:record.repository_id,commit_id:request.candidate} : null,
     repair:request.repair ?? null};
   // Each human repair answer is a distinct decision; replaying an identical

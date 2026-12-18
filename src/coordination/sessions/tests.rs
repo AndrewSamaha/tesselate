@@ -396,6 +396,7 @@ fn lease_generation_is_revision_fenced_against_reassignment_and_workspace_is_ret
         .create_run(
             &f.supervisor,
             CreateRun {
+                policy: None,
                 project_id: project(&f).id,
                 goal: "test lease".into(),
             },
@@ -640,6 +641,7 @@ fn messages_resume_after_restart_in_order_and_cli_cannot_send_them() {
         .create_run(
             &f.supervisor,
             CreateRun {
+                policy: None,
                 project_id: project.id,
                 goal: "messaging".into(),
             },

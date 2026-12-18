@@ -1195,6 +1195,7 @@ completion_approval = {completion_gate}
             .create_run(
                 &supervisor,
                 CreateRun {
+            policy: None,
                     project_id: project,
                     goal: "workspace".into(),
                 },

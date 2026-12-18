@@ -193,6 +193,7 @@ fn run_request_and_snapshot_contract_include_goal_and_limits() {
     let request = CreateRun {
         project_id: ProjectId::new(),
         goal: "ship feature".into(),
+        policy: None,
     };
     let value = serde_json::to_value(request).unwrap();
     assert_eq!(value["goal"], "ship feature");
@@ -219,6 +220,7 @@ fn run_request_and_snapshot_contract_include_goal_and_limits() {
         deadline_extensions: vec![],
         review_seconds: None,
         worker_seconds: None,
+        policy: None,
     };
     let value = serde_json::to_value(run).unwrap();
     assert_eq!(value["limits"]["max_task_retries"], 2);

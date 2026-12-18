@@ -745,6 +745,7 @@ mod tests {
             "project.created",
         );
         let run = Run {
+            policy: None,
             id: RunId::new(),
             project_id: project.id,
             goal: "goal".into(),

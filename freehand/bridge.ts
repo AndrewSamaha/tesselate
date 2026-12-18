@@ -67,7 +67,7 @@ async function main(): Promise<void> {
     await: ["run_id", "until", "timeout_seconds"],
     reconcile: ["run_id", "apply"],
     steer: ["run_id", "worker", "kind", "note"], prune: ["run_id"],
-    extend: ["run_id","reason","grant_id","human_source","extend_run_hours","review_seconds","worker_seconds","retry_timed_out","attempts_per_label","review_quorum","task_id","repair"],
+    extend: ["run_id","reason","grant_id","human_source","extend_run_hours","review_seconds","worker_seconds","retry_timed_out","attempts_per_label","review_quorum","task_id","repair","min_independent_reviewers","max_review_rounds","max_task_retries","max_concurrent_assignments"],
   }[action];
   if (!allowed || Object.keys(request).some(key => key !== "repo" && !allowed.includes(key))) throw new Error(`Unknown ${action} request field.`);
   const id = string(request.run_id, "run_id", true);

@@ -81,6 +81,7 @@ fn seed_run(db: &Database, ctx: &SessionContext, run_id: RunId) -> ProjectId {
         role: ctx.role(),
     };
     let run = Run {
+            policy: None,
         id: run_id,
         project_id,
         goal: "fixture run goal".into(),

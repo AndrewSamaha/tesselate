@@ -110,7 +110,7 @@ pub struct AuthorizationGrant {
     pub event_id: EventId,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct DelegatedPolicy {
     #[serde(default)]
@@ -127,6 +127,16 @@ pub struct DelegatedPolicy {
     pub worker_seconds: Option<u32>,
     #[serde(default)]
     pub retry_timed_out: Vec<String>,
+    /// Run-scoped policy changes. Each named setting is an audited grant action, so a
+    /// driver can adapt the run without editing the project file for every run.
+    #[serde(default)]
+    pub min_independent_reviewers: Option<u32>,
+    #[serde(default)]
+    pub max_review_rounds: Option<u32>,
+    #[serde(default)]
+    pub max_task_retries: Option<u32>,
+    #[serde(default)]
+    pub max_concurrent_assignments: Option<u32>,
     #[serde(default)]
     pub attempts_per_label: Option<u32>,
     #[serde(default)]
@@ -1016,6 +1026,9 @@ pub(super) fn apply_delegated(
     if request.review_seconds.is_some() || request.worker_seconds.is_some() { actions.push(GrantAction::BudgetChange); }
     if request.review_quorum.is_some() { actions.push(GrantAction::ReviewWaive); }
     if request.attempts_per_label.is_some() { actions.push(GrantAction::AttemptRetry); }
+    if request.max_review_rounds.is_some() || request.max_task_retries.is_some()
+        || request.max_concurrent_assignments.is_some() { actions.push(GrantAction::BudgetChange); }
+    if request.min_independent_reviewers.is_some() { actions.push(GrantAction::ReviewWaive); }
     if request.repair.is_some() { actions.push(GrantAction::AttemptRetry); }
     if !request.retry_timed_out.is_empty() { actions.push(GrantAction::ReviewRetry); }
     if actions.is_empty() { return Err(invalid("supply at least one delegated policy change")); }
@@ -1089,6 +1102,46 @@ pub(super) fn apply_delegated(
         }
         state.review_quorum = Some(quorum);
     }
+    if let Some(reviewers) = request.min_independent_reviewers {
+        // Lowering a quorum waives review capacity: the grant must state the floor.
+        if reviewers == 0 || reviewers > 16 {
+            return Err(invalid("min_independent_reviewers must be 1..=16"));
+        }
+        let floor = grant.scope.review_quorum_min.unwrap_or(u32::MAX);
+        if reviewers < floor {
+            return Err(invalid("min_independent_reviewers is below the floor authorized by this grant"));
+        }
+        run.policy = Some(crate::core::RunPolicy {
+            min_independent_reviewers: Some(reviewers),
+            ..run.policy.unwrap_or(crate::core::RunPolicy {
+                min_independent_reviewers: None, max_review_rounds: None,
+                max_task_retries: None, max_concurrent_assignments: None,
+            })
+        });
+    }
+    for (value, field) in [
+        (request.max_review_rounds, 0u8),
+        (request.max_task_retries, 1u8),
+        (request.max_concurrent_assignments, 2u8),
+    ] {
+        let Some(amount) = value else { continue };
+        if amount == 0 || amount > 64 {
+            return Err(invalid("run policy counts must be 1..=64"));
+        }
+        let mut policy = run.policy.unwrap_or(crate::core::RunPolicy {
+            min_independent_reviewers: None, max_review_rounds: None,
+            max_task_retries: None, max_concurrent_assignments: None,
+        });
+        match field {
+            0 => policy.max_review_rounds = Some(amount),
+            1 => policy.max_task_retries = Some(amount),
+            _ => policy.max_concurrent_assignments = Some(amount),
+        }
+        run.policy = Some(policy);
+    }
+    if let Some(amount) = request.max_review_rounds { run.limits.max_review_rounds = amount; }
+    if let Some(amount) = request.max_task_retries { run.limits.max_task_retries = amount; }
+    if let Some(amount) = request.max_concurrent_assignments { run.limits.max_concurrent_assignments = amount; }
     if let Some(repair) = &request.repair {
         if !repair.authorize {
             return Err(invalid("a repair grant must explicitly authorize reopening the exact task budget"));
