@@ -187,6 +187,12 @@ permission. The first two recover the assignment without duplicate work; the
 third stays blocked without a receipt. Run `reasoning-crash-reservation-commit`,
 `reasoning-crash-reserve`, and `reasoning-crash-launch-commit` with the same runner.
 
+The native completion-gate fixture also reproduces the retrospective's missing
+finding dispositions: it checks that the refusal identifies the task and only
+the undispositioned finding IDs, and names the authorized disposition operation.
+A second test checks deterministic, bounded output for larger finding sets.
+Run `cargo test --lib disposition` for the focused tests.
+
 The `reasoning-response-bound` fixture exhausts both correction calls with
 invalid patches, restarts, and verifies that no further call is spent. Detailed
 status reports the affected attempt and the used and allowed call counts; it

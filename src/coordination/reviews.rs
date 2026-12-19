@@ -857,13 +857,19 @@ impl ReviewCompletionGate for ReviewCoordinator {
             .into_iter()
             .map(|record| (record.disposition.finding_id, record))
             .collect::<HashMap<_, _>>();
-        if findings
-            .keys()
-            .any(|finding_id| !dispositions.contains_key(finding_id))
-        {
-            return Err(CoreError::Recoverable(
-                "every review finding needs a supervisor disposition".into(),
-            ));
+        let mut missing: Vec<_> = findings.keys()
+            .filter(|finding_id| !dispositions.contains_key(finding_id))
+            .map(|finding_id| finding_id.0.to_string())
+            .collect();
+        if !missing.is_empty() {
+            missing.sort_unstable();
+            let count = missing.len();
+            missing.truncate(20);
+            return Err(CoreError::Recoverable(format!(
+                "task {} has {} review finding(s) without a supervisor disposition: {}{}; inspect reviews.list for the task and use reviews.disposition with an authorized supervisor and an explicit outcome and reason for each missing finding",
+                task_id.0, count, missing.join(", "),
+                if count > missing.len() { "; additional IDs omitted" } else { "" }
+            )));
         }
         for (finding_id, record) in &findings {
             if matches!(dispositions[finding_id].disposition.disposition, DispositionKind::Fixed | DispositionKind::CorrectionRequired) {
