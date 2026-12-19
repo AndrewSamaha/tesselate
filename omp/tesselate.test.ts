@@ -314,8 +314,8 @@ function git(repo: string, ...args: string[]): string {
   return execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" }).trim();
 }
 
-function copyExtension(dir: string): string {
-  for (const name of ["tesselate.ts", "workflow.ts", "roles.ts"]) copyFileSync(join(here, name), join(dir, name));
+function copyExtension(dir: string, source = here): string {
+  for (const name of ["tesselate.ts", "workflow.ts", "roles.ts"]) copyFileSync(join(source, name), join(dir, name));
   return join(dir, "tesselate.ts");
 }
 
@@ -980,7 +980,13 @@ export async function runWorkflowSmoke(binary: string): Promise<void> {
 }
 
 type RecoveryObservation = {
-  point: "before_scoped_review" | "before_receipt_replay" | "final";
+  point: "before_scoped_review" | "after_first_transport_failure" | "before_receipt_replay" | "final";
+  recovery_outcome?: "stopped" | "admitted";
+  transport_blocker?: string;
+  first_output_tokens?: number;
+  first_finish_reason?: string | null;
+  scripted_retry_authorizations?: number;
+  clarified_unverified_checks?: number | null;
   workflow_state: string | null;
   coding_attempts: number;
   coder_launches: number;
@@ -1012,11 +1018,12 @@ function recoveryCounts(stateDir: string, call: (op: string, params: unknown) =>
     review_rounds: rounds.length,
     admitted_verdicts: verdicts.length,
     correction_calls_reserved: (state.review_corrections ?? []).flatMap(plan => plan.turns).length,
+    scripted_retry_authorizations: (state.review_corrections ?? []).filter(plan => plan.retry?.authorized_at).length,
     verdicts,
   };
 }
 
-export async function runReasoningSmoke(binary: string, capacity = 2, missingAck = false, detached = false, escalate = false, transition?: "verdict-feedback" | "verdict-unrepairable" | "verdict-truncated" | "verdict-legacy-cap" | "verdict-rate-limited" | "verdict-unknown-transport" | "scoped-recheck" | "response-recovery" | "response-auto" | "response-bound" | "delegated-policy" | "phase" | "adopt" | "timeout" | "final-only" | "retrieval" | "retrieval-notes" | "retrieval-repeat" | "correction-dispatch" | "crash-correction-dispatch" | "soft" | "crash-ack" | "crash-apply" | "crash-review" | "crash-reserve" | "crash-final-ack" | "crash-disposition" | "crash-validation" | "crash-complete" | "clarification" | "adopt-decline" | "adopt-verification" | "global-stop" | "crash-reservation-commit" | "crash-terminal-projection" | "new-regression" | "cross-round" | "two-corrections" | "alternative" | "crash-validation-live" | "crash-terminal-failure" | "review-policy" | "alternative-groups" | "crash-validation-reservation" | "launcher-recovery" | "public-status" | "fixture-repair" | "fixture-ambiguity" | "happy-path" | "stock-guidance" | "stock-cancel" | "stock-squad" | "stock-mismatched-ack" | "stock-unknown" | "checkpoint-recovery" | "shared-regression" | "shared-regression-crash" | "shared-regression-partial" | "shared-regression-legacy" | "driver-repair" | "readiness-reassessment" | "default-worker-deadline" | "resume-reconciliation" | "resume-pending-checkpoints" | "resume-auto-recovery" | "resume-malformed-recovery" | "resume-malformed-bound", observeRecovery?: (observation: RecoveryObservation) => void): Promise<void> {
+export async function runReasoningSmoke(binary: string, capacity = 2, missingAck = false, detached = false, escalate = false, transition?: "verdict-feedback" | "verdict-unrepairable" | "verdict-truncated" | "verdict-legacy-cap" | "verdict-rate-limited" | "verdict-unknown-transport" | "scoped-recheck" | "response-recovery" | "response-auto" | "response-bound" | "delegated-policy" | "phase" | "adopt" | "timeout" | "final-only" | "retrieval" | "retrieval-notes" | "retrieval-repeat" | "correction-dispatch" | "crash-correction-dispatch" | "soft" | "crash-ack" | "crash-apply" | "crash-review" | "crash-reserve" | "crash-final-ack" | "crash-disposition" | "crash-validation" | "crash-complete" | "clarification" | "adopt-decline" | "adopt-verification" | "global-stop" | "crash-reservation-commit" | "crash-terminal-projection" | "new-regression" | "cross-round" | "two-corrections" | "alternative" | "crash-validation-live" | "crash-terminal-failure" | "review-policy" | "alternative-groups" | "crash-validation-reservation" | "launcher-recovery" | "public-status" | "fixture-repair" | "fixture-ambiguity" | "happy-path" | "stock-guidance" | "stock-cancel" | "stock-squad" | "stock-mismatched-ack" | "stock-unknown" | "checkpoint-recovery" | "shared-regression" | "shared-regression-crash" | "shared-regression-partial" | "shared-regression-legacy" | "driver-repair" | "readiness-reassessment" | "default-worker-deadline" | "resume-reconciliation" | "resume-pending-checkpoints" | "resume-auto-recovery" | "resume-malformed-recovery" | "resume-malformed-bound", observeRecovery?: (observation: RecoveryObservation) => void, comparison?: { modulesDir: string; expect: "stopped" | "admitted" }): Promise<void> {
   binary = resolve(binary);
   const root = realpathSync(mkdtempSync(join(tmpdir(), "tesselate-reasoning-")));
   const repo = join(root, "sample"), state_dir = join(root, "state"), bin = join(root, "bin");
@@ -1066,7 +1073,7 @@ min_independent_reviewers = ${reviewerMinimum}
 `);
     cli("--credential-file", credential_file, "project", "register", "--config", projectConfig, "--idempotency-key", "fixture-project");
     const ensured = JSON.parse(cli("--credential-file", credential_file, "project", "ensure", "--repo", repo));
-    const ext = await import(pathToFileURL(copyExtension(root)).href);
+    const ext = await import(pathToFileURL(copyExtension(root, comparison?.modulesDir)).href);
     const config: import("./tesselate.ts").Config = { binary, state_dir, workspace_root: root, supervisor_credential_file: credential_file };
     const graph = { format: 1, nodes: [
       { id: "scout", kind: "advisory", role: "Contract scout", brief: "Read the contract" },
@@ -1165,13 +1172,31 @@ process.stdout.write(JSON.stringify({type:'result',status:'done',summary,model:'
         process.env.TESSELATE_CORRECTION_MODEL="fixture-review-model";
         process.env.TESSELATE_CORRECTION_URL=`http://127.0.0.1:${server.address().port}/v1/chat/completions`;
         const firstReceipt = join(state_dir, "omp-runs", id, `response-correction-${rejected.attempt_id}-1.json`);
+        const legacyCap = transition === "verdict-legacy-cap";
+        const observeMovers = (point: RecoveryObservation["point"], workflow_state: string | null,
+          recovery_outcome?: RecoveryObservation["recovery_outcome"], transport_blocker?: string) => {
+          if (!legacyCap || !observeRecovery) return;
+          const { verdicts, ...counts } = recoveryCounts(state_dir, call, id, lane.task_id);
+          const matching = verdicts.filter(verdict => verdict.reviewer === lane.reviewer_actor_ids[2]);
+          const first = JSON.parse(readFileSync(firstReceipt, "utf8"));
+          assert.equal(first.result.code, "transport_failed");
+          const observation = { point, workflow_state, recovery_outcome, transport_blocker, ...counts,
+            mock_provider_calls: calls.length, conflicting_reviewer_verdicts: matching.length,
+            first_output_tokens: first.usage.output_tokens, first_finish_reason: first.provider?.finish_reason ?? null,
+            clarified_unverified_checks: matching[0]?.unverified.length ?? null };
+          observeRecovery(observation);
+          return observation;
+        };
         let previousTurn: unknown;
+        let beforeReplay: RecoveryObservation | undefined;
         if (transportFailure) {
           ext.setFaultInjectorForTests(point => {
-            if (point === "after-response-correction-receipt" && transition === "verdict-legacy-cap") {
+            if (point === "after-response-correction-receipt" && legacyCap) {
               const { provider, ...historicalReceipt } = JSON.parse(readFileSync(firstReceipt, "utf8"));
-              assert.equal(provider.finish_reason, "length");
-              writeFileSync(firstReceipt, JSON.stringify(historicalReceipt));
+              if (provider) {
+                assert.equal(provider.finish_reason, "length");
+                writeFileSync(firstReceipt, JSON.stringify(historicalReceipt));
+              }
             }
           });
           const blocker = transition === "verdict-truncated" ? "correction_output_truncated"
@@ -1180,9 +1205,33 @@ process.stdout.write(JSON.stringify({type:'result',status:'done',summary,model:'
           assert.equal(calls.length, 1);
           assert.equal(reviews().length, 2);
           const stopped = await ext.workflowStatus(config,repo,id);
-          assert.match(stopped.status.blocked.object, new RegExp(blocker));
+          assert.equal(stopped.response_corrections.plans[0].blocked, blocker);
           previousTurn = call("supervision.snapshot",{run_id:id}).review_corrections[0].turns[0];
-          const candidate = stopped.response_corrections.retry_candidates[0];
+          const candidate = stopped.response_corrections.retry_candidates?.[0];
+          if (legacyCap) {
+            const plan = stopped.response_corrections.plans[0];
+            assert.equal(stopped.state, "stopped");
+            assert.equal(plan.blocked, "correction_transport_failed");
+            assert.equal(plan.turns.length, 1);
+            assert.equal(plan.turns[0].usage.output_tokens, calls[0].max_tokens);
+            assert.equal(plan.turns[0].provider, undefined);
+            observeMovers("after_first_transport_failure", stopped.state, undefined, plan.blocked);
+            if (comparison?.expect === "stopped") {
+              assert.equal(candidate, undefined, "baseline must not offer a retry");
+              const originalReceipt = readFileSync(firstReceipt, "utf8");
+              await assert.rejects(ext.resumeRecord(config, load(), ui), /correction_transport_failed/);
+              assert.equal(calls.length, 1);
+              assert.deepEqual(reviews(), originalVerdicts);
+              assert.deepEqual(task().submitted_commits, before.submitted_commits);
+              assert.equal(task().attempts, before.attempts);
+              assert.equal(call("reviews.rounds.list", { task_id: lane.task_id, page }).items.length, 1);
+              assert.equal(readFileSync(firstReceipt, "utf8"), originalReceipt);
+              const final = await ext.workflowStatus(config, repo, id);
+              observeMovers("final", final.state, "stopped", plan.blocked);
+              assert.equal(final.state, "stopped");
+              return;
+            }
+          }
           if (transition === "verdict-unknown-transport") {
             assert.equal(candidate, undefined);
             await assert.rejects(ext.driverRepair(config,load(),{reason,response_recovery:{mode:"preview",attempt_ids,retry:{output_tokens:1024}}}), /no retryable transport diagnosis/);
@@ -1216,6 +1265,7 @@ process.stdout.write(JSON.stringify({type:'result',status:'done',summary,model:'
         }
         ext.setFaultInjectorForTests(point=>{if(point==="after-response-correction-receipt" && calls.length === 2) throw new Error("Crash with clarification receipt");});
         await assert.rejects(ext.resumeRecord(config,load(),ui), /Crash with clarification receipt/);
+        beforeReplay = observeMovers("before_receipt_replay", null);
         assert.equal(reviews().length, 2);
         ext.setFaultInjectorForTests(point => { if (point === "after-round-verdicts") throw new ext.AwaitingInput("Stop before review decision"); });
         await assert.rejects(ext.resumeRecord(config,load(),ui), /Stop before review decision/);
@@ -1230,6 +1280,15 @@ process.stdout.write(JSON.stringify({type:'result',status:'done',summary,model:'
         assert.equal(packet.feedback.issue.code,"pass_with_unverified");
         assert.equal(packet.feedback.attempt_id,rejected.attempt_id);
         const fresh = reviews();
+        const final = legacyCap && observeRecovery ? await ext.workflowStatus(config, repo, id) : undefined;
+        const after = final && observeMovers("final", final.state, fresh.length === 3 ? "admitted" : undefined);
+        if (beforeReplay && after) {
+          assert.equal(after.scripted_retry_authorizations, 1);
+          assert.equal(after.admitted_verdicts - beforeReplay.admitted_verdicts, 1);
+          assert.equal(after.coder_launches, beforeReplay.coder_launches);
+          assert.equal(after.full_reviewer_launches, beforeReplay.full_reviewer_launches);
+          assert.equal(after.correction_calls_reserved, beforeReplay.correction_calls_reserved);
+        }
         for (const verdict of originalVerdicts) assert.deepEqual(fresh.find(item => item.id === verdict.id),verdict);
         const incomplete = fresh.find(item => !originalVerdicts.some(v => v.id === item.id));
         assert.equal(incomplete.passed,false);

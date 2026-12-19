@@ -1,7 +1,7 @@
 # Tesselate simulation and benchmarking
 
-Status: the two-case quick check and JSON Lines report are implemented. Revision
-comparisons are proposed. No new production CLI feature is required.
+Status: the two-case quick check, JSON Lines report and opt-in Movers comparison
+are implemented. No new production CLI feature is required.
 
 ## Start with two tests, not a platform
 
@@ -99,26 +99,45 @@ replay are the evidence of bounded recovery. A faster early stop is not a speedu
 
 ### 3. Demonstrate one real improvement across revisions
 
-**Decision:** Would we have caught the Movers incident before deploying? Add
-`verdict-legacy-cap` as an opt-in case, not another default test. Use the
-original receipt shape (at the cap, no finish reason). Compare `e4d5185` with
-`3332128` using one fixed test harness. Start with two manual runs and a small
-diff of the saved results, not a Git checkout and build manager.
+**Decision:** Would we have caught the Movers incident before deploying? Run
+`verdict-legacy-cap` as an opt-in case. It uses the original receipt shape
+(at the cap, no finish reason). Keep the harness fixed while testing both
+versions. `--target` selects the binary and all three workflow modules from one
+prebuilt checkout; it does not build or switch branches. `--expect` declares
+which outcome counts as a test pass. The default for this case is `admitted`.
 
-The fixture currently copies workflow modules from beside the test file. For
-this comparison, point it at each build's matching `tesselate.ts`, `workflow.ts`
-and `roles.ts` as well as its binary. Swapping only Rust would mix versions.
-Keep fault inputs, assertions, resource limits and toolchain fixed. Check that
-both runs reach the same first failure. If the old protocol lacks a command,
-record the observed stop or unsupported capability, not a timing win. A harness
-error or untriggered fault is not evidence of a baseline failure.
+From the simulation branch, using two disposable, prebuilt worktrees at the
+revisions shown:
 
-Done when the report shows where the old build stops and whether the candidate
-admits the incomplete verdict using just the authorized second call. Preserve
-all three unknowns, two peer verdicts and the first receipt. Replaying the
-second receipt must not spend a third call. This fixture ends at review
-admission, not feature readiness. Count scripted approval separately from
-automatic recovery. Add `verdict-truncated` when testing confirmed truncation.
+```sh
+node scripts/check-recovery.mjs verdict-legacy-cap --target "$baseline" --expect stopped --json > baseline.jsonl
+node scripts/check-recovery.mjs verdict-legacy-cap --target "$candidate" --expect admitted --json > candidate.jsonl
+```
+
+For example, create the worktrees with `git worktree add --detach "$baseline"
+e4d5185` and `git worktree add --detach "$candidate" 3332128`. Run `cargo build
+--locked --offline` in each worktree (omit `--offline` if dependencies need to
+be fetched). No bridge installation is needed. Remove the disposable worktrees
+with `git worktree remove` after saving the reports.
+
+Measured with the same fixture on both exact revisions:
+
+| Observation | `e4d5185` | `3332128` |
+| --- | --- | --- |
+| First failure | `correction_transport_failed`; 512 output tokens, no finish reason | Same |
+| Final outcome | Stopped; uncorrected reply never admitted | Incomplete review admitted with all 3 unverified checks |
+| Mock provider requests / scripted retry authorizations | 1 / 0 | 2 / 1 |
+| Peer verdicts preserved | 2 | 2 |
+| Total coder launches / full reviewer launches / review rounds | 1 / 3 / 1 | 1 / 3 / 1 |
+| Calls added when replaying the second receipt | No second receipt | 0 |
+
+Both expected outcomes passed. The gain is recovery without repeating work,
+not a timing speedup. The fixture ends at verdict admission, not feature
+readiness. It verifies the unchanged candidate and earlier verdicts, preserves
+the first failed receipt, and distinguishes Driver authorization from automatic
+recovery. A harness error or untriggered fault is a test failure, not evidence
+that the baseline was correctly blocked. `verdict-truncated` in the underlying
+fixtures covers a provider explicitly reporting truncation.
 
 ### 4. Use the next incident to drive the next change
 
