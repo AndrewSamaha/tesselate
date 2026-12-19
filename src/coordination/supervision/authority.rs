@@ -1244,33 +1244,28 @@ pub(super) fn resolve_findings(
         }
     }
     if behavioral && approved_alternative.is_none() {
-        let before_plans: Vec<_> = state
-            .evidence
-            .iter()
-            .filter(|e| {
-                resolution.evidence_ids.contains(&e.id)
-                    && e.candidate == *before
-                    && e.purpose == CheckPurpose::RegressionBefore
-                    && e.exit_code != 0
-            })
-            .map(|e| e.regression_plan.as_ref())
-            .collect();
-        for (purpose, candidate, passing) in [
-            (CheckPurpose::RegressionBefore, before, false),
-            (CheckPurpose::RegressionAfter, &resolution.candidate, true),
-        ] {
-            if !state.evidence.iter().any(|e| {
-                e.spec_revision == state.current().revision
-                    && e.candidate == *candidate
-                    && e.purpose == purpose
-                    && !e.dirty
-                    && (e.exit_code == 0) == passing
-                    && resolution.evidence_ids.contains(&e.id)
-                    && ids.iter().all(|id| e.finding_ids.contains(id))
-                    && before_plans.contains(&e.regression_plan.as_ref())
-            }) {
-                return Err(invalid("behavioral resolution requires exact fail-before/pass-after controller evidence or a separately authorized verification alternative"));
-            }
+        let qualifies = |e: &CheckEvidence| {
+            e.spec_revision == state.current().revision
+                && !e.dirty
+                && resolution.evidence_ids.contains(&e.id)
+                && ids.iter().all(|id| e.finding_ids.contains(id))
+        };
+        let paired = state.evidence.iter().any(|pre| {
+            qualifies(pre)
+                && pre.candidate == *before
+                && pre.purpose == CheckPurpose::RegressionBefore
+                && pre.assertion_failure
+                && pre.exit_code == 1
+                && state.evidence.iter().any(|post| {
+                    qualifies(post)
+                        && post.candidate == resolution.candidate
+                        && post.purpose == CheckPurpose::RegressionAfter
+                        && post.exit_code == 0
+                        && post.regression_plan == pre.regression_plan
+                })
+        });
+        if !paired {
+            return Err(invalid("behavioral resolution requires a recorded pre-fix assertion failure and exact post-fix pass, or a separately authorized verification alternative"));
         }
     }
     state.resolutions.push(resolution.clone());

@@ -237,6 +237,8 @@ pub struct CheckEvidence {
     pub started_at: DateTime<Utc>,
     pub finished_at: DateTime<Utc>,
     pub exit_code: i32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub assertion_failure: bool,
     pub log: String,
 }
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -944,10 +946,18 @@ pub fn execute(
             })
             .map_err(storage);
     }
+    let deadline_elapsed = Utc::now() >= run.effective_deadline();
+    let stopped_for_duration = run.stopped_for_duration();
+    let recover_deadline = (deadline_elapsed || stopped_for_duration)
+        && (run.status == RunStatus::Active || stopped_for_duration)
+        && matches!(&request.command, Command::ExtendPolicy { policy } if policy.deadline_only());
     if !matches!(request.command, Command::FinishAttempt { .. })
-        && (run.status != RunStatus::Active
-            || Utc::now() >= run.effective_deadline())
+        && !recover_deadline
+        && (run.status != RunStatus::Active || deadline_elapsed)
     {
+        if (run.status == RunStatus::Active && deadline_elapsed) || stopped_for_duration {
+            return Err(invalid("run is not active: duration limit reached; an attached Driver must extend the deadline separately"));
+        }
         return Err(invalid("run is not active"));
     }
     if (repairing || resolving || (presenting && ctx.role() == Role::Driver))
@@ -1151,6 +1161,15 @@ pub fn execute(
         }
         Command::ExtendPolicy { policy } => {
             driver::apply_delegated(ctx, &mut run, &mut state, policy, mutation_event)?;
+            if recover_deadline {
+                if run.effective_deadline() <= Utc::now() {
+                    return Err(invalid("extension must move the expired run deadline into the future"));
+                }
+                if stopped_for_duration {
+                    run.status = RunStatus::Active;
+                    run.outcome = None;
+                }
+            }
             extra_changes.push(
                 StateChange::update(
                     EntityKind::Run,
@@ -1985,6 +2004,9 @@ pub fn execute(
             d.acknowledged = true;
         }
         Command::Evidence { evidence } => {
+            if evidence.assertion_failure {
+                driver::verify_assertion_evidence(db, &run, evidence, &mut guards)?;
+            }
             admit_check_evidence(&mut state, evidence)?;
         }
     }
@@ -2129,6 +2151,9 @@ if let Some(id) = &evidence.regression_plan {
 }
 if evidence.dirty {
     return Err(invalid("dirty validation evidence worktree"));
+}
+if evidence.assertion_failure && (evidence.purpose != CheckPurpose::RegressionBefore || evidence.exit_code != 1) {
+    return Err(invalid("assertion evidence requires a pre-fix probe with exit 1"));
 }
 if evidence.finished_at < evidence.started_at {
     return Err(invalid("validation evidence finished before it started"));

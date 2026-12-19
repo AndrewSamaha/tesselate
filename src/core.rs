@@ -171,7 +171,14 @@ pub struct DeadlineExtension {
     pub at: DateTime<Utc>,
 }
 
+pub(crate) const RUN_DURATION_LIMIT_REASON: &str = "run duration limit reached";
+
 impl Run {
+    pub(crate) fn stopped_for_duration(&self) -> bool {
+        self.status == RunStatus::Stopped
+            && self.outcome.as_ref().is_some_and(|outcome| outcome.reason == RUN_DURATION_LIMIT_REASON)
+    }
+
     pub fn effective_deadline(&self) -> DateTime<Utc> {
         let hours = self
             .limits

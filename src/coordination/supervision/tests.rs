@@ -2192,6 +2192,7 @@ fn shared_plan_evidence_fixture() -> (Fixture, RegressionPlan, CheckEvidence) {
         started_at: now,
         finished_at: now,
         exit_code: 1,
+        assertion_failure: false,
         log: "/fixture/probe.log".into(),
     };
     (f, plan, evidence)
@@ -2427,7 +2428,9 @@ fn driver_can_import_verified_probe_with_full_coverage_without_rewriting_old_exe
     let before = f.state();
     let state = f.command_as(&f.driver, Command::DriverRepair { repair:fixture.repair.clone() }).unwrap().value;
     assert_eq!(state.evidence.len(),1); assert_eq!(state.evidence[0].finding_ids.len(),2);
-    assert_eq!(state.evidence[0].exit_code,1); assert!(state.resolutions.is_empty());
+    assert_eq!(state.evidence[0].exit_code,1);
+    assert!(!state.evidence[0].assertion_failure, "legacy imports preserve evidence without certifying assertions");
+    assert!(state.resolutions.is_empty());
     assert_eq!(state.checkpoints,before.checkpoints); assert_eq!(state.attempts,before.attempts);
     let record: ControllerRecord = f.db.load(EntityKind::ControllerRecord,&f.run.0.to_string()).unwrap().unwrap().0;
     assert_eq!(record.record,fixture.original);
@@ -2799,6 +2802,123 @@ fn revoked_expired_and_missing_grants_do_not_authorize_actions() {
     per_action.authorization_grants.last_mut().unwrap().one_shot = true;
     per_action.authorization_grants.last_mut().unwrap().consumed_at = Some(Utc::now());
     assert!(driver::authorize(&per_action, GrantAction::ReviewRetry, None, None, None, Utc::now()).is_err());
+}
+
+#[test]
+fn expired_run_accepts_an_audited_extension_and_dispatches_without_resetting_history() {
+    for recorded_stop in [false, true] {
+        let f = Fixture::new();
+        f.initialize(Phase::Implementation);
+        let task = f.task();
+        let checkpoint = f.checkpoint(Action::Continue {});
+        f.command(Command::Apply { checkpoint_id: checkpoint.id });
+        let reserve = |label: &str| {
+            let now = Utc::now();
+            Command::ReserveAttempt { attempt: ExecutionAttempt {
+                id: Uuid::new_v4(), label: label.into(), role: "reviewer".into(), task_id: None,
+                recovery: None, started_at: now, deadline_at: now + chrono::Duration::seconds(30),
+                outcome: AttemptOutcome::Reserved, receipt: None, retry_authorized: None,
+            } }
+        };
+        let attempt = f.command(reserve("prior-reviewer")).attempts[0].id;
+        f.command(Command::FinishAttempt { attempt_id: attempt, outcome: AttemptOutcome::Succeeded,
+            finished_at: Utc::now(), receipt: "retained reviewer receipt".into() });
+        let run_id = f.run.0.to_string();
+        let read_run = || f.db.load::<Run>(EntityKind::Run, &run_id).unwrap().unwrap().0;
+        let mut run = read_run();
+        run.started_at = Utc::now() - chrono::Duration::minutes(90);
+        if recorded_stop {
+            run.status = RunStatus::Stopped;
+            run.outcome = Some(RunOutcome { reason: "run duration limit reached".into(), remaining_task_ids: vec![task] });
+        }
+        recovery_store(&f, EntityKind::Run, run_id.clone(), json!(run));
+        let before = f.state();
+        let task_before = f.db.load::<Value>(EntityKind::Task, &task.0.to_string()).unwrap().unwrap();
+        assert!(f.command_as(&f.ctx, reserve("denied-before-extension")).is_err());
+        let policy = DelegatedPolicy { extend_run_hours: Some(2),
+            human_source: Some("Human approved two additional hours for the expired run".into()),
+            reason: Some("Recover after duration expiry".into()), ..Default::default() };
+        let request = CommandRequest { run_id: f.run, expected_version: before.version,
+            command: Command::ExtendPolicy { policy } };
+        let key = IdempotencyKey("resume-expired-run".into());
+        let applied = execute(&f.db, &f.driver, f.guard(), request.clone(), key.clone()).unwrap();
+        let renewed = read_run();
+        assert_eq!(renewed.id, run.id);
+        assert_eq!(renewed.status, RunStatus::Active);
+        assert!(renewed.outcome.is_none());
+        assert_eq!(renewed.limits, run.limits);
+        assert_eq!(renewed.effective_deadline(), run.effective_deadline() + chrono::Duration::hours(2));
+        let grant = applied.value.authorization_grants.last().unwrap();
+        assert_eq!(grant.event_id, applied.event_id);
+        assert_eq!(grant.actor, f.driver.actor_id());
+        assert_eq!(grant.human_source, "Human approved two additional hours for the expired run");
+        assert!(grant.consumed_at.is_some());
+        assert_eq!(renewed.deadline_extensions[0].grant_id, grant.id);
+        assert_eq!(applied.value.attempts, before.attempts);
+        assert_eq!(applied.value.checkpoints, before.checkpoints);
+        assert_eq!(f.db.load::<Value>(EntityKind::Task, &task.0.to_string()).unwrap().unwrap(), task_before);
+        let replay = execute(&f.db, &f.driver, f.guard(), request, key).unwrap();
+        assert!(replay.replayed);
+        assert_eq!(read_run().deadline_extensions.len(), 1);
+        let dispatched = f.command(reserve("reviewer-after-extension"));
+        assert_eq!(dispatched.attempts[0], before.attempts[0]);
+        assert_eq!(dispatched.attempts.len(), 2);
+    }
+}
+
+#[test]
+fn expired_deadline_recovery_does_not_bypass_authority_or_other_stops() {
+    let f = Fixture::new();
+    f.initialize(Phase::Implementation);
+    let run_id = f.run.0.to_string();
+    let read_run = || f.db.load::<Run>(EntityKind::Run, &run_id).unwrap().unwrap().0;
+    let standing = |tasks| {
+        let mut request = grant_request("Human authorizes a bounded extension", vec![GrantAction::DeadlineExtend], 60);
+        request.scope.run_extension_hours_max = Some(2);
+        request.scope.tasks = tasks;
+        f.command_as(&f.driver, Command::GrantAuthority { grant: request }).unwrap().value
+            .authorization_grants.last().unwrap().id
+    };
+    let task_grant = standing(Some(vec![TaskId::new()]));
+    let run_grant = standing(None);
+    let mut run = read_run();
+    run.started_at = Utc::now() - chrono::Duration::minutes(150);
+    recovery_store(&f, EntityKind::Run, run_id.clone(), json!(run));
+    let before = f.state();
+    let request = |hours| DelegatedPolicy { extend_run_hours: Some(hours),
+        human_source: Some("Human instruction to recover an expired run".into()), ..Default::default() };
+    let unrelated_driver = SessionContext::validated(SessionId::new(), ActorId::new(), Role::Driver);
+    for ctx in [&f.ctx, &unrelated_driver] {
+        assert!(matches!(f.command_as(ctx, Command::ExtendPolicy { policy: request(2) }), Err(CoreError::Forbidden)));
+    }
+    for (policy, diagnosis) in [
+        (DelegatedPolicy { human_source: None, ..request(2) }, "human instruction"),
+        (DelegatedPolicy { extend_run_hours: None, review_seconds: Some(30), ..request(2) }, "extend the deadline separately"),
+        (DelegatedPolicy { max_task_retries: Some(20), ..request(2) }, "extend the deadline separately"),
+        (request(1), "into the future"),
+        (DelegatedPolicy { grant_id: Some(task_grant), human_source: None, ..request(2) }, "run-wide human authorization"),
+        (DelegatedPolicy { grant_id: Some(run_grant), human_source: None, ..request(3) }, "exceeds the amount"),
+    ] {
+        let error = f.command_as(&f.driver, Command::ExtendPolicy { policy }).unwrap_err();
+        assert!(error.to_string().contains(diagnosis), "{error}");
+    }
+    assert_eq!(f.state(), before);
+    assert_eq!(read_run(), run);
+    for status in [RunStatus::Completed, RunStatus::Failed, RunStatus::Cancelled, RunStatus::Stopped] {
+        let mut terminal = run.clone();
+        terminal.status = status;
+        terminal.outcome = Some(RunOutcome { reason: "review round limit reached".into(), remaining_task_ids: vec![] });
+        recovery_store(&f, EntityKind::Run, run_id.clone(), json!(terminal));
+        assert!(f.command_as(&f.driver, Command::ExtendPolicy { policy: request(2) }).is_err());
+        assert_eq!(read_run(), terminal);
+        assert_eq!(f.state(), before);
+    }
+    recovery_store(&f, EntityKind::Run, run_id.clone(), json!(run));
+    let state = f.command_as(&f.driver, Command::ExtendPolicy { policy: DelegatedPolicy {
+        grant_id: Some(run_grant), human_source: None, ..request(2)
+    } }).unwrap().value;
+    assert_eq!(state.authorization_grants.len(), before.authorization_grants.len());
+    assert_eq!(read_run().deadline_extensions[0].grant_id, run_grant);
 }
 
 #[test]

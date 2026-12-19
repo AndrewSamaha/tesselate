@@ -48,7 +48,7 @@ type WorkspaceState = { id: string; path: string };
 type CredentialState = { actor_id: string; session_id: string; credential_file: string | null };
 type Page<T> = { items: T[]; next_cursor: string | null };
 type Provisioning = { copy: string[]; directories: string[]; files: Array<{ path: string; sha256: string; size: number }>; complete: boolean };
-type ValidationExecution = {id:string; command:string; cwd:string; sha:string; deadline:string; started_at:string; log:string; receipt:string; request:string; spawn_requested?:boolean; outcome?:"succeeded"|"failed"|"timed_out"; terminal?:RunnerReceipt};
+type ValidationExecution = {id:string; command:string; cwd:string; sha:string; deadline:string; started_at:string; log:string; receipt:string; request:string; assertion_probe?:true; spawn_requested?:boolean; outcome?:"succeeded"|"failed"|"timed_out"; terminal?:RunnerReceipt};
 type ValidationState = { validation_execution?:ValidationExecution; validation_history?:ValidationExecution[]; validation_started_at?: string; validation_finished_at?: string; validation_log?: string; validation_attempts?: number; validation_passed?: boolean; validation_failed?: string };
 type TaskLane = {
   node_id?: string;
@@ -877,7 +877,7 @@ type SupervisionSnapshot = {
   instructions: Array<{ id: string; body: string; kind: string }>;
   artifacts?:Array<{id:string; kind:string; hash:string; content:string; spec_revision:number}>;
   retrievals?: SupervisorRetrieval[];
-  evidence?: Array<{id:string; candidate:{repository_id:string;commit_id:string}; purpose:string; finding_ids:string[]; exit_code:number; regression_plan?:string}>;
+  evidence?: Array<{id:string; candidate:{repository_id:string;commit_id:string}; purpose:string; finding_ids:string[]; exit_code:number; assertion_failure?:true; log?:string; regression_plan?:string}>;
   milestones?:Array<{id:string;sequence:number;kind:string;at:string}>;
   resolutions?:Array<{action_id:string;finding_ids?:string[]}>;
   previews?: Array<{ id: string; hash: string; evidence_version:string; adoption?:boolean; applied_revision?: number; answer?: { approve: boolean }; specification: SupervisionSnapshot["revisions"][number]["content"]; context: unknown; retained: unknown }> ;
@@ -1610,24 +1610,39 @@ function executionPool(record: RunRecord): ExecutionPool {
   return pool;
 }
 
-type RunnerReceipt = {prompt_hash?:string;launched?:boolean;cancelled?:boolean;controls?:Array<{id:string;attempt_id:string;manifest_hash:string}>; soft_control?:{status:string}; finished_at:string; id:string; code:number|null; signal:string|null; timed_out:boolean; startup?:string; log_hash:string; error?:string};
+type RunnerReceipt = {assertion_failure?:true; prompt_hash?:string;launched?:boolean;cancelled?:boolean;controls?:Array<{id:string;attempt_id:string;manifest_hash:string}>; soft_control?:{status:string}; finished_at:string; id:string; code:number|null; signal:string|null; timed_out:boolean; startup?:string; log_hash:string; error?:string};
 // The runner owns its child and deadline. Recovery never signals an unverified/reused PID.
 const WORKER_RUNNER = String.raw`const fs=require('node:fs'),cp=require('node:child_process'),crypto=require('node:crypto');
+if(require.main!==module){
+ const {AssertionError}=require('node:assert');
+ process.on('uncaughtExceptionMonitor',error=>{
+  if(error instanceof AssertionError && error.code==='ERR_ASSERTION')try{fs.writeSync(3,'assertion_failure\n')}catch{}
+ });
+}else{
 const r=JSON.parse(fs.readFileSync(process.argv[2],'utf8'));
 if(r.prompt_hash && (crypto.createHash('sha256').update(r.prompt).digest('hex')!==r.prompt_hash || (!r.stdin_prompt && r.args.at(-1)!==r.prompt)))throw Error('Runner prompt identity mismatch');
 let timed_out=false,cancelled=false,launched=false,done=false,killTimer;
-const child=cp.spawn(r.binary,r.args,{cwd:r.cwd,env:{...process.env},detached:true,stdio:[r.stdin_prompt?'pipe':'ignore','pipe','inherit']});
+const probe=r.assertion_probe===true;
+const child=cp.spawn(probe?'node':r.binary,probe?['--require',__filename,r.args[1].slice(5)]:r.args,
+ {cwd:r.cwd,env:{...process.env},detached:true,stdio:[r.stdin_prompt?'pipe':'ignore','pipe','inherit',...(probe?['pipe']:[])]});
+let assertionReport='', assertionReportOverflow=false;
+if(probe)child.stdio[3].on('data',chunk=>{
+ if(assertionReport.length+chunk.length>32)assertionReportOverflow=true;
+ else assertionReport+=chunk;
+});
 const kill=signal=>{try{process.kill(-child.pid,signal)}catch{}};
 const stop=timeout=>{if(timed_out||cancelled)return;if(timeout)timed_out=true;else cancelled=true;kill('SIGTERM');killTimer=setTimeout(()=>kill('SIGKILL'),1000);};
 const timer=setTimeout(()=>stop(true),Math.max(0,Date.parse(r.deadline)-Date.now()));
 const cancelPoll=r.prompt_hash?setInterval(()=>{try{const c=JSON.parse(fs.readFileSync(r.receipt+'.cancel','utf8'));if(c.attempt_id===r.id)stop(false);}catch{}},100):undefined;
 const finish=(code,signal,error)=>{if(done)return;done=true;clearTimeout(timer);clearTimeout(killTimer);clearInterval(cancelPoll);
  if(timed_out||cancelled)kill('SIGKILL');
- const result={id:r.id,finished_at:new Date().toISOString(),code,signal,timed_out,cancelled,launched,prompt_hash:r.prompt_hash,log_hash:crypto.createHash('sha256').update(fs.readFileSync(r.log)).digest('hex'),...(error?{error:String(error).slice(0,1000)}:{})};
+ const result={id:r.id,finished_at:new Date().toISOString(),code,signal,timed_out,cancelled,launched,prompt_hash:r.prompt_hash,log_hash:crypto.createHash('sha256').update(fs.readFileSync(r.log)).digest('hex'),
+ ...(probe && code===1 && !signal && !error && !timed_out && !cancelled && !assertionReportOverflow && assertionReport==='assertion_failure\n'?{assertion_failure:true}:{}),...(error?{error:String(error).slice(0,1000)}:{})};
  const tmp=r.receipt+'.tmp';fs.writeFileSync(tmp,JSON.stringify(result),{mode:0o600,flag:'wx'});fs.renameSync(tmp,r.receipt);};
 child.on('spawn',()=>{launched=true;});child.stdout.on('data',chunk=>fs.writeSync(1,chunk));
 child.on('error',error=>finish(null,null,error));child.on('close',(code,signal)=>{if(!cancelled&&Date.now()>=Date.parse(r.deadline))timed_out=true;finish(code,signal);});
 if(child.stdin){child.stdin.on('error',()=>{});child.stdin.end(r.prompt);}
+}
 `;
 
 type WorkerExit = { code: number | null } | { error: Error };
@@ -2659,6 +2674,10 @@ function resetValidationForRetry(record:RunRecord,config:Config,state:Validation
   state.validation_log=undefined; state.validation_failed=undefined;
   save(record,config);
 }
+function singleNodeScript(command: string): boolean {
+  const script = command.startsWith("node ") ? command.slice(5) : "";
+  return !script.startsWith("-") && /^[A-Za-z0-9_./-]+\.(?:cjs|mjs|js|ts)$/.test(script);
+}
 async function validate(record: RunRecord, config: Config, state: ValidationState = record,
                         cwd = record.integration_dir, label = "validation", command = record.spec.validation_command.trim()): Promise<void> {
   checkValidationCommand(command);
@@ -2675,7 +2694,8 @@ async function validate(record: RunRecord, config: Config, state: ValidationStat
     const log=join(root,`${label}-${id}.log`);
     state.validation_attempts=(state.validation_attempts ?? 0)+1;
     state.validation_started_at=new Date().toISOString();state.validation_log=log;
-    state.validation_execution={id,command,cwd,sha,deadline:new Date(deadline).toISOString(),started_at:state.validation_started_at,log,receipt:`${log}.receipt.json`,request:`${log}.request.json`};
+    state.validation_execution={id,command,cwd,sha,deadline:new Date(deadline).toISOString(),started_at:state.validation_started_at,log,receipt:`${log}.receipt.json`,request:`${log}.request.json`,
+      ...(label === "probe-regression_before" && singleNodeScript(command) ? { assertion_probe: true } : {})};
     save(record,config); // SQLite owns intent and absolute deadline before the OS boundary.
     faultInjector?.(`after-validation-reservation:${label}`);
   }
@@ -2684,7 +2704,8 @@ async function validate(record: RunRecord, config: Config, state: ValidationStat
   if (!execution.spawn_requested && !execution.terminal) {
     const runner=join(dirname(execution.log),`validation-runner-${execution.id}.cjs`);
     writeFileSync(runner,WORKER_RUNNER,{mode:0o600,flag:"wx"});
-    writeFileSync(execution.request,JSON.stringify({binary:"/bin/sh",args:["-c",command],cwd,prompt:null,id:execution.id,deadline:execution.deadline,receipt:execution.receipt,log:execution.log}),{mode:0o600,flag:"wx"});
+    writeFileSync(execution.request,JSON.stringify({binary:"/bin/sh",args:["-c",command],cwd,prompt:null,id:execution.id,deadline:execution.deadline,receipt:execution.receipt,log:execution.log,
+      ...(execution.assertion_probe ? { assertion_probe: true } : {})}),{mode:0o600,flag:"wx"});
     const fd=openSync(execution.log,"wx",0o600);
     try {
       execution.spawn_requested=true;save(record,config);
@@ -2846,7 +2867,8 @@ async function regressionProbe(config:Config,record:RunRecord,lane:TaskLane,head
   await verifyCheckout(cwd,head,"HEAD");
   if (plan) faultInjector?.("before-regression-evidence");
   await supervisionCommand(config,record,{kind:"evidence",evidence:{id,purpose,finding_ids:coverage,regression_plan:plan?.id ?? null,candidate:{repository_id:record.repository_id,commit_id:head},spec_revision:state.revisions.at(-1)!.revision,
-    command:plan?.command ?? record.spec.validation_command,worktree:cwd,dirty:false,started_at:check.validation_started_at,finished_at:check.validation_finished_at,exit_code:exit,log:check.validation_log}},`probe:${id}`);
+    command:plan?.command ?? record.spec.validation_command,worktree:cwd,dirty:false,started_at:check.validation_started_at,finished_at:check.validation_finished_at,exit_code:exit,log:check.validation_log,
+    ...(purpose === "regression_before" && check.validation_execution?.terminal?.assertion_failure ? { assertion_failure: true } : {})}},`probe:${id}`);
   return id;
 }
 // Ask the coder to restate its committed regression as the exact footer Tesselate
@@ -2951,10 +2973,15 @@ async function resolveCorrections(config:Config,record:RunRecord,lane:TaskLane,r
     const before=await regressionProbe(config,record,lane,action.candidate!.commit_id,"regression_before",findingIds,action.id,plan);
     const after=await regressionProbe(config,record,lane,lane.last_head!,"regression_after",findingIds,action.id,plan);
     const refreshed=(await supervisionSnapshot(config,record))!;
-    if(refreshed.evidence?.find(e=>e.id===before)?.exit_code===0 || refreshed.evidence?.find(e=>e.id===after)?.exit_code!==0) {
+    const preFix = refreshed.evidence?.find(e=>e.id===before);
+    const postFix = refreshed.evidence?.find(e=>e.id===after);
+    if(!preFix?.assertion_failure || postFix?.exit_code!==0) {
       if(requireAll) {
         const reason = record.nudge_error ? ` Automatic footer recovery did not apply: ${record.nudge_error}.` : "";
-        record.pending_input={kind:"verification-alternative",question:`Correction needs the same scoped regression to fail before and pass after.${reason} Author a TESSELATE_REGRESSION payload or present an exact reproduction and infeasible-automation alternative with feature amend. The full validation gate is unchanged.`};save(record,config);
+        const diagnosis = preFix?.exit_code === 0 ? "The pre-fix check passed, so it did not reproduce the defect."
+          : !preFix?.assertion_failure ? `The pre-fix check was inconclusive: exit ${preFix?.exit_code ?? "unknown"} did not record a behavioral assertion failure; see ${preFix?.log ?? "probe log"}.`
+          : "The post-fix check did not pass.";
+        record.pending_input={kind:"verification-alternative",question:`Correction needs the same scoped regression to fail before and pass after. ${diagnosis}${reason} Author a TESSELATE_REGRESSION payload or present an exact reproduction and infeasible-automation alternative with feature amend. The full validation gate is unchanged.`};save(record,config);
         throw new AwaitingInput(record.pending_input.question);
       }
       continue;
@@ -3144,7 +3171,7 @@ async function superviseLane(config: Config, record: RunRecord, lane: TaskLane,
       const regressionActionHint = openActions.length
         ? `If you do include action_id, it must be one of: ${openActions.join(", ")}.`
         : "No correction action is open on this task, so do not emit a TESSELATE_REGRESSION footer.";
-      const prompt = `Implement Tesselate task ${lane.task_id}, round ${lane.round}. Goal: ${record.spec.goal}\nAcceptance criteria: ${record.spec.acceptance_criteria}\nConstraints: ${record.spec.constraints}${plan}${graphBrief}\n${lane.correction_brief?`Controller-approved current correction/clarification for this attempt (not evidence of completion): ${lane.correction_brief}\n`:""}${revision ? `Address these reviewer findings with new commits:\n${lane.correction_brief ?? priorFindings}` : ""}\n${workerCommands(config, "coder")} ${collaboration} Do not push or start shared app/server/Redis services in this task worktree. Do not copy secrets or assume they exist. Commit your changes on this task branch. Do not use Tesselate credentials or operations. For a correction requiring a new automated regression, commit a self-contained test in .tesselate-regressions/<name>.cjs (or .mjs/.js/.ts), without changing the approved full validation command. Include one footer per regression: TESSELATE_REGRESSION {"path":".tesselate-regressions/<name>.cjs","command":"node .tesselate-regressions/<name>.cjs"}. Omit action_id; Tesselate attributes the regression to the open correction itself. ${regressionActionHint} The controller runs this exact immutable test against both source SHAs; the test must not depend on new implementation-only helpers. End with a concise plain-text summary; Tesselate captures the Git commits directly.`;
+      const prompt = `Implement Tesselate task ${lane.task_id}, round ${lane.round}. Goal: ${record.spec.goal}\nAcceptance criteria: ${record.spec.acceptance_criteria}\nConstraints: ${record.spec.constraints}${plan}${graphBrief}\n${lane.correction_brief?`Controller-approved current correction/clarification for this attempt (not evidence of completion): ${lane.correction_brief}\n`:""}${revision ? `Address these reviewer findings with new commits:\n${lane.correction_brief ?? priorFindings}` : ""}\n${workerCommands(config, "coder")} ${collaboration} Do not push or start shared app/server/Redis services in this task worktree. Do not copy secrets or assume they exist. Commit your changes on this task branch. Do not use Tesselate credentials or operations. For a correction requiring a new automated regression, commit a self-contained test in .tesselate-regressions/<name>.cjs (or .mjs/.js/.ts), without changing the approved full validation command. Include one footer per regression: TESSELATE_REGRESSION {"path":".tesselate-regressions/<name>.cjs","command":"node .tesselate-regressions/<name>.cjs"}. Omit action_id; Tesselate attributes the regression to the open correction itself. ${regressionActionHint} The controller runs this exact immutable test against both source SHAs. Use an uncaught node:assert check of behavior; build failures, generic process failures and an already-green baseline are not behavioral evidence. Do not depend on new implementation-only helpers. End with a concise plain-text summary; Tesselate captures the Git commits directly.`;
       const tools = workerTools(config, record, label, lane.coder_credential_file);
       const coderReport = await launch(record, config, label, "coder", lane.workspace_dir, lane.coder_credential_file, assignment,
         `${prompt}${workerToolPrompt(tools)}`, profile, undefined, tools);

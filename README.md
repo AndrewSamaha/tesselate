@@ -61,6 +61,17 @@ The end-to-end acceptance scenario creates temporary local Git repositories and 
 cargo test --test f11_e2e -- --nocapture
 ```
 
+For a quick coordinator regression check, build the debug binary and run:
+
+```sh
+node scripts/check-recovery.mjs
+```
+
+This uses mock workers, disposable state and real Git. It checks both successful
+response recovery and a refusal that must stay blocked. Use a recent Node with
+type stripping and see the [simulation spec](docs/simulation-and-benchmarking-spec.md)
+for single-case commands and coverage limits. No model or installed bridge is needed.
+
 ## Quick start
 
 Bootstrap the first supervisor credential. Tesselate writes it to a private credential file and returns the credential once in the JSON response. Keep that response private.
