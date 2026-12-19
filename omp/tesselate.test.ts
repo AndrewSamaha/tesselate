@@ -2065,7 +2065,16 @@ else{const id=readdirSync(join(config.state_dir,"omp-runs")).find(ext.isRunId);a
         const readLaunches = () => readFileSync(join(state_dir, "worker-launches.jsonl"), "utf8");
         const launches = readLaunches();
         assert.ok(!launches.trim().split("\n").map(line => JSON.parse(line)).some(item => item.role === "coder"));
-        assert.throws(() => execFileSync("bun", [script, "resume"], { env: process.env, stdio: "pipe" }), /inside its deadline and has no receipt/);
+        assert.throws(() => execFileSync("bun", [script, "resume"], { env: process.env, stdio: "pipe" }), error => {
+          const message = String(error.stderr);
+          assert.ok(message.includes(before.id), message);
+          assert.ok(message.includes(before.label), message);
+          assert.ok(message.includes(before.deadline_at.slice(0, 10)), message);
+          assert.ok(message.includes("inside its deadline"), message);
+          assert.ok(message.includes("do not launch a replacement"), message);
+          assert.ok(message.includes("retry reconciliation"), message);
+          return true;
+        });
         assert.deepEqual(snapshot(id).attempts.find(a => a.id === before.id), before);
         assert.equal(readLaunches(), launches);
         return;

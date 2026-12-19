@@ -885,9 +885,10 @@ pub(super) fn apply(
             let observed_launch = state.deliveries.iter().any(|d| d.attempt_id == *attempt_id && d.has_launch_evidence());
             let fenced_prelaunch = a.launch_fenced && a.outcome == AttemptOutcome::Reserved && !observed_launch;
             if a.deadline_at > Utc::now() && a.receipt.is_none() && !fenced_prelaunch {
-                return Err(invalid(
-                    "reconciliation-blocked: the attempt is inside its deadline and has no receipt",
-                ));
+                return Err(invalid(format!(
+                    "reconciliation-blocked: attempt {} ({}, {}) is inside its deadline {} and has no receipt; it may still launch or run. Preserve its output, do not launch a replacement, and retry reconciliation when a verified terminal receipt is available or after the deadline",
+                    a.id, a.label, a.role, a.deadline_at
+                )));
             }
             let may_have_launched = observed_launch || (a.launch_fenced && !fenced_prelaunch);
             let recorded = a
@@ -950,9 +951,10 @@ pub(super) fn apply(
                     format!("reconciled: no process was launched; reservation from {} closed", a.started_at),
                 ),
                 None if a.deadline_at > Utc::now() => {
-                    return Err(invalid(
-                        "reconciliation-blocked: a launch with no terminal receipt may still be running before its deadline",
-                    ))
+                    return Err(invalid(format!(
+                        "reconciliation-blocked: attempt {} ({}, {}) has no terminal receipt and may still be running before deadline {}; preserve its output, do not launch a replacement, and retry reconciliation when a verified terminal receipt is available or after the deadline",
+                        a.id, a.label, a.role, a.deadline_at
+                    )))
                 }
                 None => (
                     AttemptOutcome::Interrupted,

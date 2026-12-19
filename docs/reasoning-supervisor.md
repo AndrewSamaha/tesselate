@@ -359,6 +359,12 @@ receipt names the checkpoint, its actor, reason, event, time, and human source
 are shown. Other paths and missing or ambiguous receipts report attribution as
 unavailable; a replacement link alone does not establish who acted or why.
 
+If an open attempt has no terminal receipt and may still launch or run, the
+reconciliation refusal identifies its attempt, worker, role and deadline. Keep
+its output, do not launch a replacement, and retry reconciliation when a verified
+terminal receipt is available or after the deadline. Reconciliation does not
+itself authorize a replacement or override other safety gates.
+
 Every pending replacement assessment refreshes its packet and evidence version
 from current coordinator facts before its remaining attempt starts, including
 review reconciliation rather than readiness alone. A stale historical packet is
