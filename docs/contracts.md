@@ -22,7 +22,11 @@ correction path preserves the original terminal outcome and uses the same
 manifest, request/response hashes, scope and exact resulting review. A missing
 empty `findings` on an otherwise valid pass can be normalized; one omitted
 scoped assessment needs an explicit verbatim evidence patch from the pinned
-model. `review.submitted` links a corrected verdict to its original attempt.
+model. A passing response with a nonempty `unverified` list and no findings
+may be clarified by the original reviewer as incomplete, preserving the whole
+response apart from `passed`. `submission-feedback/v1` describes an accepted
+receipt or an actionable rejection; it is not proof of model notification.
+`review.submitted` links a corrected verdict to its original attempt.
 `feature repair` supports attached-Driver preview/apply for historical invalid
 outputs and `feature resume` reconciles correction receipts before dispatching
 workers. See [bounded response correction](response-correction-spec.md) for

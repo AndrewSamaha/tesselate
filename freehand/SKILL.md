@@ -38,8 +38,9 @@ Append `templates`, `start`, `status`, `continue`, `repair`, or `resume`. Pass a
 
 ## Recover a rejected reviewer response
 
-When status lists `response_corrections.preview_candidates`, inspect the
-recorded attempts first. An attached Driver can issue `feature repair` with
+Use `submission_feedback` to distinguish a worker exit from an admitted review
+receipt. An accepted receipt is not necessarily a pass. When status lists
+`response_corrections.preview_candidates`, inspect the recorded attempts first. An attached Driver can issue `feature repair` with
 `run_id`, `reason` and `response_recovery: {mode: "preview", attempt_ids: [...]}`.
 A preview neither dispatches work nor admits a review. Verify the exact
 candidate, round, diagnoses and disposition scope; use the same selection and
@@ -49,7 +50,9 @@ come from the original reviewer evidence; never transcribe or approve a patch
 on the reviewer's behalf.
 
 An unambiguous missing empty array takes no model call. One missing scoped
-assessment may require an opt-in, tool-free transport for the original model.
+assessment or a verdict that says pass with unverified checks may require an
+opt-in, tool-free transport for the original model. A clarified incomplete
+review retains every unverified item.
 If status reports `correction_transport_unavailable`, configure a trusted
 OpenAI-compatible completion endpoint for that exact model or leave the run
 stopped; do not substitute a model or restart the investigation. Consult

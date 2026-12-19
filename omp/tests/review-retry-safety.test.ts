@@ -12,6 +12,9 @@ assert.match(check({ ...pass, passed: false, findings: undefined })!, /^invalid_
 assert.match(check({ ...pass, passed: undefined })!, /^invalid_review_schema \/passed/);
 assert.match(check({ ...pass, findings: undefined, unverified: ["Not tested"] })!, /^invalid_review_schema/);
 assert.match(check({ ...pass, resolved_findings: pass.resolved_findings.slice(0, 1) })!, /missing refs 2/);
+assert.match(check({ ...pass, unverified: ["Browser", "Timing", "Live behavior"] })!, /^pass_with_unverified \/passed:.*3 unverified/);
+assert.match(check({ ...pass, unverified: null })!, /^invalid_review_schema \/unverified/);
+assert.match(check({ ...pass, findings: [{}], unverified: ["Not verified"] })!, /^pass_with_findings/);
 assert.match(check({ ...pass, resolved_findings: [...pass.resolved_findings, pass.resolved_findings[0]] })!, /^invalid_review_reference/);
 assert.match(reviewDiagnostic(example.replace('"passed":true', '"passed":false,"passed":true'), scope, [])!, /^invalid_review_json/);
 assert.match(reviewDiagnostic(example.replace('"ref":1', '"ref":2,"ref":1'), scope, [])!, /^invalid_review_json/);

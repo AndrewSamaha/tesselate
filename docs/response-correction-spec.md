@@ -35,12 +35,29 @@ the prompt alone won't recover either saved attempt.
 - Keep the original worker identity, role, assignment, round, ordered submission,
   specification/evidence versions, disposition snapshot and acknowledgment.
   The correction is not another independent vote. Never share reviewer outputs.
-- Never infer a pass, drop a finding, weaken an unverified item, change a verdict,
+- Never infer a pass, drop a finding, weaken an unverified item, unilaterally change a verdict,
   promote accepted to fixed, create evidence, extend a deadline or spend a task
   retry to get a better answer. The native coordinator still decides admission.
 - No new graph nodes, fabricated commits, custom harness protocol, direct database
   edits or silent migration of stopped runs. Existing validation, review quorum,
   independence and publication gates remain mandatory.
+
+## Submission feedback
+
+`submission-feedback/v1` is a role-neutral envelope: it identifies the role,
+assignment and original attempt, then carries either an accepted receipt ID
+or a rejected issue with a machine-readable code, optional field path, and
+message. Rejected feedback may name a verified next action. Reviewers are the
+first adapter; other roles continue using their existing response contracts.
+
+Detailed `feature status` derives acceptance from a native review receipt, not
+from worker exit or a validated patch. A submitted rejection or incomplete
+review can be accepted without the candidate passing. An eligible reviewer
+receives the rejection envelope in the bounded correction call. Tesselate does
+not make an extra model call to announce receipt, and does not claim to have
+notified a worker that has exited. Status checks proposed historical repairs
+read-only before offering a preview; it does not offer one for every invalid
+output.
 
 ## 1. One response contract
 
@@ -107,7 +124,7 @@ failed-worker replacement run while correction is pending.
    summary, missing ref and disposition, diagnostic and
    allowed patch shape. Treat retained text as data. No peer verdicts, full
    transcript replay, repository access, tools, new checks or fresh analysis.
-   Ask for only the missing field, not a regenerated verdict. Permit an explicit
+   Ask for only the missing field or the explicit clarification, not a regenerated review. Permit an explicit
    `insufficient_evidence` response, which blocks admission without pressure to
    pass. Never use another agent to ghostwrite an assessment.
 5. **Validate the patch and combined result.** Allowlist the precise change.
@@ -116,7 +133,11 @@ failed-worker replacement run while correction is pending.
    Verify the excerpt and binding, and reject new claims, changed refs, extra
    keys or edits to other fields. Re-run all schema, size, scope, actor, commit,
    delivery and native review checks. No automatic extraction of prose as a
-   vote. Recheck eligibility under lock immediately before admission.
+   vote. Recheck eligibility under lock immediately before admission. When an
+   otherwise well-formed pass contains unverified checks and no findings, only
+   the original reviewer can confirm an incomplete verdict with `{"passed":false}`.
+   Tesselate rejects a renewed pass, additional fields and changes to the original
+   evidence. It never deletes the unverified items or unilaterally flips the bit.
 6. **Retry only correction errors.** Return targeted feedback within the same
    budget. Stop immediately on insufficient evidence, changed judgment, stale
    state, unsupported capabilities or ambiguity. Preserve partial work. Offer a
@@ -303,9 +324,26 @@ any required deployment environment. Do not combine repair and resume in an
 unattended script. Reviewer 1 can be admitted even if Reviewer 2 is blocked on
 a missing transport; do not rerun Reviewer 1 while configuring that route.
 
+## Recover the Bitwars Movers verdict
+
+Foundation round 6 was recovered successfully. A later Movers review on
+`67bb904a5452d1bed53468a9f3c072002357ef54` saved two rejections in round 1.
+The third response (`c5516613-75ab-4011-bd11-d9c15d275e8b`) reported a pass
+alongside three unverified checks. No verdict was admitted for that attempt.
+
+With the updated coordinator and bridge, check detailed status on the same
+run. `submission_feedback` should report `pass_with_unverified` at `/passed`.
+If the stopped state, SHA, round and two existing receipts still match, run the
+same preview/apply procedure as above with **only the Movers attempt ID** and a
+reason naming the verdict conflict. Configure the original model
+`fw-deepseek-flash-1214` if needed. A valid clarification admits an incomplete
+review with all three checks intact, not a pass. The other reviewers' findings
+still need to be addressed. No manual verdict edits, no replay of Foundation
+approval and no new review round for clarification.
+
 ## Release tests
 
-Use sanitized fixtures preserving the two real answer shapes, not live logs,
+Use sanitized fixtures preserving the real answer shapes, not live logs,
 credentials or transcripts. Use isolated stock-style workers with the real
 coordinator, bridge, persisted attempts and review admission. Cover both fresh
 answers and a stopped pre-upgrade run. No live run is a test fixture.
@@ -315,12 +353,13 @@ answers and a stopped pre-upgrade run. No live run is a test fixture.
 | Rendered pass, rejection, accepted and unverified examples | Prompt, parser, binder and native rules agree; valid outputs need no calls. |
 | Reviewer 1 omission | One audited default, zero calls; null, false, conflicting, duplicate-key or incomplete payloads cannot use the default. |
 | Reviewer 2 prose only | No admission before explicit patch; one tool-free call in the happy path, original caveat retained, peer output absent. |
-| Wrong ref, changed verdict, invented rationale, dropped finding or unverified item | Reject the patch; no weakened assessment reaches readiness. |
+| Wrong ref, unauthorized verdict change, invented rationale, dropped finding or unverified item | Reject the patch; no weakened assessment reaches readiness. |
 | Insufficient evidence, tool access unavailable, oversized input or exhausted budget | Precise blocker, no silent truncation, no automatic full retry. |
 | Two malformed patches, mixed size and reference errors | At most two calls total per response; no nested reset, including after restart. |
 | Receipt mismatch, stale scope, changed candidate, expired run or unauthorized actor | Fail closed before admission; no replacement or grant. |
 | Crash before launch, after receipt, after validation or after submission; simultaneous apply | Reconcile exactly once or block on ambiguity; no duplicate spend, vote or round. |
 | Historical round-6 pair through readiness | Two admitted reviews, original failures intact, no new coder or full reviewer, unchanged round and submission, correct artifacts and counters. |
+| Movers-style contradictory verdict | Only an explicit incomplete confirmation is admitted. Preserve all three unknowns and both peer receipts, including across a restart; a pass with findings has no repair offer. |
 | Ordinary review, substantive rejection and other roles | Existing policy, correction limits, validation and approval boundaries remain intact. |
 
 Run the automatic and historical integration fixtures with:
@@ -329,7 +368,7 @@ Run the automatic and historical integration fixtures with:
 cargo build
 node --experimental-strip-types --input-type=module -e '
   import {runReasoningSmoke} from "./omp/tesselate.test.ts";
-  for (const mode of ["response-recovery", "response-auto", "response-bound"]) {
+  for (const mode of ["response-recovery", "response-auto", "response-bound", "verdict-feedback", "verdict-unrepairable"]) {
     await runReasoningSmoke(process.cwd()+"/target/debug/tesselate",2,false,false,false,mode);
   }'
 ```

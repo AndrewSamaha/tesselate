@@ -5,6 +5,7 @@ const SCOPE_PREFIX: &str =
     "Prior unresolved findings for explicit reconciliation, each with a stable short reference: ";
 const SCOPE_SUFFIX: &str = ". This is a scoped re-review of the unchanged submission at ";
 const REVIEW_LIMIT: usize = 64 * 1024;
+const VERDICT_CONFLICT: &str = "pass_with_unverified";
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -35,6 +36,7 @@ pub struct DispositionPatch {
 #[serde(tag = "code", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CorrectionResult {
     Patch { patch: DispositionPatch },
+    ClarifyVerdict { passed: bool },
     InvalidPatch,
     InsufficientEvidence,
     TransportFailed,
@@ -71,6 +73,8 @@ pub struct ReviewCorrection {
     pub model: Option<String>,
     pub diagnostic: String,
     pub missing_ref: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unverified_count: Option<usize>,
     pub path: String,
     pub budget: CorrectionBudget,
     pub reason: String,
@@ -231,9 +235,9 @@ fn decode_review(text: &str) -> CoreResult<(RawReview, bool)> {
                 .iter()
                 .any(|s| s.trim().is_empty())
         })
-        || (review.passed && (!review.findings.is_empty() || !review.unverified.is_empty()))
+        || (review.passed && !review.findings.is_empty())
         || (!review.passed && review.findings.is_empty() && review.unverified.is_empty())
-        || (missing_array && !review.passed)
+        || (missing_array && (!review.passed || !review.unverified.is_empty()))
     {
         return Err(invalid(
             "response has conflicting verdict, findings or unverified evidence",
@@ -665,7 +669,11 @@ pub(super) fn prepare(
                 "reviewer already has a verdict or review history is ambiguous",
             ));
         }
-        let (diagnostic, path, missing_ref, review_hash) =
+        let unverified_count = (source.review.passed && !source.review.unverified.is_empty())
+            .then_some(source.review.unverified.len());
+        let (diagnostic, path, missing_ref, review_hash) = if unverified_count.is_some() {
+            (VERDICT_CONFLICT, "/passed", None, None)
+        } else {
             match (source.missing_array, source.missing.as_slice()) {
                 (true, []) => (
                     "missing_array",
@@ -675,7 +683,8 @@ pub(super) fn prepare(
                 ),
                 (false, [id]) => ("missing_assessment", "/resolved_findings", Some(*id), None),
                 _ => return Err(invalid("no permitted minimal correction for this response")),
-            };
+            }
+        };
         plans.push(ReviewCorrection {
             attempt_id: *id,
             task_id: round.task_id,
@@ -700,6 +709,7 @@ pub(super) fn prepare(
             diagnostic: diagnostic.into(),
             path: path.into(),
             missing_ref,
+            unverified_count,
             review_hash,
             budget,
             reason: reason.into(),
@@ -744,7 +754,7 @@ pub(super) fn reserve(
 ) -> CoreResult<()> {
     if plan.blocked.is_some()
         || plan.review_hash.is_some()
-        || plan.missing_ref.is_none()
+        || (plan.missing_ref.is_none() && plan.diagnostic != VERDICT_CONFLICT)
         || !valid_hash(request_hash)
         || ordinal != plan.turns.len() as u32 + 1
         || ordinal > plan.budget.calls
@@ -793,7 +803,7 @@ pub(super) fn finish(
     receipt_hash: &str,
     guards: &mut Vec<StatePrecondition>,
 ) -> CoreResult<()> {
-    let source = original_response(db, run, state, id, guards)?;
+    let mut source = original_response(db, run, state, id, guards)?;
     let revision = state.current().revision;
     let plan = state
         .review_corrections
@@ -861,11 +871,24 @@ pub(super) fn finish(
             plan.review_hash = Some(draft_digest(&source.review, &bound)?);
             result
         }
-        CorrectionResult::Patch { .. } => CorrectionResult::InvalidPatch,
+        CorrectionResult::ClarifyVerdict { passed: false }
+            if plan.diagnostic == VERDICT_CONFLICT
+                && source.review.passed
+                && source.review.findings.is_empty()
+                && !source.review.unverified.is_empty()
+                && plan.unverified_count == Some(source.review.unverified.len()) =>
+        {
+            source.review.passed = false;
+            plan.review_hash = Some(draft_digest(&source.review, &source.bound)?);
+            result
+        }
+        CorrectionResult::Patch { .. } | CorrectionResult::ClarifyVerdict { .. } => {
+            CorrectionResult::InvalidPatch
+        }
         _ => result,
     };
     plan.blocked = match &result {
-        CorrectionResult::Patch { .. } => None,
+        CorrectionResult::Patch { .. } | CorrectionResult::ClarifyVerdict { .. } => None,
         CorrectionResult::InvalidPatch if ordinal < plan.budget.calls => None,
         CorrectionResult::InvalidPatch => Some("correction_calls_exhausted".into()),
         CorrectionResult::InsufficientEvidence => Some("insufficient_evidence".into()),
