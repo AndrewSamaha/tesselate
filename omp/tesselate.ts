@@ -38,7 +38,7 @@ type SelectedPlan = PlanChoice & { proposal: PlanProposal; ux?: UXBrief };
 type Limits = { max_task_retries: number; max_review_rounds: number; max_concurrent_assignments?: number; max_duration_hours?: number };
 type DriverAttachment = { actor_id: string; session_id: string; attached_at: string; detached_at: string | null };
 type RunSummary = { started_at?: string; deadline_extensions?: Array<{hours:number}>; review_seconds?:number; worker_seconds?:number; driver?: DriverAttachment; id: string; status: string; goal: string; limits?: Limits;
-  comparison?: { workflow: Workflow; candidates: [string, string]; winner?: Winner | null } };
+  outcome?: { reason: string } | null; comparison?: { workflow: Workflow; candidates: [string, string]; winner?: Winner | null } };
 type RepairResult = { run: RunSummary; task: TaskState };
 type TaskState = { result?: string; id: string; status: string; attempts?: number; owner?:string; submitted_commits?:Array<{repository_id:string;commit_id:string}> };
 type ReviewState = Review & { recheck_of?: string; id:string; task_id?:string; candidate?:{repository_id:string;commit_id:string}; task_author?:string; required_reviewers?:number; round_id: string; reviewer: string; findings: Array<Review["findings"][number] & { id: string }> };
@@ -1694,6 +1694,16 @@ export function effectiveRunDeadline(run?: Pick<RunSummary, "started_at" | "limi
   if (!run?.started_at) return Infinity;
   const hours = (run.limits?.max_duration_hours ?? 1) + (run.deadline_extensions ?? []).reduce((sum, extension) => sum + extension.hours, 0);
   return Date.parse(run.started_at) + hours * 3600_000;
+}
+
+function effectiveDeadlineAt(run?: RunSummary): string | undefined {
+  const deadline = effectiveRunDeadline(run);
+  return Number.isFinite(deadline) && Math.abs(deadline) <= 8.64e15 ? new Date(deadline).toISOString() : undefined;
+}
+
+export function deadlineExtensionNeeded(run?: RunSummary, now = Date.now()): boolean {
+  return run?.status === "active" && effectiveRunDeadline(run) <= now
+    || run?.status === "stopped" && run.outcome?.reason === "run duration limit reached";
 }
 
 export function attemptDeadline(startedAt: string, seconds: number, runDeadline = Infinity, checkpointDeadline = Infinity): string {
@@ -3959,11 +3969,17 @@ export function runState(record: RunRecord): RunState {
 
 // One answer to what is running, what last completed, what is blocked, who can
 // unblock it and how. The condition and remedy are named, not implied.
-export function statusBlock(record: RunRecord, state: RunState, waiting: unknown, checkpoint?: SupervisionSnapshot["checkpoints"][number]) {
+export function statusBlock(record: RunRecord, state: RunState, waiting: unknown, checkpoint?: SupervisionSnapshot["checkpoints"][number],
+  deadlineRecovery?: { at?: string; driverReady: boolean }) {
   const active = Object.entries(record.workers).filter(([, worker]) => !worker.finished && worker.pid && running(worker)).map(([label]) => label);
   const last = (record.graph?.graph.nodes ?? []).filter(node => Object.hasOwn(record.graph!.results, node.id)).at(-1);
-  const blocked =
-    state === "needs-approval" ? { condition: "a person must decide", object: (waiting as { preview_id?: string; checkpoint_id?: string } | undefined)?.preview_id ?? checkpoint?.id ?? "pending question",
+  state = deadlineRecovery ? "stopped" : state;
+  const blocked = deadlineRecovery ? {
+    condition: "the run duration limit was reached", object: deadlineRecovery.at ?? record.run_id,
+    remedy: deadlineRecovery.driverReady
+      ? "Use feature extend with extend_run_hours alone and run-wide human authorization, then resume separately."
+      : "Attach an authorized Driver, then use feature extend with run-wide human authorization before resuming.",
+  } : state === "needs-approval" ? { condition: "a person must decide", object: (waiting as { preview_id?: string; checkpoint_id?: string } | undefined)?.preview_id ?? checkpoint?.id ?? "pending question",
       remedy: "resolve the recorded preview or answer the checkpoint" } :
     state === "needs-driver" ? { condition: "a driver decision is pending", object: (waiting as { node?: string } | undefined)?.node ?? "workflow",
       remedy: "continue the run with the eligible choices and a reason" } :
@@ -3975,8 +3991,8 @@ export function statusBlock(record: RunRecord, state: RunState, waiting: unknown
     state === "finished" ? { condition: null, object: null, remedy: record.publish?.status === "needs-approval" ? "approve the publish" : "none" } : null;
   return {
     state, running: active, last_completed: last ? { node: last.id, summary: record.graph!.results[last.id].summary } : null,
-    blocked, unblocked_by: state === "needs-approval" ? "person" : state === "needs-driver" ? "driver" : state === "idle" ? "no one" : state === "needs-retry" ? "driver" : state === "stopped" ? "person or driver" : null,
-    remedies: state === "idle" ? ["resume"] : state === "needs-approval" ? ["resolve", "amend"] : state === "needs-driver" ? ["continue"] : state === "needs-retry" ? ["resume with reason"] : [],
+    blocked, unblocked_by: deadlineRecovery ? "attached driver with human authorization" : state === "needs-approval" ? "person" : state === "needs-driver" ? "driver" : state === "idle" ? "no one" : state === "needs-retry" ? "driver" : state === "stopped" ? "person or driver" : null,
+    remedies: deadlineRecovery ? [deadlineRecovery.driverReady ? "feature extend" : "feature attach"] : state === "idle" ? ["resume"] : state === "needs-approval" ? ["resolve", "amend"] : state === "needs-driver" ? ["continue"] : state === "needs-retry" ? ["resume with reason"] : [],
   };
 }
 // A machine-readable attention signal, derived from the authoritative status rather
@@ -4327,7 +4343,12 @@ export async function resumeFeature(config: Config, cwd: string, ui: UIOps, requ
     requireHarness(config, intent);
     return resumeRecord(config, await createRun(config, repo, intent.spec, workerModel), ui, workerModel);
   }
-  const runs = await resumableRuns(config, repo);
+  const available = await runsForRepo(config, repo);
+  const needsExtension = (item: typeof available[number]) => item.record.spec.supervision?.enabled && deadlineExtensionNeeded(item.run);
+  if (requestedId && available.some(item => item.run.id === requestedId && needsExtension(item))) {
+    throw new Error(`Run ${requestedId} reached its duration limit. An attached Driver must use feature extend with extend_run_hours and run-wide human authorization before resuming.`);
+  }
+  const runs = available.filter(item => (item.run.status === "active" || item.run.status === "completed") && !needsExtension(item));
   if (!runs.length) throw new Error(`No resumable Tesselate runs for ${repo}.`);
   let chosen: { run: RunSummary; record: RunRecord } | undefined;
   if (requestedId) {
@@ -4631,6 +4652,9 @@ export async function workflowStatus(config: Config, repo: string, id?: string) 
       record.supervisor_waiting = pending ? { checkpoint_id: pending.id, spec_revision: pending.spec_revision, evidence_version: pending.evidence_version, question: pending.proposal?.decision.question } : undefined;
     }
     const state = supervision.get(id);
+    const run = canonical.get(id);
+    const deadlineAt = effectiveDeadlineAt(run);
+    const deadlineBlocked = Boolean(record?.spec.supervision?.enabled && state?.revisions.length && deadlineExtensionNeeded(run));
     const recorded = record ? runState(record) : undefined;
     const pendingAlternative=state?.verification_alternatives?.at(-1);
     const pendingPreview=state?.previews?.at(-1);
@@ -4639,22 +4663,26 @@ export async function workflowStatus(config: Config, repo: string, id?: string) 
     const previewWaiting=recoveryWaiting ?? (pendingAlternative && !pendingAlternative.answer ? {kind:"verification-alternative",preview_id:pendingAlternative.request.id,preview_hash:pendingAlternative.hash,preview:pendingAlternative,choices:["approve","decline"]} : pendingPreview && !pendingPreview.answer && !pendingPreview.applied_revision ? {kind:"preview",preview_id:pendingPreview.id,preview_hash:pendingPreview.hash,preview:pendingPreview,choices:["approve","decline"]}:undefined);
     const effective = (previewWaiting ? "needs-approval" : recorded) as RunState | undefined;
     const reported = record && effective ? statusBlock(record, effective, previewWaiting ?? record.supervisor_waiting ?? record.pending_input ?? record.graph?.waiting,
-      state?.checkpoints.find(c => c.status === "needs-human")) : undefined;
+      state?.checkpoints.find(c => c.status === "needs-human"), deadlineBlocked ? {
+        at: deadlineAt, driverReady: Boolean(config.driver_credential_file && record.driver && !record.driver.detached_at),
+      } : undefined) : undefined;
     return record?.repository === repo ? [{ run_id: id, harness: record.harness ?? "omp", goal: record.spec.goal,
       ...(reported ? { status: reported, attention: attentionSignal({ run_id: id, updated: recordUpdated(config, id), ...reported }) } : {}),
-      phase: record.phase, state: previewWaiting?"needs-approval":runState(record), driver: record.driver, driver_attached: Boolean(record.driver && !record.driver.detached_at), waiting: previewWaiting ?? record.supervisor_waiting ?? record.pending_input ?? record.graph?.waiting, supervision: state ? { spec_revision: state.revisions.at(-1)?.revision, previews:state.previews, recovery_previews:state.recovery_previews, driver_repairs:state.driver_repairs, verification_alternatives:state.verification_alternatives, pending_questions:state.checkpoints.filter(c => c.status === "needs-human"), instruction_evidence:"prompt-bound / launch-observed / model-acknowledged; not runtime-certified", startup_acknowledgment:"optional legacy evidence only", attempts:state.attempts, milestones:state.milestones?.slice(-20), milestone_cursor:state.milestones?.at(-1)?.sequence, checkpoints: state.checkpoints.map(c => ({ id: c.id, reason: c.reason, status: c.status, attempts:c.attempts, attempt_limit:c.attempt_limit ?? 2, summary: c.proposal?.summary })), delivery_blocked: state.deliveries.filter(d => d.blocked).map(d => d.attempt_id), live_delivery: "unavailable", guidance_delivery:"next-invocation" } : undefined, error: record.error, branch: record.branch,
+      phase: record.phase, state: reported?.state ?? runState(record),
+      ...(deadlineAt ? { deadline: { effective_at: deadlineAt, needs_extension: deadlineBlocked } } : {}), driver: record.driver, driver_attached: Boolean(record.driver && !record.driver.detached_at), waiting: previewWaiting ?? record.supervisor_waiting ?? record.pending_input ?? record.graph?.waiting, supervision: state ? { spec_revision: state.revisions.at(-1)?.revision, previews:state.previews, recovery_previews:state.recovery_previews, driver_repairs:state.driver_repairs, verification_alternatives:state.verification_alternatives, pending_questions:state.checkpoints.filter(c => c.status === "needs-human"), instruction_evidence:"prompt-bound / launch-observed / model-acknowledged; not runtime-certified", startup_acknowledgment:"optional legacy evidence only", attempts:state.attempts, milestones:state.milestones?.slice(-20), milestone_cursor:state.milestones?.at(-1)?.sequence, checkpoints: state.checkpoints.map(c => ({ id: c.id, reason: c.reason, status: c.status, attempts:c.attempts, attempt_limit:c.attempt_limit ?? 2, summary: c.proposal?.summary })), delivery_blocked: state.deliveries.filter(d => d.blocked).map(d => d.attempt_id), live_delivery: "unavailable", guidance_delivery:"next-invocation" } : undefined, error: record.error, branch: record.branch,
       integration_dir: record.integration_dir, validation_log: record.validation_log, validation_passed: record.validation_passed,
       publish: record.publish, approvals: Object.keys(readApprovals(config, repo)), updated: recordUpdated(config, id) }] : [];
   }).sort((a, b) => b.updated - a.updated);
   if (id) {
     if (!runs.length) throw new Error(`Run ${id} was not found for ${repo}.`);
     const record = load(config, id)!;
-    const prompt = record.pending_input && runs[0].waiting && "kind" in runs[0].waiting && runs[0].waiting.kind === record.pending_input.kind
+    const deadlineBlocked = runs[0].deadline?.needs_extension ?? false;
+    const prompt = !deadlineBlocked && record.pending_input && runs[0].waiting && "kind" in runs[0].waiting && runs[0].waiting.kind === record.pending_input.kind
       ? await pendingPrompt(config, record, canonical.get(id)?.limits ?? record.limits) : undefined;
     const state = supervision.get(id);
     const corrections = state?.review_corrections ?? [];
     const status = runs[0].status;
-    const mayRepair = status?.state === "stopped" && !runs[0].waiting && !prompt && runs[0].driver_attached
+    const mayRepair = !deadlineBlocked && status?.state === "stopped" && !runs[0].waiting && !prompt && runs[0].driver_attached
       && !status.running.length && config.driver_credential_file && effectiveRunDeadline(canonical.get(id)) > Date.now();
     const lanes = usesReviewCorrection(record)
       ? [record, ...Object.values(record.graph?.lanes ?? {}), ...(record.comparison?.lanes ?? [])].filter(lane => lane.round_id)
@@ -4720,7 +4748,7 @@ export async function workflowStatus(config: Config, repo: string, id?: string) 
       }
     }
     const rejection = feedback.find(entry => entry.status === "rejected");
-    const correctionStatus = status && !prompt && status.state === "stopped" && rejection?.status === "rejected" ? {
+    const correctionStatus = !deadlineBlocked && status && !prompt && status.state === "stopped" && rejection?.status === "rejected" ? {
       ...status, blocked: { condition: "a worker submission was not accepted", object: `${rejection.assignment}: ${rejection.issue.message}`,
         remedy: rejection.remedy === "preview" ? "inspect the response recovery preview" : rejection.remedy === "resume" ? "resume the queued correction" : rejection.remedy === "retry-preview" ? "inspect the bounded transport retry preview" : "no automatic response correction is currently available" },
       remedies: [...(feedback.some(p => p.status === "rejected" && p.remedy === "resume") ? ["resume queued response corrections"] : []), ...(eligible.length ? ["feature repair response_recovery preview"] : []), ...(retryCandidates.length ? ["feature repair response_recovery retry preview"] : [])],

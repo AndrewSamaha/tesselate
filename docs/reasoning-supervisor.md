@@ -282,6 +282,10 @@ must put the deadline in the future. It can reactivate a run stopped because
 that deadline elapsed, but not one stopped for any other reason. It does
 not launch work, retry an attempt, resolve a checkpoint, or change previous
 review evidence. Resume the same run separately under the ordinary rules.
+`feature status` shows the effective deadline and the required next action. It
+keeps pending questions visible but does not advertise their resume remedies
+while the clock blocks progress. A direct `feature resume` on the expired run
+explains the extension requirement before trying to dispatch work.
 
 ### Resume Reconciliation
 
