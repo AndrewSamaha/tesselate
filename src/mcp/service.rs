@@ -868,7 +868,7 @@ fn params_schema(tool: &str) -> Value {
             &["task_id", "repository_id", "base_commit"],
         ),
         "tesselate.v1.reviews.request" => object_schema(
-            json!({"task_id":task_id,"commit_refs":array_schema(commit_ref_schema()),"previous_finding_ids":array_schema(id_schema())}),
+            json!({"task_id":task_id,"commit_refs":array_schema(commit_ref_schema()),"previous_finding_ids":array_schema(id_schema()),"recheck_of":id_schema()}),
             &["task_id", "commit_refs", "previous_finding_ids"],
         ),
         "tesselate.v1.reviews.submit" => object_schema(

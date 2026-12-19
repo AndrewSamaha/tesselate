@@ -1,0 +1,225 @@
+# Recovery and traceability specification
+
+Status: W1-W5 implemented on `fix/supervision-run-robustness`.
+Date: 2026-12-18
+Source: the Bitwars acceleration retrospective
+(`bitwars/docs/retrospectives/tesselate-acceleration-launch-2026-12-17.md`), which
+records one run stopped or corrected by coordinator defects more than thirty times.
+
+Related: [Product specification](spec.md), [shared contracts](contracts.md),
+[Reasoning Supervisor](reasoning-supervisor-spec.md).
+
+## Problem
+
+A run can be stopped by the coordinator far more often than by the work. In the
+source run, independent review found six real defects in the delivered code,
+including a 2.25-unit overshoot that the coder's own passing tests missed, so the
+scrutiny earned its cost. The stops that did not earn their cost were bookkeeping:
+a response field nested one level too deep, a finding ID transcribed with one
+character wrong, a missing footer, a stale reservation, a preview context four
+hundred bytes over a ceiling, an incompatible cached summary.
+
+Each of those was individually defensible. Together they produced a coordinator
+that was harder to operate than the work it coordinated, and twenty coordinator
+commits to make one feature run.
+
+The underlying causes are narrow and fixable:
+
+1. **Several components hold run state.** The coordinator ledger, the controller
+   record, a launch receipt, heartbeats, and status files can disagree, and the
+   operator must reconcile them by reading source and editing SQLite.
+2. **Agents are asked for identifiers the coordinator already holds.** A coder was
+   told to copy "the supplied correction action ID" that was never supplied; a
+   reviewer retyped a UUID and changed one character.
+3. **A formatting error costs a whole round.** A missing footer triggered a coder
+   re-run; a nested field triggered a supervisor re-run.
+4. **A plan change is indistinguishable from a requirements change.** Inserting a
+   resolver was blocked because the amendment path also enforces the rule that a
+   specification change cannot grant itself fresh attempts.
+5. **Evidence is inlined and therefore size-bound.** Reviews were truncated because
+   the supervisor's packet had a fixed ceiling, rather than referenced by artifact.
+6. **"Nothing is running" is reported as "the driver owes a decision."** A run with
+   no live process reports `needs-driver` regardless of whether any decision exists.
+
+## Goals
+
+Two measures decide whether this work succeeded:
+
+- **No manual state edits.** No scenario in the acceptance matrix requires editing
+  the coordinator database, deleting an intent file, or moving files aside.
+- **One exploratory command.** One command answers, for any run: what is running,
+  what last completed, what is blocked, who can unblock it, and how. A second
+  command shows the path from request to candidate to evidence to decision.
+
+## Design principles
+
+**Record by default; block only for authority, duplication, or a false claim.** A
+refused approval, a live-work conflict, an unauthorised publish, and a review
+attributed to the wrong candidate must stop the run. A malformed field, a stale
+summary, a size overage, or a missing declaration should produce feedback and a
+bounded retry.
+
+**One authority per fact.** The coordinator owns assignments, attempts, decisions,
+and outcomes. Receipts and logs are evidence linked to an attempt. Heartbeats and
+status files are views, never competing accounts.
+
+**Never ask an agent for an identifier the coordinator holds.** Bind the context at
+dispatch. Agent input names *what* it refers to in human terms; the coordinator
+resolves the exact identity.
+
+**Separate plan from policy from acceptance.** Adding a node, raising a time budget,
+and changing acceptance criteria are three different operations with three different
+audit records.
+
+**Evidence is stored once and referenced.** Full text lives in an immutable,
+hashed artifact. Decisions carry identifiers, verdicts, and short claims.
+
+**Every stop names its remedy.** An error states the condition, the exact object
+affected, and the supported next action. A person should never have to read source
+to learn how to continue.
+
+## Work items
+
+### W1. Single-authority state and idempotent recovery
+
+The coordinator becomes the only authority for what happened. An attempt's lifecycle
+is `reserved → running → terminal`, and each transition requires evidence: a
+reservation requires a validated dispatch context, a terminal transition requires a
+receipt or an attributed driver decision.
+
+- Validate intake completely before reserving anything. A rejected request creates
+  no attempt, intent, or worker record.
+- A failed launch releases its reservation in the same transaction that records the
+  failure.
+- One `resume` operation reconciles: it consumes a verified receipt, closes a
+  pre-launch failure, or reports why execution is genuinely ambiguous. It does not
+  require the operator to choose among `reconcile`, `repair`, and `resume`.
+- Genuine ambiguity is narrow: a process whose identity cannot be established. Only
+  that case waits for a window to expire or a person to decide.
+
+Acceptance: a rejected intake leaves no trace that blocks a later start; a crash
+after reservation but before spawn recovers without duplicate execution; a crash
+after spawn with a receipt recovers from the receipt; none requires a database edit.
+
+### W2. Bound context at dispatch
+
+Each assignment carries its own context: run, task, candidate, correction, and the
+finding or action identities it addresses.
+
+- Coder input names the correction by its goal text, and the coordinator attaches
+  the identifiers.
+- Reviewer input lists prior findings as selectable entries with short descriptions;
+  the reviewer names one by description or index, never by retyped UUID.
+- When two corrections are plausible, the agent is asked to distinguish them; the
+  coordinator does not silently pick one.
+- A malformed response produces a bounded correction turn, not a replayed round.
+
+Acceptance: a coder that omits a declaration is corrected in place; a reviewer that
+names a finding by description is resolved without a UUID; no agent-visible prompt
+contains an identifier the agent must transcribe.
+
+### W3. Separate plan, policy, and acceptance changes
+
+Three operations with distinct authority and audit records:
+
+| Operation | Changes | Requires |
+| --- | --- | --- |
+| Plan edit | Graph nodes, dependencies, future assignments | Driver grant; no budget reset |
+| Policy edit | Time budgets, quotas, retry allowances | Driver grant with stated ceilings |
+| Acceptance edit | Goal, requirements, verification | Human approval, new specification revision |
+
+- A plan edit never resets spent attempts and never satisfies a gate by itself.
+- A resolver or any node declared without independent review is reported as
+  **not independently reviewed**, never as passed.
+- If a requested plan edit cannot be scheduled, that is reported before dispatch
+  rather than silently substituted.
+
+Acceptance: a driver inserts a resolver into a paused run without losing prior
+findings, budgets, or exact-commit evidence; the insertion is attributed and
+visible in the run timeline.
+
+### W4. Evidence by reference
+
+- Full review bodies, advisories, check logs, and diffs are immutable artifacts with
+  stable identifiers and hashes.
+- A decision packet carries candidate identity, verdicts, finding identifiers,
+  severity, location, and one-line claims. Supporting prose is retrieved by
+  identifier within explicit bounds.
+- Retrieval counts are recorded so a slow assessment is legible.
+- A person-facing summary distinguishes *test failed*, *test did not run*, and *test
+  failed to demonstrate the claimed behavior*. A compile failure on the old commit
+  is not evidence of the old behavior.
+
+Acceptance: a five-reviewer round with twenty findings is fully assessable; no
+evidence is truncated; every claim in a decision links to the artifact that supports
+it.
+
+### W5. One status, one attention signal
+
+- `status` answers: running, last completed, blocked on what, who can unblock, how.
+  It does not report "driver decision required" unless a decision is pending.
+- A machine-readable event stream carries run identity, event sequence, and the
+  transition that needs attention, so a driver can subscribe rather than poll.
+- Every event is attributable and replayable.
+
+Acceptance: a driver learns of a blocked run without sleeping or tailing logs; the
+event sequence alone reconstructs the run's path from request to decision.
+
+## Explicitly unchanged
+
+These protections remain, and a redesign that weakens them is rejected:
+
+- Server authority over outcomes; agents propose, the coordinator decides.
+- Independent review attribution to an exact candidate; a pass means a specific
+  reviewer passed specific commits.
+- The distinction between passed, failed, not run, and waived, preserved in every
+  summary and artifact.
+- Human authority over acceptance, publication, and gate waivers.
+- No silent truncation of evidence, and no claim that unverified work passed.
+
+## Non-goals
+
+- A graphical interface.
+- Hosting models.
+- Multi-host coordination.
+- Replacing independent review with automated checks.
+- Removing the packet or preview ceilings; they become less frequently hit rather
+  than unbounded.
+
+## Acceptance matrix
+
+Each scenario runs end to end against a coordinator with no manual intervention.
+
+| Scenario | Required outcome |
+| --- | --- |
+| Rejected start | No durable blocker; the corrected start succeeds immediately |
+| Crash before spawn | Reservation released; no orphaned attempt; one `resume` recovers |
+| Crash after spawn with receipt | Result consumed from the receipt; no duplicate execution |
+| Malformed worker response | Bounded correction turn; no replayed round |
+| Oversized review | Fully stored; assessable by reference; nothing truncated |
+| Plan edit on a spent run | Resolver inserted; budgets and evidence preserved; marked not independently reviewed |
+| Acceptance edit | New revision with human approval; prior evidence retained and labelled |
+| Blocked status | Names the condition, the object, and the supported remedy |
+| Attention signal | Driver notified without polling; event sequence replays the path |
+
+## Implementation record
+
+| Item | Behaviour now | Checked by |
+| --- | --- | --- |
+| W1 | `reserved → running` on observed launch only; `reconcile_attempt` settles from a terminal receipt, a failed-spawn receipt, or a reservation that never launched; `resume` reconciles every open attempt first and clears a failure a pre-launch reservation caused | six coordinator tests in `supervision/tests.rs`, `omp/tests/open-attempt-recovery.test.ts` |
+| W2 | reviewers cite prior findings by ref number and the controller binds identities; an unlisted ref gets one bounded clarification or stays unverified; a missing regression footer gets one correction turn | `omp/tests/finding-references.test.ts`, `omp/tests/review-retry-safety.test.ts` |
+| W3 | a reshaped graph still passes review policy; a code node without reviewers is reported as not independently reviewed in its result and the completion summary | `omp/tests/plan-edit-authority.test.ts`, `omp/tests/review-exemption.test.ts` |
+| W4 | oversized review bodies are immutable artifacts referenced by ID; the truncation fallback is removed; packets separate failed from never-run checks | `omp/tests/finding-references.test.ts`, `omp/tests/review-size.test.ts` |
+| W5 | `idle` is distinct from `needs-driver`; status names condition, object, `unblocked_by` and remedies; a discriminating attention signal is null unless a person or driver is genuinely needed | `omp/tests/status-signal.test.ts`, `omp/tests/run-state.test.ts`, `src/status.rs` |
+
+Known limits: the attention signal is derived from status rather than a separate
+subscription stream, and the lightweight resume path does not reconcile attempts.
+
+## Open questions
+
+1. Should attempt identity be derived from the dispatch context so that a duplicate
+   dispatch is idempotent by construction, rather than detected after the fact?
+2. How much of a decision packet should be inlined for a fast path, given that
+   retrieval adds latency but removes size limits?
+3. Should "not independently reviewed" be a terminal review outcome or a property
+   recorded alongside an outcome?

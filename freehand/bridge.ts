@@ -1,7 +1,6 @@
-import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync, renameSync } from "node:fs";
 import { isAbsolute } from "node:path";
-import { AwaitingInput, attachDriver, extendPolicy, approvePublish, awaitRun, continueWorkflow, isRunId, publishRun, reconcileRun, repoFor,
+import { promptId as identifyPrompt, AwaitingInput, attachDriver, extendPolicy, approvePublish, awaitRun, continueWorkflow, isRunId, publishRun, reconcileRun, repoFor,
   pruneRun, driverRepair, checkpointRecovery, specificationChange, reviseSupervisorQuestion, resolveSpecificationPreview, resolveSupervisor, resumeFeature, startFeature, steerRun, workflowRecord, workflowSettings, workflowStatus } from "./tesselate.ts";
 import type { Config, Spec, UIOps } from "./tesselate.ts";
 import { parseWorkflowGraph } from "./workflow.ts";
@@ -52,7 +51,7 @@ async function main(): Promise<void> {
   const allowed = {
     start: ["goal", "acceptance_criteria", "constraints", "base_branch", "validation_command", "graph", "template", "model",
       "accept_provisioning", "publish_branch", "supervision", "independent_work", "predecessor_run_id"],
-    repair:["run_id","reason","human_source","release_holds","supersede_checkpoints","retry_checkpoints","import_probes","retry_probes"],
+    repair:["run_id","reason","human_source","release_holds","supersede_checkpoints","retry_checkpoints","import_probes","retry_probes","supersede_attempts","response_recovery"],
     recover:["run_id","mode","checkpoint_id","assessment_seconds","preview_id","preview_hash"],
     question:["run_id","checkpoint_id","question","human_source"],
     amend:["alternative","batch","run_id","mode","specification","classification","preview_id","preview_hash"],
@@ -67,7 +66,7 @@ async function main(): Promise<void> {
     await: ["run_id", "until", "timeout_seconds"],
     reconcile: ["run_id", "apply"],
     steer: ["run_id", "worker", "kind", "note"], prune: ["run_id"],
-    extend: ["run_id","reason","grant_id","human_source","extend_run_hours","review_seconds","worker_seconds","retry_timed_out","attempts_per_label","review_quorum","task_id","repair"],
+    extend: ["run_id","reason","grant_id","human_source","extend_run_hours","review_seconds","worker_seconds","retry_timed_out","attempts_per_label","review_quorum","task_id","repair","min_independent_reviewers","max_review_rounds","max_task_retries","max_concurrent_assignments"],
   }[action];
   if (!allowed || Object.keys(request).some(key => key !== "repo" && !allowed.includes(key))) throw new Error(`Unknown ${action} request field.`);
   const id = string(request.run_id, "run_id", true);
@@ -82,7 +81,7 @@ async function main(): Promise<void> {
   const model = string(request.model, "model", true);
   const ask = (kind: "text" | "select" | "confirm", question: string, choices?: string[]): string => {
     const scope = runId ? { runId } : { action, repo, request };
-    const promptId = createHash("sha256").update(JSON.stringify({ scope, kind, question, choices })).digest("hex");
+    const promptId = identifyPrompt(scope, kind, question, choices);
     const answer = Object.hasOwn(answers, promptId) ? string(answers[promptId], "answer") : undefined;
     if (answer === undefined) {
       if (!prompts.some(prompt => prompt.id === promptId)) prompts.push({ id: promptId, kind, question, choices });

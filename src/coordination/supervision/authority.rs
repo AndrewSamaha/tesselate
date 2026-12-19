@@ -1,5 +1,6 @@
 //! Controller-owned previews and execution ledger. Files and PIDs are observations only.
 use super::*;
+use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Preview {
@@ -47,6 +48,9 @@ pub enum AttemptOutcome {
     TimedOut,
     Unknown,
 }
+/// Default hard ceiling for one attempt, in seconds.
+pub const DEFAULT_ATTEMPT_SECONDS: u32 = 7_200;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionAttempt {
@@ -90,15 +94,20 @@ pub(super) fn register_regression(
             Err(invalid("immutable regression plan identity conflict"))
         };
     }
+    // A correction recorded under an earlier specification revision still owns the
+    // findings it raised: an amendment does not retire them, and the regression the
+    // coder wrote is evidence about that same correction. Requiring the current
+    // revision rejected a valid footer with a bare "resource not found".
     let action = state
         .actions
         .iter()
-        .find(|a| {
-            a.id == plan.action_id
-                && a.spec_revision == state.current().revision
-                && matches!(a.decision.decision, Action::Correct { .. })
-        })
-        .ok_or(CoreError::NotFound)?;
+        .find(|a| a.id == plan.action_id && matches!(a.decision.decision, Action::Correct { .. }))
+        .ok_or_else(|| {
+            invalid(format!(
+                "regression names correction {} which is not a recorded correction on this run",
+                plan.action_id
+            ))
+        })?;
     let task = action
         .task_id
         .ok_or_else(|| invalid("regression needs task scope"))?;
@@ -266,6 +275,67 @@ pub(super) fn retained(
         "instructions":state.instructions,"deliveries":state.deliveries,"checks":state.evidence,"attempts":state.attempts.iter().map(|a| { let mut public=a.clone();public.recovery=None;public }).collect::<Vec<_>>(),"regression_plans":state.regression_plans,"resolutions":state.resolutions}),
     )
 }
+/// A bare "too large" forces the operator to measure by hand. Report the limit,
+/// the total, each component's share, and which graph briefs dominate, so the
+/// person knows whether to shorten prose or change policy.
+fn preview_context_oversize(context: &Value, graph_only: bool) -> CoreResult<Option<String>> {
+    // Approving a graph change means reviewing node ids, roles and briefs; the
+    // evidence that produced earlier results is not part of that decision. A
+    // specification review keeps the tighter ceiling.
+    const LIMIT: usize = 16 * 1024;
+    let limit = if graph_only { 48 * 1024 } else { LIMIT };
+    let total = serde_json::to_vec(context).map_err(serialization)?.len();
+    if total <= limit {
+        return Ok(None);
+    }
+    let len = |value: &Value| serde_json::to_vec(value).map(|bytes| bytes.len()).unwrap_or(0);
+    let mut parts: Vec<(&str, usize)> = context
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(key, value)| (key.as_str(), len(value)))
+        .collect();
+    parts.sort_unstable_by(|left, right| right.1.cmp(&left.1));
+    let shares: Vec<String> = parts
+        .iter()
+        .filter(|(_, bytes)| *bytes > 0)
+        .map(|(key, bytes)| format!("{key}={bytes}"))
+        .collect();
+    let mut briefs: Vec<(String, usize)> = context
+        .get("graph")
+        .and_then(|graph| graph.get("nodes"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|node| {
+            (
+                node.get("id").and_then(Value::as_str).unwrap_or("?").to_owned(),
+                node.get("brief").and_then(Value::as_str).map_or(0, str::len),
+            )
+        })
+        .collect();
+    briefs.sort_unstable_by(|left, right| right.1.cmp(&left.1));
+    let largest: Vec<String> = briefs
+        .iter()
+        .filter(|(_, bytes)| *bytes > 0)
+        .take(4)
+        .map(|(id, bytes)| format!("{id}={bytes}"))
+        .collect();
+    let duplicated = context.get("graph").zip(context.get("original_graph"))
+        .is_some_and(|(graph, original)| graph == original);
+    Ok(Some(format!(
+        "preview context is {total} bytes, over the {limit} limit by {}; no scope was truncated. Components: {}.          Largest node briefs: {}. {} Shorten the named briefs or reduce the graph; the context is regenerated from          the proposal, not hand-edited.",
+        total - limit,
+        shares.join(", "),
+        if largest.is_empty() { "(none)".to_owned() } else { largest.join(", ") },
+        if duplicated {
+            "graph and original_graph are identical, so this context ships the graph twice; de-duplicate or shorten briefs."
+        } else {
+            ""
+        }
+    )))
+}
+
 pub(super) fn quiescent(retained: &Value) -> CoreResult<()> {
     if retained["validation_executions"]
         .as_array()
@@ -487,11 +557,22 @@ pub(super) fn apply(
                     ));
                 }
             }
-            if serde_json::to_vec(context).map_err(serialization)?.len() > 16 * 1024 {
-                return Err(invalid("preview context too large; no scope was truncated"));
+            let graph_only = state
+                .revisions
+                .last()
+                .is_some_and(|current| current.content == *specification);
+            if let Some(breakdown) = preview_context_oversize(context, graph_only)? {
+                return Err(invalid(breakdown));
             }
             let retained = retained(db, run, state, guards)?;
             quiescent(&retained)?;
+            // A graph-only change alters which assignments run, not what is required, so
+            // it must not consume the guarantee that a specification amendment cannot
+            // grant itself fresh attempts. Only a content change is budget-checked.
+            let content_changed = state
+                .revisions
+                .last()
+                .is_none_or(|current| current.content != *specification);
             for value in retained["records"]["Task"].as_array().into_iter().flatten() {
                 let t = value.get("task").unwrap_or(value);
                 let task: Task = serde_json::from_value(t.clone()).map_err(serialization)?;
@@ -503,8 +584,9 @@ pub(super) fn apply(
                     .filter_map(|r| r["round"].as_u64())
                     .max()
                     .unwrap_or(0);
-                if task.attempts > run.limits.max_task_retries
-                    || spent >= run.limits.max_review_rounds as u64
+                if content_changed
+                    && (task.attempts > run.limits.max_task_retries
+                        || spent >= run.limits.max_review_rounds as u64)
                 {
                     return Err(invalid("adoption/amendment reconciliation is budget-blocked; no attempts, review rounds or run clock may be reset"));
                 }
@@ -768,6 +850,109 @@ pub(super) fn apply(
                 }
             }
         }
+        Command::ReconcileAttempt { attempt_id } => {
+            let a = state
+                .attempts
+                .iter()
+                .find(|a| a.id == *attempt_id)
+                .ok_or(CoreError::NotFound)?;
+            if !matches!(
+                a.outcome,
+                AttemptOutcome::Reserved | AttemptOutcome::Running | AttemptOutcome::Unknown
+            ) {
+                return Ok(());
+            }
+            // A reservation is also legal input to a dispatch that has not happened yet:
+            // the owner reserves, then binds a prompt, then launches. Closing such a
+            // reservation because it has no delivery yet would kill live work, so an
+            // attempt inside its deadline is only settled from a receipt.
+            if a.deadline_at > Utc::now() && a.receipt.is_none() {
+                return Err(invalid(
+                    "reconciliation-blocked: the attempt is inside its deadline and has no receipt",
+                ));
+            }
+            let launched = state
+                .deliveries
+                .iter()
+                .any(|d| d.attempt_id == *attempt_id && d.has_launch_evidence());
+            let recorded = a
+                .receipt
+                .as_deref()
+                .map(Path::new)
+                .map(driver::receipt)
+                .transpose()?;
+            // A verified terminal receipt settles the attempt even before its deadline:
+            // a process that recorded its own exit is not still running. Without a
+            // receipt, only an attempt that never launched can be closed early; a
+            // launched attempt stays open until its deadline because it may still run.
+            let (outcome, reason) = match recorded {
+                Some(receipt) if receipt["id"] == json!(a.id) && receipt["launched"] != json!(true) => (
+                    AttemptOutcome::Failed,
+                    format!("reconciled: no process was launched; runner recorded {} at {}", receipt["error"], receipt["finished_at"]),
+                ),
+                Some(receipt) => {
+                    if receipt["id"] != json!(a.id) {
+                        return Err(invalid(
+                            "retained receipt does not describe this launch; preserve it for inspection",
+                        ));
+                    }
+                    let finished_at = chrono::DateTime::parse_from_rfc3339(
+                        receipt["finished_at"]
+                            .as_str()
+                            .ok_or_else(|| invalid("retained receipt has no finish time"))?,
+                    )
+                    .map_err(|_| invalid("invalid retained receipt finish time"))?
+                    .with_timezone(&Utc);
+                    if finished_at < a.started_at || finished_at > Utc::now() + chrono::Duration::seconds(5) {
+                        return Err(invalid("retained receipt finish time is outside the attempt"));
+                    }
+                    let outcome = if receipt["cancelled"] == json!(true)
+                        || receipt["timed_out"] == json!(true)
+                    {
+                        AttemptOutcome::Interrupted
+                    } else if receipt["error"].is_null() && receipt["code"] == json!(0) {
+                        AttemptOutcome::Succeeded
+                    } else {
+                        AttemptOutcome::Failed
+                    };
+                    if outcome == AttemptOutcome::Succeeded && finished_at > a.deadline_at {
+                        return Err(invalid("a success cannot complete after its deadline"));
+                    }
+                    let log = receipt["log_hash"].as_str().unwrap_or("no-log-hash");
+                    (
+                        outcome,
+                        format!(
+                            "reconciled {}:{}:{log} finished_at {finished_at}",
+                            serde_json::to_string(&outcome).map_err(serialization)?.trim_matches('"'),
+                            receipt["code"]
+                                .as_i64()
+                                .map_or_else(|| "no-exit-code".into(), |c| c.to_string()),
+                        ),
+                    )
+                }
+                None if a.receipt.is_none() && !launched => (
+                    AttemptOutcome::Failed,
+                    format!("reconciled: no process was launched; reservation from {} closed", a.started_at),
+                ),
+                None if a.deadline_at > Utc::now() => {
+                    return Err(invalid(
+                        "reconciliation-blocked: a launch with no terminal receipt may still be running before its deadline",
+                    ))
+                }
+                None => (
+                    AttemptOutcome::Interrupted,
+                    format!("reconciled: no terminal receipt by the {} deadline", a.deadline_at),
+                ),
+            };
+            bounded(&reason, 2000, "attempt receipt")?;
+            let a = state
+                .attempts
+                .iter_mut()
+                .find(|a| a.id == *attempt_id)
+                .expect("attempt checked above");
+            a.outcome = outcome;
+            a.receipt = Some(reason);
+        }
         Command::BindPrompt {
             attempt_id,
             manifest_hash,
@@ -837,6 +1022,18 @@ pub(super) fn apply(
                     p.launch_log_hash = Some(log_hash.clone());
                 }
                 _ => unreachable!(),
+            }
+            if matches!(command, Command::ObserveLaunch { .. }) {
+                let attempt = state
+                    .attempts
+                    .iter_mut()
+                    .find(|a| a.id == *attempt_id)
+                    .expect("attempt checked above");
+                match attempt.outcome {
+                    AttemptOutcome::Reserved => attempt.outcome = AttemptOutcome::Running,
+                    AttemptOutcome::Running => {}
+                    _ => return Err(invalid("launch evidence cannot reopen a terminal attempt")),
+                }
             }
         }
         Command::Startup {
@@ -927,8 +1124,13 @@ pub(super) fn resolve_findings(
     let action = state
         .actions
         .iter()
-        .find(|a| a.id == resolution.action_id && a.spec_revision == state.current().revision)
-        .ok_or(CoreError::NotFound)?;
+        .find(|a| a.id == resolution.action_id)
+        .ok_or_else(|| {
+            invalid(format!(
+                "resolution names correction {} which is not a recorded correction on this run",
+                resolution.action_id
+            ))
+        })?;
     let task = action
         .task_id
         .ok_or_else(|| invalid("correction lacks task scope"))?;
@@ -1076,10 +1278,12 @@ pub(super) fn resolve_findings(
 }
 
 /// Applied budgets survive consumption or expiry of the grant that authorized them.
+/// A raised review budget applies to review attempts only; worker and supervisor
+/// attempts keep the default ceiling so an extension cannot silently lengthen them.
 fn attempt_ceiling(_state: &SupervisionState, run: &Run, attempt: &ExecutionAttempt) -> chrono::Duration {
     let seconds = match attempt.role.as_str() {
-        "reviewer" => run.review_seconds.unwrap_or(7_200).max(7_200),
-        _ => 7_200,
+        "reviewer" => run.review_seconds.unwrap_or(DEFAULT_ATTEMPT_SECONDS).max(DEFAULT_ATTEMPT_SECONDS),
+        _ => DEFAULT_ATTEMPT_SECONDS,
     };
     chrono::Duration::seconds(seconds as i64).min(run.effective_deadline() - attempt.started_at)
 }

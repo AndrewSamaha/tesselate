@@ -163,6 +163,7 @@ impl Fixture {
             })
             .collect();
         let run = Run {
+            policy: None,
             id: RunId::new(),
             project_id: project.id,
             goal: "goal".into(),
@@ -262,6 +263,7 @@ impl Fixture {
     }
     fn request(&self, refs: Vec<CommitRef>, previous: Vec<FindingId>) -> ReviewRequest {
         ReviewRequest {
+            recheck_of: None,
             task_id: self.task.id,
             commit_refs: refs,
             previous_finding_ids: previous,
@@ -611,50 +613,7 @@ fn fixed_finding_requires_a_distinct_revision_round_and_pending_rounds_survive_r
         )
         .unwrap();
 
-    let (mut task_record, revision) = fixture
-        .db
-        .load::<TaskRecord>(EntityKind::Task, &fixture.task.id.0.to_string())
-        .unwrap()
-        .unwrap();
-    task_record.task.status = TaskStatus::Submitted;
-    task_record.task.submitted_commits = vec![CommitRef {
-        repository_id: fixture.initial_commit.repository_id,
-        commit_id: "sha-2".into(),
-    }];
-    fixture
-        .db
-        .commit_mutation(MutationInput {
-            context: &fixture.supervisor,
-            operation: "test.revise_submission",
-            idempotency_key: &IdempotencyKey("revision-submit".into()),
-            request: &task_record.task.submitted_commits,
-            preconditions: vec![],
-            result: &task_record.task,
-            changes: vec![StateChange::update(
-                EntityKind::Task,
-                fixture.task.id.0.to_string(),
-                EntityScope {
-                    task_id: Some(fixture.task.id.0.to_string()),
-                    run_id: Some(fixture.task.run_id.0.to_string()),
-                    ..Default::default()
-                },
-                revision,
-                &task_record,
-            )
-            .unwrap()],
-            event: NewEvent::from_context(
-                &fixture.supervisor,
-                "test",
-                EventScope {
-                    project_id: None,
-                    run_id: None,
-                    task_id: None,
-                },
-                "test.revision",
-                json!({}),
-            ),
-        })
-        .unwrap();
+    let task_record = revise_submission(&fixture);
     let round_two = reviews
         .request_review(
             &fixture.supervisor,
@@ -811,4 +770,126 @@ fn a_review_submitted_between_gate_and_completion_fences_completion() {
             .status,
         TaskStatus::Completed
     );
+}
+
+fn revise_submission(fixture: &Fixture) -> TaskRecord {
+    let (mut task_record, revision) = fixture
+        .db
+        .load::<TaskRecord>(EntityKind::Task, &fixture.task.id.0.to_string())
+        .unwrap()
+        .unwrap();
+    task_record.task.status = TaskStatus::Submitted;
+    task_record.task.submitted_commits = vec![CommitRef {
+        repository_id: fixture.initial_commit.repository_id,
+        commit_id: "sha-2".into(),
+    }];
+    fixture
+        .db
+        .commit_mutation(MutationInput {
+            context: &fixture.supervisor,
+            operation: "test.revise_submission",
+            idempotency_key: &IdempotencyKey("revision-submit".into()),
+            request: &task_record.task.submitted_commits,
+            preconditions: vec![],
+            result: &task_record.task,
+            changes: vec![StateChange::update(
+                EntityKind::Task,
+                fixture.task.id.0.to_string(),
+                EntityScope {
+                    task_id: Some(fixture.task.id.0.to_string()),
+                    run_id: Some(fixture.task.run_id.0.to_string()),
+                    ..Default::default()
+                },
+                revision,
+                &task_record,
+            )
+            .unwrap()],
+            event: NewEvent::from_context(
+                &fixture.supervisor,
+                "test",
+                EventScope {
+                    project_id: None,
+                    run_id: None,
+                    task_id: None,
+                },
+                "test.revision",
+                json!({}),
+            ),
+        })
+        .unwrap();
+    task_record
+}
+
+#[test]
+fn scoped_recheck_preserves_submission_and_needs_fresh_explicit_assessments() {
+    let (fixture, reviews, tasks) = Fixture::new(2, HashSet::new());
+    let ctx = &fixture.supervisor;
+    let key = |name: &str| IdempotencyKey(name.into());
+    let first = reviews.request_review(ctx, fixture.request(vec![fixture.initial_commit.clone()], vec![]),
+        key("first"), &tasks).unwrap().value;
+    let fixed = FindingId::new();
+    let accepted = FindingId::new();
+    let findings = [fixed, accepted].into_iter().map(|id| ReviewFinding {
+        id, severity: FindingSeverity::Low, location: "src/a.rs:8".into(),
+        evidence: "discrepancy".into(), proposed_correction: "check the contract".into(),
+    }).collect();
+    reviews.submit_review(&fixture.reviewer_contexts[0], SubmitReview {
+        round_id: first.id, passed: false, summary: "findings".into(), findings,
+        unverified: vec![], resolved_findings: vec![],
+    }, key("findings")).unwrap();
+    fixture.submit_pass(&reviews, first.id, 1, "first-pass");
+    let revised = revise_submission(&fixture).task;
+    let refs = revised.submitted_commits.clone();
+    let second = reviews.request_review(ctx, fixture.request(refs.clone(), vec![]),
+        key("second"), &tasks).unwrap().value;
+    fixture.submit_pass(&reviews, second.id, 0, "second-a");
+    fixture.submit_pass(&reviews, second.id, 1, "second-b");
+    let disposition = |finding_id, disposition| FindingDisposition {
+        finding_id, disposition, reason: "inspected, not independently assessed".into(),
+    };
+    let dispositions = vec![disposition(fixed, DispositionKind::Fixed), disposition(accepted, DispositionKind::Accepted)];
+    let pending = reviews.disposition_findings(ctx, DispositionFindings {
+        task_id: revised.id, dispositions: dispositions.clone(),
+    }, key("dispositions"), &tasks).unwrap().value;
+    assert_eq!(pending.status, TaskStatus::RevisionRequired);
+    assert!(reviews.ensure_task_complete(revised.id).is_err());
+    let request = |source, commits, ids| ReviewRequest {
+        recheck_of: Some(source), ..fixture.request(commits, ids)
+    };
+    for invalid in [
+        request(first.id, refs.clone(), vec![fixed]),
+        request(second.id, vec![fixture.initial_commit.clone()], vec![fixed]),
+        request(second.id, refs.clone(), vec![]),
+        request(second.id, refs.clone(), vec![accepted]),
+        request(second.id, refs.clone(), vec![fixed, fixed]),
+        request(second.id, refs.clone(), vec![fixed, FindingId::new()]),
+    ] {
+        assert!(reviews.request_review(ctx, invalid, key("invalid"), &tasks).is_err());
+    }
+    let valid = request(second.id, refs.clone(), vec![fixed, accepted]);
+    let third = reviews.request_review(ctx, valid.clone(), key("scoped"), &tasks).unwrap().value;
+    let replay = reviews.request_review(ctx, valid, key("scoped"), &tasks).unwrap();
+    assert!(replay.replayed);
+    assert_eq!(replay.value, third);
+    assert_eq!(third.round, 3);
+    assert_eq!(third.recheck.as_ref().unwrap().dispositions, dispositions);
+    let verdict = |round_id, ids: Vec<FindingId>| SubmitReview {
+        round_id, passed: true, summary: "verified".into(), unverified: vec![], findings: vec![],
+        resolved_findings: ids.into_iter().map(|finding_id| ResolvedFindingAssessment {
+            finding_id, reason: "independently checked the recorded disposition".into(),
+        }).collect(),
+    };
+    assert!(reviews.submit_review(&fixture.reviewer_contexts[2], verdict(second.id, vec![]), key("late")).is_err());
+    assert!(reviews.submit_review(&fixture.reviewer_contexts[0], verdict(third.id, vec![fixed]), key("partial")).is_err());
+    for index in 0..2 {
+        assert!(reviews.ensure_task_complete(revised.id).is_err());
+        reviews.submit_review(&fixture.reviewer_contexts[index], verdict(third.id, vec![fixed, accepted]),
+            key(&format!("explicit-{index}"))).unwrap();
+    }
+    let done = tasks.record_task_disposition(ctx, FinalTaskDisposition {
+        task_id: revised.id, outcome: FinalTaskOutcome::Completed, reason: "verified".into(),
+    }, key("completed" )).unwrap().value;
+    assert_eq!(done.status, TaskStatus::Completed);
+    assert_eq!(done.submitted_commits, refs);
+    assert_eq!(done.attempts, pending.attempts);
 }

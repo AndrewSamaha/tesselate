@@ -30,6 +30,8 @@ pub struct DriverRepair {
     pub import_probes: Vec<ProbeImport>,
     #[serde(default)]
     pub retry_probes: Vec<String>,
+    #[serde(default)]
+    pub supersede_attempts: Vec<Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -108,7 +110,7 @@ pub struct AuthorizationGrant {
     pub event_id: EventId,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct DelegatedPolicy {
     #[serde(default)]
@@ -125,6 +127,16 @@ pub struct DelegatedPolicy {
     pub worker_seconds: Option<u32>,
     #[serde(default)]
     pub retry_timed_out: Vec<String>,
+    /// Run-scoped policy changes. Each named setting is an audited grant action, so a
+    /// driver can adapt the run without editing the project file for every run.
+    #[serde(default)]
+    pub min_independent_reviewers: Option<u32>,
+    #[serde(default)]
+    pub max_review_rounds: Option<u32>,
+    #[serde(default)]
+    pub max_task_retries: Option<u32>,
+    #[serde(default)]
+    pub max_concurrent_assignments: Option<u32>,
     #[serde(default)]
     pub attempts_per_label: Option<u32>,
     #[serde(default)]
@@ -172,6 +184,136 @@ pub struct DriverRepairReceipt {
     pub retried_probes: Vec<String>,
     #[serde(default)]
     pub attempt_budget_grants: Vec<AttemptBudgetGrant>,
+    #[serde(default)]
+    pub superseded_attempts: Vec<Uuid>,
+}
+
+/// A worker whose process vanished can leave a reserved attempt that no actor owns.
+/// Only an attached Driver may close it, and only when the retained evidence shows the
+/// attempt is not live: a terminal receipt on disk or an expired deadline. A success
+/// claim is refused so this cannot fabricate a pass.
+/// The controller projection keeps its own worker entry per attempt. Closing a
+/// dead attempt without settling that entry leaves the run blocked on a worker
+/// nobody is running. The entry is settled from its recorded receipt, and a
+/// receipt that reports success is refused rather than trusted.
+fn settle_superseded_workers(record: &mut Value, ids: &[Uuid]) -> CoreResult<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let workers = record["workers"]
+        .as_object_mut()
+        .ok_or_else(|| invalid("controller projection has no worker map"))?;
+    for (label, worker) in workers.iter_mut() {
+        let attempt = worker.get_mut("attempt").ok_or_else(|| invalid("worker has no attempt"))?;
+        let Some(id) = attempt["id"].as_str().and_then(|value| Uuid::parse_str(value).ok()) else {
+            continue;
+        };
+        if !ids.contains(&id) {
+            continue;
+        }
+        if attempt["result"].is_object() {
+            continue;
+        }
+        let receipt = attempt["receipt"].as_str().unwrap_or_default();
+        let outcome = recorded_outcome(Path::new(receipt))
+            .ok_or_else(|| invalid(format!("superseded worker {label} has no readable terminal receipt")))?;
+        if outcome == "succeeded" {
+            return Err(invalid(
+                "a worker that recorded success cannot be superseded; reconcile its result instead",
+            ));
+        }
+        attempt["result"] = json!({"outcome": outcome});
+        worker["finished"] = json!(true);
+    }
+    Ok(())
+}
+
+/// Read the outcome a runner recorded for an attempt.
+///
+/// A receipt that records an explicit outcome wins. A receipt whose process
+/// finished without a recorded outcome is `interrupted`: the attempt did not
+/// complete as an attempt, which claims neither success nor a defect in the
+/// work. A receipt that did not launch, or that is unreadable, yields none.
+fn recorded_outcome(path: &Path) -> Option<&'static str> {
+    let bytes = std::fs::read(path).ok()?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    match value["result"]["outcome"].as_str() {
+        Some("succeeded") => return Some("succeeded"),
+        Some("failed") => return Some("failed"),
+        Some("timed_out") => return Some("timed_out"),
+        Some("interrupted") => return Some("interrupted"),
+        Some("unknown") => return Some("unknown"),
+        _ => {}
+    }
+    if value["launched"].as_bool() != Some(true) {
+        return None;
+    }
+    if value["cancelled"].as_bool() == Some(true) || value["timed_out"].as_bool() == Some(true) {
+        return Some("interrupted");
+    }
+    if value["code"].as_i64().is_some_and(|code| code != 0) {
+        return Some("failed");
+    }
+    value["finished_at"].is_string().then_some("interrupted")
+}
+
+fn supersede_attempts(
+    state: &mut SupervisionState,
+    retained: &mut Value,
+    ids: &[Uuid],
+) -> CoreResult<()> {
+    let recorded: Vec<String> = retained["attempts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|a| a["id"].as_str().map(str::to_owned))
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    for id in ids {
+        if !seen.insert(*id) {
+            return Err(invalid("duplicate superseded attempt"));
+        }
+        if !recorded.iter().any(|value| value == &id.to_string()) {
+            return Err(CoreError::NotFound);
+        }
+        let attempt = state
+            .attempts
+            .iter_mut()
+            .find(|a| a.id == *id)
+            .ok_or(CoreError::NotFound)?;
+        if !matches!(
+            attempt.outcome,
+            AttemptOutcome::Reserved | AttemptOutcome::Running | AttemptOutcome::Unknown
+        ) {
+            return Err(invalid("only a non-terminal attempt can be superseded"));
+        }
+        let receipt_readable = attempt
+            .receipt
+            .as_ref()
+            .is_some_and(|path| Path::new(path).is_file());
+        if !receipt_readable && Utc::now() < attempt.deadline_at {
+            return Err(invalid(
+                "attempt is neither receipted nor past its deadline; reconcile it instead of superseding",
+            ));
+        }
+        let receipt = if receipt_readable {
+            attempt.receipt.clone().unwrap_or_default()
+        } else {
+            format!("superseded: no terminal receipt; deadline {} passed", attempt.deadline_at)
+        };
+        attempt.outcome = AttemptOutcome::Interrupted;
+        attempt.receipt = Some(receipt.clone());
+        if let Some(entry) = retained["attempts"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+            .find(|a| a["id"].as_str() == Some(id.to_string().as_str()))
+        {
+            entry["outcome"] = json!("interrupted");
+            entry["receipt"] = json!(receipt);
+        }
+    }
+    Ok(())
 }
 
 fn text<'a>(v: &'a Value, key: &str) -> CoreResult<&'a str> {
@@ -318,6 +460,12 @@ fn terminal(record: &Value, run: &Run, probe_id: &str) -> CoreResult<(Value, Val
     Ok((e.clone(), receipt))
 }
 
+/// Read the terminal receipt a runner recorded, rejecting symlinks, oversized
+/// files and unreadable JSON. This is the only reader of attempt receipts.
+pub(super) fn receipt(path: &Path) -> CoreResult<Value> {
+    read_json(path)
+}
+
 pub(super) fn apply(
     db: &Database,
     ctx: &SessionContext,
@@ -338,17 +486,20 @@ pub(super) fn apply(
     let count = repair.release_holds.len() + repair.supersede_checkpoints.len()
         + repair.retry_checkpoints.len()
         + repair.import_probes.len()
-        + repair.retry_probes.len();
+        + repair.retry_probes.len()
+        + repair.supersede_attempts.len();
     if count == 0 || count > 32 {
         return Err(invalid("driver repair requires 1..32 explicit operations"));
     }
-    let retained = authority::retained(db, run, state, guards)?;
+    let mut retained = authority::retained(db, run, state, guards)?;
+    supersede_attempts(state, &mut retained, &repair.supersede_attempts)?;
     authority::quiescent(&retained)?;
     let (projection, revision) = db
         .load::<ControllerRecord>(EntityKind::ControllerRecord, &run.id.0.to_string())
         .map_err(storage)?
         .ok_or_else(|| invalid("driver repair requires a durable controller projection"))?;
     let mut record = projection.record;
+    settle_superseded_workers(&mut record, &repair.supersede_attempts)?;
     if record["phase"] == "done"
         || record["workers"]
             .as_object()
@@ -375,6 +526,7 @@ pub(super) fn apply(
         imported_probes: vec![],
         retried_probes: vec![],
         attempt_budget_grants: vec![],
+        superseded_attempts: repair.supersede_attempts.clone(),
     };
     let mut checkpoints = std::collections::HashSet::new();
     for id in &repair.release_holds {
@@ -641,7 +793,7 @@ pub(super) fn apply(
         }
         receipt.retried_probes.push(id.clone());
     }
-    if !repair.retry_probes.is_empty() {
+    if !repair.retry_probes.is_empty() || !repair.supersede_attempts.is_empty() {
         changes.push(
             StateChange::update(
                 EntityKind::ControllerRecord,
@@ -880,6 +1032,9 @@ pub(super) fn apply_delegated(
     if request.review_seconds.is_some() || request.worker_seconds.is_some() { actions.push(GrantAction::BudgetChange); }
     if request.review_quorum.is_some() { actions.push(GrantAction::ReviewWaive); }
     if request.attempts_per_label.is_some() { actions.push(GrantAction::AttemptRetry); }
+    if request.max_review_rounds.is_some() || request.max_task_retries.is_some()
+        || request.max_concurrent_assignments.is_some() { actions.push(GrantAction::BudgetChange); }
+    if request.min_independent_reviewers.is_some() { actions.push(GrantAction::ReviewWaive); }
     if request.repair.is_some() { actions.push(GrantAction::AttemptRetry); }
     if !request.retry_timed_out.is_empty() { actions.push(GrantAction::ReviewRetry); }
     if actions.is_empty() { return Err(invalid("supply at least one delegated policy change")); }
@@ -953,6 +1108,46 @@ pub(super) fn apply_delegated(
         }
         state.review_quorum = Some(quorum);
     }
+    if let Some(reviewers) = request.min_independent_reviewers {
+        // Lowering a quorum waives review capacity: the grant must state the floor.
+        if reviewers == 0 || reviewers > 16 {
+            return Err(invalid("min_independent_reviewers must be 1..=16"));
+        }
+        let floor = grant.scope.review_quorum_min.unwrap_or(u32::MAX);
+        if reviewers < floor {
+            return Err(invalid("min_independent_reviewers is below the floor authorized by this grant"));
+        }
+        run.policy = Some(crate::core::RunPolicy {
+            min_independent_reviewers: Some(reviewers),
+            ..run.policy.unwrap_or(crate::core::RunPolicy {
+                min_independent_reviewers: None, max_review_rounds: None,
+                max_task_retries: None, max_concurrent_assignments: None,
+            })
+        });
+    }
+    for (value, field) in [
+        (request.max_review_rounds, 0u8),
+        (request.max_task_retries, 1u8),
+        (request.max_concurrent_assignments, 2u8),
+    ] {
+        let Some(amount) = value else { continue };
+        if amount == 0 || amount > 64 {
+            return Err(invalid("run policy counts must be 1..=64"));
+        }
+        let mut policy = run.policy.unwrap_or(crate::core::RunPolicy {
+            min_independent_reviewers: None, max_review_rounds: None,
+            max_task_retries: None, max_concurrent_assignments: None,
+        });
+        match field {
+            0 => policy.max_review_rounds = Some(amount),
+            1 => policy.max_task_retries = Some(amount),
+            _ => policy.max_concurrent_assignments = Some(amount),
+        }
+        run.policy = Some(policy);
+    }
+    if let Some(amount) = request.max_review_rounds { run.limits.max_review_rounds = amount; }
+    if let Some(amount) = request.max_task_retries { run.limits.max_task_retries = amount; }
+    if let Some(amount) = request.max_concurrent_assignments { run.limits.max_concurrent_assignments = amount; }
     if let Some(repair) = &request.repair {
         if !repair.authorize {
             return Err(invalid("a repair grant must explicitly authorize reopening the exact task budget"));

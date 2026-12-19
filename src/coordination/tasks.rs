@@ -340,13 +340,14 @@ impl TaskEngine {
         request: CreateRun,
         key: IdempotencyKey,
     ) -> CoreResult<Mutation<Run>> {
-        self.create_run_inner(
+        self.create_run_with_policy(
             ctx,
             "runs.create",
             &request,
             request.project_id,
             &request.goal,
             None,
+            request.policy,
             key,
         )
     }
@@ -378,6 +379,21 @@ impl TaskEngine {
         workflow: Option<ComparisonWorkflow>,
         key: IdempotencyKey,
     ) -> CoreResult<Mutation<Run>> {
+        self.create_run_with_policy(ctx, operation, request, project_id, goal, workflow, None, key)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_run_with_policy<Q: Serialize>(
+        &self,
+        ctx: &SessionContext,
+        operation: &str,
+        request: &Q,
+        project_id: ProjectId,
+        goal: &str,
+        workflow: Option<ComparisonWorkflow>,
+        policy: Option<RunPolicy>,
+        key: IdempotencyKey,
+    ) -> CoreResult<Mutation<Run>> {
         if let Some(prior) = self.prior_run(ctx, operation, &key, request)? {
             return Ok(prior);
         }
@@ -401,6 +417,12 @@ impl TaskEngine {
         } else {
             (self.policy.workflow_limits(project_id)?, None)
         };
+        let mut limits = limits;
+        if let Some(policy) = policy {
+            if let Some(rounds) = policy.max_review_rounds { limits.max_review_rounds = rounds; }
+            if let Some(retries) = policy.max_task_retries { limits.max_task_retries = retries; }
+            if let Some(concurrent) = policy.max_concurrent_assignments { limits.max_concurrent_assignments = concurrent; }
+        }
         validate_limits(&limits)?;
         let run = Run {
             id: RunId::new(),
@@ -417,6 +439,7 @@ impl TaskEngine {
             deadline_extensions: vec![],
             review_seconds: None,
             worker_seconds: None,
+            policy,
         };
         self.ensure_transition(
             ctx,

@@ -298,6 +298,13 @@ new implementation run and not permission to fabricate a pass.
   An unrelated task's Continue cannot dispatch work. Unresolved questions and
   stops block affected dispatch; current-spec completion and independent reviews
   remain separate from a model's Ready recommendation.
+- Context is bound at dispatch. The controller holds finding, action and attempt
+  identities, so a reviewer cites a prior finding by the short ref supplied in its
+  prompt and the controller resolves the exact identity; a citation outside the
+  listed refs is corrected in place or left unverified, never mapped to a different
+  finding by guesswork. A coder names the open correction implicitly, and a missing
+  `TESSELATE_REGRESSION` footer is one formatting correction turn rather than a
+  replayed round.
 - Immutable manifests include current specification and queued instructions;
   live controls do not rewrite them. Old attempt controls do not control a retry.
   A prompt binding, observed launch, model acknowledgment and implementation
@@ -309,10 +316,26 @@ new implementation run and not permission to fabricate a pass.
   is not reported as model activity. Independent reviewers use distinct exact-SHA
   checkouts and identities. A
   durable incomplete review preserves unverified items and contributes no pass.
+- Evidence is referenced, not inlined. Full review bodies, advisories and check logs
+  are immutable, hashed artifacts with stable IDs; a decision packet carries
+  candidate identity, verdicts, finding IDs, severity, location and short claims, and
+  the supervisor retrieves supporting prose by ID within explicit bounds. An oversized
+  review is condensed by its author or admitted whole; it is never truncated. A packet
+  distinguishes a failing check from one that never ran.
 - A separate runner owns its child process group and absolute deadline, including
   after controller death. Its private terminal receipt pins attempt and log hash.
   Graceful zero-exit output after timeout remains timed out. Recovery does not
   signal an unverifiable PID or infer a successful exit from a final log.
+- Attempt lifecycle is `reserved → running → terminal`, and each step needs
+  evidence. A reservation is validated before it is stored, so a rejected intake
+  leaves no attempt behind. Observed launch evidence moves a reservation to
+  running; only that observation does, so a bound prompt alone is not a launch.
+  `reconcile_attempt` settles an open attempt from its own evidence: a verified
+  terminal receipt decides the outcome even before the deadline, a reservation
+  that never launched and holds no receipt is closed as pre-launch, and a launched
+  attempt without a receipt stays open until its deadline. Only that last case is
+  ambiguous, and it is the only one `resume` reports as needing a person. `resume`
+  reconciles every open attempt before it decides whether to ask for a retry.
 - Duplicate groups retain original finding/reviewer attribution. Correction
   briefs are reconstructed from durable current actions, not all historical
   findings. Resolution requires a later candidate and the project's required number of

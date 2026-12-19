@@ -142,6 +142,24 @@ pub struct Run {
     pub review_seconds: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_seconds: Option<u32>,
+    /// Per-run overrides of project policy. A run may differ from its project without
+    /// editing the project file, which would change every other run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<RunPolicy>,
+}
+
+/// Run-scoped policy. Absent fields inherit the project's value.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RunPolicy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_independent_reviewers: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_review_rounds: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_task_retries: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_assignments: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -329,7 +347,15 @@ pub struct CommitRef {
     pub commit_id: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ScopedRecheck {
+    pub source_round_id: ReviewRoundId,
+    pub dispositions: Vec<FindingDisposition>,
+    pub delivery_start: usize,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ReviewRound {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recheck: Option<ScopedRecheck>,
     pub id: ReviewRoundId,
     pub task_id: TaskId,
     pub round: u32,
@@ -460,6 +486,8 @@ pub struct WorkspaceRequest {
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ReviewRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recheck_of: Option<ReviewRoundId>,
     pub task_id: TaskId,
     pub commit_refs: Vec<CommitRef>,
     pub previous_finding_ids: Vec<FindingId>,
@@ -494,6 +522,8 @@ pub struct ListHumanRequests {
 pub struct CreateRun {
     pub project_id: ProjectId,
     pub goal: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<RunPolicy>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]

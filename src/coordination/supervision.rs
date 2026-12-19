@@ -15,6 +15,8 @@ mod authority;
 mod retrieval;
 mod recovery;
 mod driver;
+pub(crate) mod response;
+use response::{CorrectionBudget, CorrectionPreview, CorrectionResult, ReviewCorrection};
 pub use driver::{AttemptBudgetGrant, AuthorizationGrant, DelegatedPolicy, DriverRepair, DriverRepairReceipt, GrantAction, GrantRequest, GrantScope, ProbeImport, RepairRequest};
 pub use recovery::RecoveryPreview;
 pub use authority::*;
@@ -27,6 +29,46 @@ fn is_false(value: &bool) -> bool {
 pub const MAX_PACKET_BYTES: usize = 32 * 1024;
 const MAX_STATE_BYTES: usize = 4 * 1024 * 1024;
 
+/// Timing budgets and retrieval ceilings for the reasoning supervisor. These live in
+/// the specification so an amendment can change them; they were previously fixed at
+/// intake, which left a run whose supervisor needed more time unable to obtain it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SupervisionTerms {
+    pub enabled: bool,
+    #[serde(default)]
+    pub max_checkpoint_seconds: Option<u32>,
+    #[serde(default)]
+    pub max_review_seconds: Option<u32>,
+    #[serde(default)]
+    pub max_worker_seconds: Option<u32>,
+    #[serde(default)]
+    pub review_soft_seconds: Option<u32>,
+    #[serde(default)]
+    pub retrieval_limits: Option<retrieval::RetrievalLimits>,
+}
+
+impl SupervisionTerms {
+    fn validate(&self) -> CoreResult<()> {
+        for (name, value, ceiling) in [
+            ("max_checkpoint_seconds", self.max_checkpoint_seconds, 7200),
+            ("max_review_seconds", self.max_review_seconds, 7200),
+            ("max_worker_seconds", self.max_worker_seconds, 7200),
+            ("review_soft_seconds", self.review_soft_seconds, 7200),
+        ] {
+            if let Some(seconds) = value {
+                if !(1..=ceiling).contains(&seconds) {
+                    return Err(invalid(format!("{name} must be 1..={ceiling} seconds")));
+                }
+            }
+        }
+        if let Some(limits) = &self.retrieval_limits {
+            limits.validate()?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Specification {
@@ -37,6 +79,8 @@ pub struct Specification {
     pub verification: String,
     pub scope: String,
     pub references: Vec<String>,
+    #[serde(default)]
+    pub supervision: Option<SupervisionTerms>,
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -297,6 +341,10 @@ pub struct SupervisionState {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub driver_repairs: Vec<DriverRepairReceipt>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub review_corrections: Vec<ReviewCorrection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_correction_preview: Option<CorrectionPreview>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub authorization_grants: Vec<AuthorizationGrant>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_quorum: Option<u32>,
@@ -323,6 +371,9 @@ pub struct SupervisionState {
 }
 impl SupervisionState {
     pub(crate) fn redact_controller_state(&mut self) {
+        for turn in self.review_corrections.iter_mut().flat_map(|p| &mut p.turns) {
+            if let Some(CorrectionResult::Patch { patch }) = &mut turn.result { patch.reason.clear(); }
+        }
         self.controller_record = None;
         for attempt in &mut self.attempts {
             attempt.recovery = None;
@@ -362,6 +413,10 @@ pub struct CommandRequest {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
     DriverRepair { repair: DriverRepair },
+    PrepareReviewCorrections { attempt_ids: Vec<Uuid>, reason: String, budget: CorrectionBudget, historical: bool, preview_hash: Option<String> },
+    RetryReviewCorrection { attempt_id: Uuid, reason: String, output_tokens: u32, preview_hash: Option<String> },
+    ReserveReviewCorrection { attempt_id: Uuid, ordinal: u32, request_hash: String },
+    FinishReviewCorrection { attempt_id: Uuid, ordinal: u32, receipt_hash: String },
     GrantAuthority { grant: GrantRequest },
     RevokeGrant { grant_id: Uuid, reason: String },
     ExtendPolicy { policy: DelegatedPolicy },
@@ -447,6 +502,9 @@ pub enum Command {
         receipt: String,
         #[serde(default = "Utc::now")]
         finished_at: DateTime<Utc>,
+    },
+    ReconcileAttempt {
+        attempt_id: Uuid,
     },
     ControlReceipt {
         instruction_id: Uuid,
@@ -559,6 +617,9 @@ fn bounded(text: &str, max: usize, name: &str) -> CoreResult<()> {
     Ok(())
 }
 fn validate_spec(spec: &Specification) -> CoreResult<()> {
+    if let Some(terms) = &spec.supervision {
+        terms.validate()?;
+    }
     bounded(&spec.goal, 4000, "goal")?;
     let constraints = spec.constraints.to_ascii_lowercase();
     if spec.phase == Phase::Implementation
@@ -787,7 +848,7 @@ pub fn execute(
             | Command::PreviewAlternative { .. }
             | Command::PreviewRecovery { .. }
     );
-    let repairing = matches!(request.command, Command::DriverRepair { .. } | Command::GrantAuthority { .. } | Command::RevokeGrant { .. } | Command::ExtendPolicy { .. } | Command::SetReviewQuorum { .. });
+    let repairing = matches!(request.command, Command::PrepareReviewCorrections { historical: true, .. } | Command::RetryReviewCorrection { .. } | Command::DriverRepair { .. } | Command::GrantAuthority { .. } | Command::RevokeGrant { .. } | Command::ExtendPolicy { .. } | Command::SetReviewQuorum { .. });
     if (!repairing && !resolving && !(presenting && ctx.role() == Role::Driver) && ctx.role() != Role::Supervisor)
         || (resolving && ctx.role() != Role::Driver)
     {
@@ -915,6 +976,8 @@ pub fn execute(
         previews: vec![],
         recovery_previews: vec![],
         driver_repairs: vec![],
+        review_corrections: vec![],
+        review_correction_preview: None,
         authorization_grants: vec![],
         review_quorum: None,
         attempts_per_label: None,
@@ -1037,6 +1100,39 @@ pub fn execute(
     let mut extra_changes = vec![];
     match &request.command {
         Command::RecordProjection { .. } => unreachable!(),
+        Command::PrepareReviewCorrections { attempt_ids, reason, budget, historical, preview_hash } => {
+            let preview = response::prepare(db, &run, &state, ctx.actor_id(), attempt_ids, reason, *budget, *historical, &mut guards)?;
+            if let Some(hash) = preview_hash {
+                if hash != &preview.hash { return Err(invalid("response recovery preview changed; inspect it again")); }
+                state.review_corrections.extend(preview.plans.into_iter().map(|mut plan| {
+                    plan.queued_at = Utc::now();
+                    plan
+                }));
+            } else {
+                state.review_correction_preview = Some(preview);
+                return Ok(Mutation { value: state, event_id: mutation_event, replayed: false });
+            }
+        }
+        Command::RetryReviewCorrection { attempt_id, reason, output_tokens, preview_hash } => {
+            let mut preview = response::preview_retry(db, &run, &state, ctx.actor_id(), *attempt_id, reason, *output_tokens, &mut guards)?;
+            if let Some(hash) = preview_hash {
+                if hash != &preview.hash { return Err(invalid("response retry preview changed; inspect it again")); }
+                let mut replacement = preview.plans.remove(0);
+                replacement.retry.as_mut().unwrap().authorized_at = Utc::now();
+                *state.review_corrections.iter_mut().find(|p| p.attempt_id == *attempt_id).ok_or(CoreError::NotFound)? = replacement;
+            } else {
+                state.review_correction_preview = Some(preview);
+                return Ok(Mutation { value: state, event_id: mutation_event, replayed: false });
+            }
+        }
+        Command::ReserveReviewCorrection { attempt_id, ordinal, request_hash } => {
+            response::validate_source(db, &run, &state, *attempt_id, &mut guards)?;
+            let plan = state.review_corrections.iter_mut().find(|plan| plan.attempt_id == *attempt_id).ok_or(CoreError::NotFound)?;
+            response::reserve(&run, plan, *ordinal, request_hash)?;
+        }
+        Command::FinishReviewCorrection { attempt_id, ordinal, receipt_hash } => {
+            response::finish(db, &run, &mut state, *attempt_id, *ordinal, receipt_hash, &mut guards)?;
+        }
         Command::DriverRepair { repair } => {
             driver::apply(db, ctx, &run, &mut state, repair, &mut guards, &mut extra_changes, mutation_event)?;
         }
@@ -1167,6 +1263,7 @@ pub fn execute(
         | Command::ApplyPreview { .. }
         | Command::ReserveAttempt { .. }
         | Command::FinishAttempt { .. }
+        | Command::ReconcileAttempt { .. }
         | Command::Startup { .. }
         | Command::BindPrompt { .. }
         | Command::ObserveLaunch { .. } => {
@@ -1722,7 +1819,7 @@ pub fn execute(
             require_task(db, run.id, *task_id)?;
             if !state.attempts.iter().any(|a| {
                 a.id == *attempt_id
-                    && a.outcome == AttemptOutcome::Reserved
+                    && matches!(a.outcome, AttemptOutcome::Reserved | AttemptOutcome::Running)
                     && a.deadline_at > Utc::now()
             }) {
                 return Err(invalid(
@@ -1918,6 +2015,10 @@ pub fn execute(
     state.version += 1;
     let milestone = match &request.command {
         Command::DriverRepair { .. } => Some("driver-workflow-repaired"),
+        Command::PrepareReviewCorrections { .. } => Some("review-correction-queued"),
+        Command::RetryReviewCorrection { .. } => Some("review-correction-retry-authorized"),
+        Command::ReserveReviewCorrection { .. } => Some("review-correction-reserved"),
+        Command::FinishReviewCorrection { .. } => Some("review-correction-received"),
         Command::GrantAuthority { .. } => Some("driver-authority-granted"),
         Command::RevokeGrant { .. } => Some("driver-authority-revoked"),
         Command::ExtendPolicy { .. } => Some("driver-policy-extended"),
@@ -1936,6 +2037,7 @@ pub fn execute(
         Command::Queue { .. } => Some("instruction-queued"),
         Command::Evidence { .. } => Some("check-recorded"),
         Command::FinishAttempt { .. } => Some("attempt-finished"),
+        Command::ReconcileAttempt { .. } => Some("attempt-reconciled"),
         Command::Propose { proposal } if matches!(proposal.decision, Action::Escalate { .. }) => {
             Some("needs-human")
         }

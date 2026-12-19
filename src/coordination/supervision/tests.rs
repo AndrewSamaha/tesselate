@@ -44,6 +44,7 @@ impl Fixture {
             deadline_extensions: vec![],
             review_seconds: None,
             worker_seconds: None,
+            policy: None,
         };
         let changes = vec![
             StateChange::insert(
@@ -264,7 +265,7 @@ fn spec(phase: Phase) -> Specification {
         constraints: "No shared services".into(),
         verification: "cargo test".into(),
         scope: "one feature".into(),
-        references: vec![],
+        references: vec![], supervision: None,
     }
 }
 fn question() -> Action {
@@ -784,6 +785,411 @@ fn two_hour_attempt_boundary_accepts_exact_budget_and_rejects_setup_extension() 
     f.command(Command::ReserveAttempt { attempt: attempt.clone() });
     f.command(Command::ReserveAttempt { attempt: attempt.clone() });
     assert_eq!(f.state().attempts, vec![attempt]);
+}
+
+#[test]
+fn launch_evidence_moves_a_reservation_to_running() {
+    let f = Fixture::new();
+    f.initialize(Phase::Implementation);
+    let now = Utc::now();
+    let attempt = ExecutionAttempt {
+        id: Uuid::new_v4(),
+        label: "default-worker".into(),
+        role: "coder".into(),
+        task_id: None,
+        recovery: None,
+        started_at: now,
+        deadline_at: now + chrono::Duration::minutes(30),
+        outcome: AttemptOutcome::Reserved,
+        receipt: None,
+        retry_authorized: None,
+    };
+    f.command(Command::ReserveAttempt {
+        attempt: attempt.clone(),
+    });
+    let task = f.task();
+    let checkpoint = f.checkpoint(Action::Continue {});
+    f.command(Command::Apply {
+        checkpoint_id: checkpoint.id,
+    });
+    f.command(Command::Deliver {
+        stock: true,
+        attempt_id: attempt.id,
+        task_id: task,
+        actor: f.ctx.actor_id(),
+        candidate: None,
+    });
+    let prompt = digest(&"prompt").unwrap();
+    let manifest = f.state().deliveries[0].manifest_hash.clone();
+    f.command(Command::BindPrompt {
+        attempt_id: attempt.id,
+        manifest_hash: manifest.clone(),
+        prompt_hash: prompt.clone(),
+    });
+    assert_eq!(f.state().attempts[0].outcome, AttemptOutcome::Reserved);
+    f.command(Command::ObserveLaunch {
+        attempt_id: attempt.id,
+        manifest_hash: manifest,
+        prompt_hash: prompt.clone(),
+        log_hash: digest(&"log").unwrap(),
+    });
+    assert_eq!(f.state().attempts[0].outcome, AttemptOutcome::Running);
+    f.command(Command::FinishAttempt {
+        attempt_id: attempt.id,
+        outcome: AttemptOutcome::Succeeded,
+        receipt: "terminal".into(),
+        finished_at: Utc::now(),
+    });
+    assert!(f
+        .command_as(
+            &f.ctx,
+            Command::ObserveLaunch {
+                attempt_id: attempt.id,
+                manifest_hash: f.state().deliveries[0].manifest_hash.clone(),
+                prompt_hash: prompt,
+                log_hash: digest(&"log").unwrap(),
+            },
+        )
+        .is_err());
+}
+
+#[test]
+fn a_rejected_attempt_intake_leaves_nothing_behind() {
+    let f = Fixture::new();
+    f.initialize(Phase::Implementation);
+    let now = Utc::now();
+    let invalid = ExecutionAttempt {
+        id: Uuid::new_v4(),
+        label: "default-worker".into(),
+        role: "coder".into(),
+        task_id: None,
+        recovery: None,
+        started_at: now,
+        deadline_at: now - chrono::Duration::seconds(1),
+        outcome: AttemptOutcome::Reserved,
+        receipt: None,
+        retry_authorized: None,
+    };
+    let version = f.state().version;
+    assert!(f
+        .command_as(&f.ctx, Command::ReserveAttempt { attempt: invalid })
+        .is_err());
+    assert!(f.state().attempts.is_empty());
+    assert_eq!(f.state().version, version);
+    // The corrected request is not blocked by the rejected one.
+    let valid = ExecutionAttempt {
+        id: Uuid::new_v4(),
+        label: "default-worker".into(),
+        role: "coder".into(),
+        task_id: None,
+        recovery: None,
+        started_at: now,
+        deadline_at: now + chrono::Duration::minutes(30),
+        outcome: AttemptOutcome::Reserved,
+        receipt: None,
+        retry_authorized: None,
+    };
+    f.command(Command::ReserveAttempt { attempt: valid });
+    assert_eq!(f.state().attempts.len(), 1);
+}
+
+#[test]
+fn reconcile_closes_a_pre_launch_reservation_after_its_deadline() {
+    let f = Fixture::new();
+    f.initialize(Phase::Implementation);
+    // A reservation cannot be created already expired, so age it: this is the
+    // pre-launch crash whose deadline passed before anyone resumed.
+    let now = Utc::now();
+    let attempt = ExecutionAttempt {
+        id: Uuid::new_v4(),
+        label: "default-worker".into(),
+        role: "coder".into(),
+        task_id: None,
+        recovery: None,
+        started_at: now,
+        deadline_at: now + chrono::Duration::minutes(30),
+        outcome: AttemptOutcome::Reserved,
+        receipt: None,
+        retry_authorized: None,
+    };
+    f.command(Command::ReserveAttempt {
+        attempt: attempt.clone(),
+    });
+    let mut aged = f.state();
+    aged.attempts[0].started_at = Utc::now() - chrono::Duration::minutes(40);
+    aged.attempts[0].deadline_at = Utc::now() - chrono::Duration::minutes(10);
+    recovery_store(&f, EntityKind::Supervision, f.run.0.to_string(), json!(aged));
+    let state = f.command(Command::ReconcileAttempt {
+        attempt_id: attempt.id,
+    });
+    let settled = &state.attempts[0];
+    assert_eq!(settled.outcome, AttemptOutcome::Failed);
+    assert!(settled
+        .receipt
+        .as_deref()
+        .is_some_and(|r| r.contains("no process was launched")));
+    // Closed once; replaying the reconciliation is a no-op.
+    assert_eq!(
+        f.command(Command::ReconcileAttempt {
+            attempt_id: attempt.id
+        })
+        .attempts,
+        state.attempts
+    );
+}
+
+#[test]
+fn reconcile_refuses_an_unreceipted_launch_before_its_deadline() {
+    let f = Fixture::new();
+    f.initialize(Phase::Implementation);
+    let now = Utc::now();
+    let attempt = ExecutionAttempt {
+        id: Uuid::new_v4(),
+        label: "default-worker".into(),
+        role: "coder".into(),
+        task_id: None,
+        recovery: None,
+        started_at: now,
+        deadline_at: now + chrono::Duration::minutes(30),
+        outcome: AttemptOutcome::Reserved,
+        receipt: None,
+        retry_authorized: None,
+    };
+    f.command(Command::ReserveAttempt {
+        attempt: attempt.clone(),
+    });
+    let task = f.task();
+    let checkpoint = f.checkpoint(Action::Continue {});
+    f.command(Command::Apply {
+        checkpoint_id: checkpoint.id,
+    });
+    f.command(Command::Deliver {
+        stock: true,
+        attempt_id: attempt.id,
+        task_id: task,
+        actor: f.ctx.actor_id(),
+        candidate: None,
+    });
+    let manifest = f.state().deliveries[0].manifest_hash.clone();
+    let prompt = digest(&"prompt").unwrap();
+    f.command(Command::BindPrompt {
+        attempt_id: attempt.id,
+        manifest_hash: manifest.clone(),
+        prompt_hash: prompt.clone(),
+    });
+    f.command(Command::ObserveLaunch {
+        attempt_id: attempt.id,
+        manifest_hash: manifest,
+        prompt_hash: prompt,
+        log_hash: digest(&"log").unwrap(),
+    });
+    // Ambiguity is narrow: a launched attempt without a receipt is not closed early.
+    let error = f
+        .command_as(
+            &f.ctx,
+            Command::ReconcileAttempt {
+                attempt_id: attempt.id,
+            },
+        )
+        .unwrap_err();
+    assert!(
+        format!("{error}").contains("inside its deadline"),
+        "{error}"
+    );
+    assert_eq!(f.state().attempts[0].outcome, AttemptOutcome::Running);
+}
+
+#[test]
+fn reconcile_never_closes_a_reservation_that_may_still_be_dispatched() {
+    let f = Fixture::new();
+    f.initialize(Phase::Implementation);
+    let now = Utc::now();
+    let attempt = ExecutionAttempt {
+        id: Uuid::new_v4(),
+        label: "default-worker".into(),
+        role: "coder".into(),
+        task_id: None,
+        recovery: None,
+        started_at: now,
+        deadline_at: now + chrono::Duration::minutes(30),
+        outcome: AttemptOutcome::Reserved,
+        receipt: None,
+        retry_authorized: None,
+    };
+    f.command(Command::ReserveAttempt { attempt: attempt.clone() });
+    // The owner reserves, then binds a prompt, then launches. A resume in between
+    // must not close the attempt the owner is about to dispatch.
+    let error = f
+        .command_as(
+            &f.ctx,
+            Command::ReconcileAttempt {
+                attempt_id: attempt.id,
+            },
+        )
+        .unwrap_err();
+    assert!(format!("{error}").contains("inside its deadline"), "{error}");
+    assert_eq!(f.state().attempts[0].outcome, AttemptOutcome::Reserved);
+}
+
+#[test]
+fn reconcile_consumes_a_verified_terminal_receipt() {
+    let f = Fixture::new();
+    f.initialize(Phase::Implementation);
+    let now = Utc::now() - chrono::Duration::minutes(5);
+    let attempt = ExecutionAttempt {
+        id: Uuid::new_v4(),
+        label: "default-worker".into(),
+        role: "coder".into(),
+        task_id: None,
+        recovery: None,
+        started_at: now,
+        deadline_at: now + chrono::Duration::minutes(30),
+        outcome: AttemptOutcome::Reserved,
+        receipt: None,
+        retry_authorized: None,
+    };
+    f.command(Command::ReserveAttempt {
+        attempt: attempt.clone(),
+    });
+    let task = f.task();
+    let checkpoint = f.checkpoint(Action::Continue {});
+    f.command(Command::Apply {
+        checkpoint_id: checkpoint.id,
+    });
+    f.command(Command::Deliver {
+        stock: true,
+        attempt_id: attempt.id,
+        task_id: task,
+        actor: f.ctx.actor_id(),
+        candidate: None,
+    });
+    let manifest = f.state().deliveries[0].manifest_hash.clone();
+    let prompt = digest(&"prompt").unwrap();
+    f.command(Command::BindPrompt {
+        attempt_id: attempt.id,
+        manifest_hash: manifest.clone(),
+        prompt_hash: prompt.clone(),
+    });
+    f.command(Command::ObserveLaunch {
+        attempt_id: attempt.id,
+        manifest_hash: manifest,
+        prompt_hash: prompt,
+        log_hash: digest(&"log").unwrap(),
+    });
+    let path = std::env::temp_dir().join(format!("tesselate-receipt-{}.json", Uuid::new_v4()));
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&json!({
+            "id": attempt.id, "launched": true, "finished_at": (now + chrono::Duration::minutes(4)).to_rfc3339(),
+            "code": 0, "signal": null, "timed_out": false, "cancelled": false, "error": null,
+            "log_hash": digest(&"log").unwrap(),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut with_receipt = f.state();
+    with_receipt.attempts[0].receipt = Some(path.display().to_string());
+    recovery_store(
+        &f,
+        EntityKind::Supervision,
+        f.run.0.to_string(),
+        json!(with_receipt),
+    );
+    let state = f.command(Command::ReconcileAttempt {
+        attempt_id: attempt.id,
+    });
+    assert_eq!(state.attempts[0].outcome, AttemptOutcome::Succeeded);
+    assert!(state.attempts[0]
+        .receipt
+        .as_deref()
+        .is_some_and(|r| r.starts_with("reconciled succeeded:0:")));
+    std::fs::remove_file(path).ok();
+}
+
+#[test]
+fn reconcile_settles_a_runner_that_failed_to_spawn() {
+    let f = Fixture::new();
+    f.initialize(Phase::Implementation);
+    let now = Utc::now() - chrono::Duration::minutes(5);
+    let attempt = ExecutionAttempt {
+        id: Uuid::new_v4(),
+        label: "default-worker".into(),
+        role: "coder".into(),
+        task_id: None,
+        recovery: None,
+        started_at: now,
+        deadline_at: now + chrono::Duration::minutes(30),
+        outcome: AttemptOutcome::Reserved,
+        receipt: None,
+        retry_authorized: None,
+    };
+    f.command(Command::ReserveAttempt { attempt: attempt.clone() });
+    let path = std::env::temp_dir().join(format!("tesselate-spawn-{}.json", Uuid::new_v4()));
+    std::fs::write(&path, serde_json::to_vec(&json!({
+        "id": attempt.id, "launched": false, "finished_at": Utc::now().to_rfc3339(),
+        "code": null, "signal": null, "timed_out": false, "cancelled": false,
+        "error": "spawn ENOENT", "log_hash": digest(&"log").unwrap(),
+    })).unwrap()).unwrap();
+    let mut state = f.state();
+    state.attempts[0].receipt = Some(path.display().to_string());
+    recovery_store(&f, EntityKind::Supervision, f.run.0.to_string(), json!(state));
+    let state = f.command(Command::ReconcileAttempt { attempt_id: attempt.id });
+    assert_eq!(state.attempts[0].outcome, AttemptOutcome::Failed);
+    assert!(state.attempts[0].receipt.as_deref().is_some_and(|r| r.contains("no process was launched")));
+    std::fs::remove_file(path).ok();
+}
+
+#[test]
+fn reconcile_refuses_a_receipt_for_another_attempt() {
+    let f = Fixture::new();
+    f.initialize(Phase::Implementation);
+    let now = Utc::now() - chrono::Duration::minutes(5);
+    let attempt = ExecutionAttempt {
+        id: Uuid::new_v4(),
+        label: "default-worker".into(),
+        role: "coder".into(),
+        task_id: None,
+        recovery: None,
+        started_at: now,
+        deadline_at: now + chrono::Duration::minutes(30),
+        outcome: AttemptOutcome::Reserved,
+        receipt: None,
+        retry_authorized: None,
+    };
+    f.command(Command::ReserveAttempt {
+        attempt: attempt.clone(),
+    });
+    let path = std::env::temp_dir().join(format!("tesselate-receipt-{}.json", Uuid::new_v4()));
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&json!({
+            "id": Uuid::new_v4(), "launched": true, "finished_at": Utc::now().to_rfc3339(),
+            "code": 0, "signal": null, "timed_out": false, "cancelled": false, "error": null,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut state = f.state();
+    state.attempts[0].receipt = Some(path.display().to_string());
+    recovery_store(
+        &f,
+        EntityKind::Supervision,
+        f.run.0.to_string(),
+        json!(state),
+    );
+    let error = f
+        .command_as(
+            &f.ctx,
+            Command::ReconcileAttempt {
+                attempt_id: attempt.id,
+            },
+        )
+        .unwrap_err();
+    assert!(
+        format!("{error}").contains("does not describe this launch"),
+        "{error}"
+    );
+    std::fs::remove_file(path).ok();
 }
 
 #[test]
@@ -1690,6 +2096,72 @@ fn expired_assessment_windows_cannot_be_started() {
     assert_eq!(state.checkpoints.last().unwrap().attempts, 1);
 }
 
+#[test]
+fn a_regression_registers_against_a_correction_from_an_earlier_revision() {
+    let (f, checkpoint) = recovery_fixture();
+    // The fixture's correction is recorded under revision 1; a later amendment moves
+    // the run to revision 2. The correction still owns its findings, so a footer the
+    // coder writes for it must register rather than fail as not found.
+    let action = f.state().actions[0].clone();
+    assert_eq!(action.spec_revision, 1);
+    let mut specification = f.state().current().content.clone();
+    specification.scope = "amended scope".into();
+    f.command(Command::Preview {
+        id: Uuid::new_v4(),
+        specification,
+        classification: Amendment::Engineering,
+        adoption: false,
+        context: json!({"amendment": "later"}),
+    });
+    let preview = f.state().previews.last().unwrap().clone();
+    let approved = PreviewAnswer {
+        approve: true,
+        human_source: "fixture amendment".into(),
+        actor: f.ctx.actor_id(),
+        at: Utc::now(),
+    };
+    let mut state = f.state();
+    state.previews.last_mut().unwrap().answer = Some(approved);
+    recovery_store(&f, EntityKind::Supervision, f.run.0.to_string(), json!(state));
+    let p = f.state().previews.last().unwrap().clone();
+    f.command(Command::ApplyPreview { preview_id: p.id, preview_hash: p.hash.clone() });
+    assert_eq!(f.state().current().revision, 2, "the run has moved past the correction's revision");
+
+    let mut plan = RegressionPlan {
+        id: String::new(),
+        action_id: action.id.clone(),
+        finding_ids: action.decision.finding_groups.iter().flat_map(|g| g.finding_ids.clone()).collect(),
+        source: checkpoint.candidate.unwrap(),
+        path: ".tesselate-regressions/earlier-revision.cjs".into(),
+        command: "node .tesselate-regressions/earlier-revision.cjs".into(),
+        content: "process.exit(1);\n".into(),
+        payload_hash: String::new(),
+    };
+    plan.payload_hash = format!("{:x}", Sha256::digest(plan.content.as_bytes()));
+    plan.id = digest(&(&plan.action_id, &plan.source, &plan.command, &plan.path, &plan.payload_hash)).unwrap();
+    let state = f.command(Command::RegisterRegression { plan: plan.clone() });
+    assert!(state.regression_plans.iter().any(|registered| registered.id == plan.id));
+}
+
+#[test]
+fn a_regression_for_an_unknown_correction_names_the_object() {
+    let (f, checkpoint) = recovery_fixture();
+    let mut plan = RegressionPlan {
+        id: String::new(),
+        action_id: "not-a-recorded-correction".into(),
+        finding_ids: vec![FindingId::new()],
+        source: checkpoint.candidate.unwrap(),
+        path: ".tesselate-regressions/unknown.cjs".into(),
+        command: "node .tesselate-regressions/unknown.cjs".into(),
+        content: "process.exit(1);\n".into(),
+        payload_hash: String::new(),
+    };
+    plan.payload_hash = format!("{:x}", Sha256::digest(plan.content.as_bytes()));
+    plan.id = digest(&(&plan.action_id, &plan.source, &plan.command, &plan.path, &plan.payload_hash)).unwrap();
+    let error = f.command_as(&f.ctx, Command::RegisterRegression { plan }).unwrap_err();
+    assert!(error.to_string().contains("not-a-recorded-correction"), "{error}");
+}
+
 fn shared_plan_evidence_fixture() -> (Fixture, RegressionPlan, CheckEvidence) {
     let (f, checkpoint) = recovery_fixture();
     let action = f.state().actions[0].clone();
@@ -1796,7 +2268,67 @@ fn shared_plan_registration_cannot_change_payload_or_claim_unknown_findings() {
 }
 
 fn driver_repair(reason: &str) -> DriverRepair {
-    DriverRepair { reason: reason.into(), human_source: None, release_holds: vec![], supersede_checkpoints: vec![], retry_checkpoints: vec![], import_probes: vec![], retry_probes: vec![] }
+    DriverRepair { reason: reason.into(), human_source: None, release_holds: vec![], supersede_checkpoints: vec![], retry_checkpoints: vec![], import_probes: vec![], retry_probes: vec![], supersede_attempts: vec![] }
+}
+
+fn reserved_attempt(deadline_at: DateTime<Utc>, receipt: Option<String>) -> ExecutionAttempt {
+    ExecutionAttempt { id: Uuid::new_v4(), label: "supervisor-dead".into(), role: "supervisor".into(), task_id: None,
+        recovery: None, started_at: deadline_at - chrono::Duration::minutes(2), deadline_at,
+        outcome: AttemptOutcome::Reserved, receipt, retry_authorized: None }
+}
+
+#[test]
+fn driver_can_supersede_a_reserved_attempt_whose_process_is_gone() {
+    let f = Fixture::new(); f.initialize(Phase::Implementation);
+    let c = f.checkpoint(Action::Escalate { question: Question { question:"Proceed?".into(),choices:vec!["halt".into(),"record".into()],
+        recommendation:"record".into(),rationale:"The person owns it".into(),blocked:"implementation".into() } });
+    let run: Run = f.db.load(EntityKind::Run,&f.run.0.to_string()).unwrap().unwrap().0;
+    f.command(Command::RecordProjection {record:json!({"version":1,"run_id":f.run,"project_id":run.project_id,"phase":"coding","workers":{}})});
+    let mut state = f.state();
+    let dead = reserved_attempt(Utc::now() - chrono::Duration::minutes(1), None);
+    let dead_id = dead.id;
+    state.attempts.push(dead);
+    recovery_store(&f,EntityKind::Supervision,f.run.0.to_string(),json!(state));
+    let before = f.state();
+    for role in [Role::Supervisor, Role::Coder, Role::Reviewer, Role::Cli] {
+        let ctx = SessionContext::validated(SessionId::new(), ActorId::new(), role);
+        assert!(matches!(f.command_as(&ctx, Command::DriverRepair { repair: DriverRepair { supersede_attempts: vec![dead_id], ..driver_repair("Only the driver closes a dead attempt") } }), Err(CoreError::Forbidden)));
+    }
+    let repaired = f.command_as(&f.driver, Command::DriverRepair { repair: DriverRepair { supersede_attempts: vec![dead_id], ..driver_repair("Close a reserved attempt whose process exited without a receipt") } }).unwrap().value;
+    let closed = repaired.attempts.iter().find(|a| a.id == dead_id).unwrap();
+    assert_eq!(closed.outcome, AttemptOutcome::Interrupted);
+    assert!(closed.receipt.is_some());
+    assert_eq!(repaired.driver_repairs.last().unwrap().superseded_attempts, vec![dead_id]);
+    assert_eq!(repaired.attempts.len(), before.attempts.len());
+    assert!(repaired.checkpoints.iter().all(|c| c.status != CheckpointStatus::Decided || c.id != c.id || c.proposal != Some(c.proposal.clone().unwrap())));
+    assert_eq!(repaired.checkpoints.iter().find(|x| x.id == c.id).unwrap().status, CheckpointStatus::NeedsHuman);
+}
+
+#[test]
+fn superseding_an_attempt_never_fabricates_a_success_or_a_live_closure() {
+    let f = Fixture::new(); f.initialize(Phase::Implementation);
+    let run: Run = f.db.load(EntityKind::Run,&f.run.0.to_string()).unwrap().unwrap().0;
+    f.command(Command::RecordProjection {record:json!({"version":1,"run_id":f.run,"project_id":run.project_id,"phase":"coding","workers":{}})});
+    let mut state = f.state();
+    let live = reserved_attempt(Utc::now() + chrono::Duration::minutes(10), None);
+    let live_id = live.id;
+    state.attempts.push(live);
+    recovery_store(&f,EntityKind::Supervision,f.run.0.to_string(),json!(state));
+    let before = f.state();
+    let error = f.command_as(&f.driver, Command::DriverRepair { repair: DriverRepair { supersede_attempts: vec![live_id], ..driver_repair("Refuse to close a live attempt") } }).unwrap_err();
+    assert!(error.to_string().contains("neither receipted nor past its deadline"), "{error}");
+    assert_eq!(f.state(), before);
+
+    let mut finished = f.state();
+    finished.attempts.iter_mut().find(|a| a.id == live_id).unwrap().outcome = AttemptOutcome::Succeeded;
+    recovery_store(&f,EntityKind::Supervision,f.run.0.to_string(),json!(finished));
+    let before = f.state();
+    let error = f.command_as(&f.driver, Command::DriverRepair { repair: DriverRepair { supersede_attempts: vec![live_id], ..driver_repair("A terminal attempt is immutable") } }).unwrap_err();
+    assert!(error.to_string().contains("non-terminal"), "{error}");
+    assert_eq!(f.state(), before);
+
+    let error = f.command_as(&f.driver, Command::DriverRepair { repair: DriverRepair { supersede_attempts: vec![Uuid::new_v4()], ..driver_repair("Unknown id") } }).unwrap_err();
+    assert!(matches!(error, CoreError::NotFound), "{error}");
 }
 
 #[test]
@@ -2024,6 +2556,106 @@ fn recovery_timeout_defaults_do_not_guess_invalid_or_legacy_configuration() {
 }
 
 #[test]
+fn a_graph_only_amendment_is_not_budget_blocked_but_a_content_change_is() {
+    let f = Fixture::new();
+    f.initialize(Phase::Implementation);
+    let run: Run = f.db.load(EntityKind::Run, &f.run.0.to_string()).unwrap().unwrap().0;
+    f.command(Command::RecordProjection { record: json!({"version":1,"run_id":f.run,"project_id":run.project_id,"phase":"coding","workers":{}}) });
+    // Spend the task budget so the guard has something to block on.
+    let mut spent = f.state();
+    let current = spent.current().content.clone();
+    let task = Task {
+        id: TaskId::new(), run_id: f.run, title: "work".into(), goal: "goal".into(),
+        status: TaskStatus::RevisionRequired, owner: Some(f.ctx.actor_id()), progress: None,
+        attempts: run.limits.max_task_retries + 1, submitted_commits: vec![], result: None,
+    };
+    f.db.commit_mutation(MutationInput {
+        context: &f.ctx, operation: "task.seed", idempotency_key: &IdempotencyKey("seed-spent".into()),
+        request: &(), preconditions: vec![], result: &task,
+        changes: vec![StateChange::insert(EntityKind::Task, task.id.0.to_string(),
+            EntityScope { project_id: Some(run.project_id.0.to_string()), run_id: Some(f.run.0.to_string()), ..Default::default() }, &task).unwrap()],
+        event: NewEvent::from_context(&f.ctx, "test", EventScope { project_id: Some(run.project_id), run_id: Some(f.run), task_id: Some(task.id) }, "task.seeded", json!({})),
+    }).unwrap();
+    recovery_store(&f, EntityKind::Supervision, f.run.0.to_string(), json!(spent));
+
+    let context = json!({"graph": {"format": 1, "nodes": []}, "results": {}, "base": "b", "branch": "x"});
+    let same = Command::Preview { id: Uuid::new_v4(), specification: current.clone(), classification: Amendment::Engineering, adoption: false, context: context.clone() };
+    let outcome = f.command_as(&f.driver, same);
+    assert!(outcome.is_ok(), "an unchanged specification must not be budget-blocked: {:?}", outcome.err());
+
+    let mut changed = current;
+    changed.constraints = "A new constraint the person required".into();
+    let different = Command::Preview { id: Uuid::new_v4(), specification: changed, classification: Amendment::Engineering, adoption: false, context };
+    let error = f.command_as(&f.driver, different).unwrap_err().to_string();
+    assert!(error.contains("budget-blocked"), "a content change must still be blocked: {error}");
+}
+
+#[test]
+fn the_driver_can_set_run_policy_after_the_run_has_started() {
+    let f = Fixture::new();
+    f.initialize(Phase::Implementation);
+    let grant_state = f.command_as(&f.driver, Command::GrantAuthority { grant: GrantRequest {
+        scope: GrantScope { actions: vec![GrantAction::BudgetChange], tasks: None, candidates: None,
+            review_seconds_max: None, run_extension_hours_max: None, review_quorum_min: None, require_per_action_for: vec![] },
+        human_source: "Person asked for a longer run".into(), reason: "Adapt policy".into(),
+        expires_in_minutes: 30, one_shot: false } }).unwrap().value;
+    let grant = grant_state.authorization_grants.last().unwrap().clone();
+    let run: Run = f.db.load(EntityKind::Run, &f.run.0.to_string()).unwrap().unwrap().0;
+    let before = run.limits.max_review_rounds;
+    f.command(Command::RecordProjection { record: json!({"version":1,"run_id":f.run,"project_id":run.project_id,"phase":"coding","workers":{}}) });
+    let policy = DelegatedPolicy { grant_id: Some(grant.id), max_review_rounds: Some(before + 2),
+        max_task_retries: Some(4), ..Default::default() };
+    f.command_as(&f.driver, Command::ExtendPolicy { policy }).unwrap();
+    let updated: Run = f.db.load(EntityKind::Run, &f.run.0.to_string()).unwrap().unwrap().0;
+    assert_eq!(updated.limits.max_review_rounds, before + 2, "rounds must be raised on the run");
+    assert_eq!(updated.limits.max_task_retries, 4, "retries must be raised on the run");
+    assert_eq!(updated.policy.and_then(|p| p.max_review_rounds), Some(before + 2), "the override must be recorded");
+}
+
+#[test]
+fn an_amended_specification_can_raise_the_checkpoint_window() {
+    let f = Fixture::new();
+    f.initialize(Phase::Implementation);
+    let run = default_recovery_projection(&f, json!({"enabled": true, "max_checkpoint_seconds": 600}));
+    assert_eq!(recovery::assessment_ceiling(&f.db, &run).unwrap(), Some(600));
+
+    // The specification now carries supervision terms; a revision supersedes the pinned value.
+    let mut state = f.state();
+    let mut content = state.current().content.clone();
+    content.supervision = Some(SupervisionTerms {
+        enabled: true,
+        max_checkpoint_seconds: Some(1800),
+        max_review_seconds: None,
+        max_worker_seconds: None,
+        review_soft_seconds: None,
+        retrieval_limits: None,
+    });
+    let mut revision = state.current().clone();
+    revision.revision += 1;
+    revision.parent = Some(state.current().revision);
+    revision.content = content;
+    state.revisions.push(revision);
+    recovery_store(&f, EntityKind::Supervision, f.run.0.to_string(), json!(state));
+
+    assert_eq!(recovery::assessment_ceiling(&f.db, &run).unwrap(), Some(1800));
+}
+
+#[test]
+fn amended_supervision_terms_are_validated() {
+    for value in [0u32, 7201] {
+        let terms = SupervisionTerms {
+            enabled: true,
+            max_checkpoint_seconds: Some(value),
+            max_review_seconds: None,
+            max_worker_seconds: None,
+            review_soft_seconds: None,
+            retrieval_limits: None,
+        };
+        assert!(terms.validate().is_err(), "{value} must be rejected");
+    }
+}
+
+#[test]
 fn recovery_reassesses_stale_evidence_without_rewriting_history_or_resetting_attempts() {
     let f = Fixture::new();
     f.initialize(Phase::Implementation);
@@ -2178,7 +2810,7 @@ fn human_delegated_policy_extends_the_effective_run_deadline_monotonically() {
     let policy = DelegatedPolicy { grant_id: None, human_source: Some("The human authorized a longer run".into()),
         reason: Some("Reviewers needed more time".into()), extend_run_hours: Some(48), review_seconds: Some(14_400),
         worker_seconds: None, retry_timed_out: vec![], attempts_per_label: None, review_quorum: None,
-        task_id: None, candidate: None, repair: None };
+        task_id: None, candidate: None, repair: None, max_review_rounds: None, max_task_retries: None, max_concurrent_assignments: None, min_independent_reviewers: None,};
     let state = f.command_as(&f.driver, Command::ExtendPolicy { policy: policy.clone() }).unwrap().value;
     let run: Run = f.db.load(EntityKind::Run, &f.run.0.to_string()).unwrap().unwrap().0;
     assert_eq!(run.effective_deadline(), original + chrono::Duration::hours(48));
@@ -2188,11 +2820,11 @@ fn human_delegated_policy_extends_the_effective_run_deadline_monotonically() {
     assert!(state.authorization_grants.iter().all(|grant| grant.one_shot && grant.consumed_at.is_some()));
     // A second extension is additive and still monotonic.
     let again = DelegatedPolicy { extend_run_hours: Some(1), human_source: None // relies on no standing grant
-        , ..policy.clone() };
+        , max_review_rounds: None, max_task_retries: None, max_concurrent_assignments: None, min_independent_reviewers: None, ..policy.clone()};
     assert!(f.command_as(&f.driver, Command::ExtendPolicy { policy: again }).is_err());
     let standing = DelegatedPolicy { grant_id: None, human_source: Some("Standing extension".into()),
         extend_run_hours: Some(1), review_seconds: None, reason: None, worker_seconds: None, retry_timed_out: vec![],
-        attempts_per_label: None, review_quorum: None, task_id: None, candidate: None, repair: None };
+        attempts_per_label: None, review_quorum: None, task_id: None, candidate: None, repair: None, max_review_rounds: None, max_task_retries: None, max_concurrent_assignments: None, min_independent_reviewers: None,};
     f.command_as(&f.driver, Command::ExtendPolicy { policy: standing }).unwrap();
     let run: Run = f.db.load(EntityKind::Run, &f.run.0.to_string()).unwrap().unwrap().0;
     assert_eq!(run.effective_deadline(), original + chrono::Duration::hours(49));
@@ -2205,17 +2837,20 @@ fn delegated_policy_requires_supervision_allowed_authority_and_valid_operation()
     default_recovery_projection(&f, json!({"enabled":true}));
     let no_source = DelegatedPolicy { grant_id: None, human_source: None, review_seconds: Some(3_600),
         reason: None, extend_run_hours: None, worker_seconds: None, retry_timed_out: vec![], attempts_per_label: None,
-        review_quorum: None, task_id: None, candidate: None, repair: None };
+        review_quorum: None, task_id: None, candidate: None, repair: None, max_review_rounds: None, max_task_retries: None, max_concurrent_assignments: None, min_independent_reviewers: None,};
     assert!(f.command_as(&f.driver, Command::ExtendPolicy { policy: no_source.clone() }).is_err());
     assert!(f.command_as(&f.ctx, Command::ExtendPolicy { policy: no_source }).is_err());
     let nothing = DelegatedPolicy { human_source: Some("Human said change policy".into()), grant_id: None,
         reason: None, extend_run_hours: None, review_seconds: None, worker_seconds: None, retry_timed_out: vec![],
-        attempts_per_label: None, review_quorum: None, task_id: None, candidate: None, repair: None };
+        attempts_per_label: None, review_quorum: None, task_id: None, candidate: None, repair: None, max_review_rounds: None, max_task_retries: None, max_concurrent_assignments: None, min_independent_reviewers: None,};
     assert!(f.command_as(&f.driver, Command::ExtendPolicy { policy: nothing }).is_err());
     let unknown_attempt = DelegatedPolicy { human_source: Some("Human said retry reviewers".into()),
-        retry_timed_out: vec!["no-such-attempt".into()], ..DelegatedPolicy { human_source: None, grant_id: None,
+        retry_timed_out: vec!["no-such-attempt".into()], max_review_rounds: None, max_task_retries: None,
+        max_concurrent_assignments: None, min_independent_reviewers: None,
+        ..DelegatedPolicy { human_source: None, grant_id: None,
         reason: None, extend_run_hours: None, review_seconds: None, worker_seconds: None, retry_timed_out: vec![],
-        attempts_per_label: None, review_quorum: None, task_id: None, candidate: None, repair: None } };
+        attempts_per_label: None, review_quorum: None, task_id: None, candidate: None, repair: None,
+        max_review_rounds: None, max_task_retries: None, max_concurrent_assignments: None, min_independent_reviewers: None }};
     assert!(f.command_as(&f.driver, Command::ExtendPolicy { policy: unknown_attempt }).is_err());
 }
 
@@ -2239,7 +2874,7 @@ fn delegated_policy_reauthorizes_exactly_one_timed_out_attempt_without_faking_a_
     let policy = DelegatedPolicy { grant_id: None, human_source: Some("Human authorized retrying timed-out reviews".into()),
         reason: Some("Reviewers ran out of time".into()), retry_timed_out: vec![timed_out.label.clone()],
         extend_run_hours: None, review_seconds: None, worker_seconds: None, attempts_per_label: None,
-        review_quorum: None, task_id: None, candidate: None, repair: None };
+        review_quorum: None, task_id: None, candidate: None, repair: None, max_review_rounds: None, max_task_retries: None, max_concurrent_assignments: None, min_independent_reviewers: None,};
     let state = f.command_as(&f.driver, Command::ExtendPolicy { policy }).unwrap().value;
     let retried = state.attempts.iter().find(|a| a.id == timed_out.id).unwrap();
     assert_eq!(retried.outcome, AttemptOutcome::TimedOut);
@@ -2253,7 +2888,7 @@ fn delegated_policy_reauthorizes_exactly_one_timed_out_attempt_without_faking_a_
     assert!(state.actions.is_empty());
     let not_timed_out = DelegatedPolicy { human_source: Some("Human".into()), retry_timed_out: vec![succeeded.label.clone()],
         grant_id: None, reason: None, extend_run_hours: None, review_seconds: None, worker_seconds: None,
-        attempts_per_label: None, review_quorum: None, task_id: None, candidate: None, repair: None };
+        attempts_per_label: None, review_quorum: None, task_id: None, candidate: None, repair: None, max_review_rounds: None, max_task_retries: None, max_concurrent_assignments: None, min_independent_reviewers: None,};
     assert!(f.command_as(&f.driver, Command::ExtendPolicy { policy: not_timed_out }).is_err());
 }
 
@@ -2265,7 +2900,7 @@ fn quorum_reduction_requires_an_explicit_authorized_floor() {
     let inline = DelegatedPolicy { grant_id: None, human_source: Some("The human accepted shipping without reviews".into()),
         reason: Some("No independent reviewer available".into()), extend_run_hours: None, review_seconds: None,
         worker_seconds: None, retry_timed_out: vec![], attempts_per_label: None, review_quorum: Some(1),
-        task_id: None, candidate: None, repair: None };
+        task_id: None, candidate: None, repair: None, max_review_rounds: None, max_task_retries: None, max_concurrent_assignments: None, min_independent_reviewers: None,};
     let state = f.command_as(&f.driver, Command::ExtendPolicy { policy: inline.clone() }).unwrap().value;
     assert_eq!(state.review_quorum, Some(1));
     assert!(state.authorization_grants.last().unwrap().one_shot);
@@ -2276,15 +2911,14 @@ fn quorum_reduction_requires_an_explicit_authorized_floor() {
     let grant = state.authorization_grants.last().unwrap().clone();
     let lower = DelegatedPolicy { grant_id: Some(grant.id), human_source: None, reason: Some("Lower the gate".into()),
         extend_run_hours: None, review_seconds: None, worker_seconds: None, retry_timed_out: vec![],
-        attempts_per_label: None, review_quorum: Some(0), task_id: None, candidate: None, repair: None };
+        attempts_per_label: None, review_quorum: Some(0), task_id: None, candidate: None, repair: None, max_review_rounds: None, max_task_retries: None, max_concurrent_assignments: None, min_independent_reviewers: None,};
     assert!(f.command_as(&f.driver, Command::ExtendPolicy { policy: lower.clone() }).is_err());
     // With an explicit floor, the same standing grant may lower quorum to that floor.
     let mut standing = standing;
     standing.scope.review_quorum_min = Some(1);
     let state = f.command_as(&f.driver, Command::GrantAuthority { grant: standing }).unwrap().value;
     let grant = state.authorization_grants.last().unwrap().clone();
-    let allowed = DelegatedPolicy { grant_id: Some(grant.id), human_source: None, review_quorum: Some(1),
-        ..lower.clone() };
+    let allowed = DelegatedPolicy { grant_id: Some(grant.id), human_source: None, review_quorum: Some(1), max_review_rounds: None, max_task_retries: None, max_concurrent_assignments: None, min_independent_reviewers: None, ..lower.clone()};
     let state = f.command_as(&f.driver, Command::ExtendPolicy { policy: allowed }).unwrap().value;
     assert_eq!(state.review_quorum, Some(1));
     assert!(state.authorization_grants.iter().filter(|g| g.scope.review_quorum_min == Some(1)).count() >= 1);
@@ -2300,8 +2934,7 @@ fn one_delegated_batch_covers_several_changes_and_bounds_each_ceiling() {
         reason: Some("Reviewers need more time".into()),
         extend_run_hours: Some(48), review_seconds: Some(14_400), worker_seconds: Some(7_200),
         retry_timed_out: vec![], attempts_per_label: Some(3), review_quorum: None,
-        task_id: None, candidate: None, repair: None,
-    };
+        task_id: None, candidate: None, repair: None, max_review_rounds: None, max_task_retries: None, max_concurrent_assignments: None, min_independent_reviewers: None,};
     let state = f.command_as(&f.driver, Command::ExtendPolicy { policy: policy.clone() }).unwrap().value;
     let run: Run = f.db.load(EntityKind::Run, &f.run.0.to_string()).unwrap().unwrap().0;
     assert_eq!(run.deadline_extensions.iter().map(|e| e.hours).sum::<u64>(), 48);
@@ -2311,7 +2944,7 @@ fn one_delegated_batch_covers_several_changes_and_bounds_each_ceiling() {
     assert_eq!(state.authorization_grants.len(), 1, "one instruction becomes one auditable grant");
     assert!(state.authorization_grants[0].one_shot && state.authorization_grants[0].consumed_at.is_some());
     // A later request with a larger amount must not reuse the consumed smaller ceiling.
-    let larger = DelegatedPolicy { review_seconds: Some(20_000), ..policy.clone() };
+    let larger = DelegatedPolicy { review_seconds: Some(20_000), max_review_rounds: None, max_task_retries: None, max_concurrent_assignments: None, min_independent_reviewers: None, ..policy.clone()};
     // A new inline instruction is its own authority, so a larger request is allowed
     // only by issuing a distinct grant rather than reusing the spent ceiling.
     let state = f.command_as(&f.driver, Command::ExtendPolicy { policy: larger }).unwrap().value;
@@ -2348,7 +2981,7 @@ fn applied_review_budget_survives_expired_consumed_grant() {
     default_recovery_projection(&f, json!({"enabled":true}));
     let policy = DelegatedPolicy { grant_id: None, human_source: Some("Human approved four-hour reviews".into()),
         reason: None, extend_run_hours: Some(48), review_seconds: Some(14_400), worker_seconds: None,
-        retry_timed_out: vec![], attempts_per_label: Some(3), review_quorum: None, task_id: None, candidate: None, repair: None };
+        retry_timed_out: vec![], attempts_per_label: Some(3), review_quorum: None, task_id: None, candidate: None, repair: None, max_review_rounds: None, max_task_retries: None, max_concurrent_assignments: None, min_independent_reviewers: None,};
     let mut state = f.command_as(&f.driver, Command::ExtendPolicy { policy }).unwrap().value;
     for grant in &mut state.authorization_grants {
         assert!(grant.consumed_at.is_some());
@@ -2372,9 +3005,9 @@ fn delegated_repair_records_an_exact_unexpired_task_grant() {
     let no_task = DelegatedPolicy { grant_id: None, human_source: Some("Human chose one more round".into()),
         reason: None, extend_run_hours: None, review_seconds: None, worker_seconds: None, retry_timed_out: vec![],
         attempts_per_label: None, review_quorum: None, task_id: None, candidate: None,
-        repair: Some(RepairRequest { authorize: true }) };
+        repair: Some(RepairRequest { authorize: true }), max_review_rounds: None, max_task_retries: None, max_concurrent_assignments: None, min_independent_reviewers: None,};
     assert!(f.command_as(&f.driver, Command::ExtendPolicy { policy: no_task.clone() }).is_err());
-    let policy = DelegatedPolicy { task_id: Some(task), repair: Some(RepairRequest { authorize: true }), candidate: None, ..no_task.clone() };
+    let policy = DelegatedPolicy { task_id: Some(task), repair: Some(RepairRequest { authorize: true }), candidate: None, max_review_rounds: None, max_task_retries: None, max_concurrent_assignments: None, min_independent_reviewers: None, ..no_task.clone()};
     let state = f.command_as(&f.driver, Command::ExtendPolicy { policy }).unwrap().value;
     let grant = &state.attempt_budget_grants[0];
     assert_eq!(grant.task_id, task);
@@ -2385,7 +3018,7 @@ fn delegated_repair_records_an_exact_unexpired_task_grant() {
     let run: Run = f.db.load(EntityKind::Run, &f.run.0.to_string()).unwrap().unwrap().0;
     assert_eq!(run.limits.max_task_retries, 2, "the policy grant cannot raise limits before repair");
     assert!(f.command_as(&f.driver, Command::ExtendPolicy { policy: DelegatedPolicy { task_id: Some(task),
-        repair: Some(RepairRequest { authorize: false }), ..no_task } }).is_err());
+        repair: Some(RepairRequest { authorize: false }), max_review_rounds: None, max_task_retries: None, max_concurrent_assignments: None, min_independent_reviewers: None, ..no_task} }).is_err());
 }
 
 #[test]
@@ -2408,7 +3041,7 @@ fn attempt_grant_allows_exactly_one_later_dispatch_then_refuses_another_round() 
     let policy = DelegatedPolicy { grant_id: None, human_source: Some("The human chose one more round".into()),
         reason: Some("Exhausted review budget".into()), extend_run_hours: None, review_seconds: None,
         worker_seconds: None, retry_timed_out: vec![], attempts_per_label: None, review_quorum: None,
-        task_id: Some(task), candidate: None, repair: Some(RepairRequest { authorize: true }) };
+        task_id: Some(task), candidate: None, repair: Some(RepairRequest { authorize: true }), max_review_rounds: None, max_task_retries: None, max_concurrent_assignments: None, min_independent_reviewers: None,};
     f.command_as(&f.driver, Command::ExtendPolicy { policy }).unwrap();
     let mut task_record: (Value, i64) = f.db.load(EntityKind::Task, &task.0.to_string()).unwrap().unwrap();
     task_record.0["task"]["status"] = json!(TaskStatus::RevisionRequired);
@@ -2443,7 +3076,7 @@ fn coder_attempts_keep_the_two_hour_cap_even_when_worker_seconds_is_applied() {
     let policy = DelegatedPolicy { grant_id: None, human_source: Some("Human approved a longer worker budget".into()),
         reason: None, extend_run_hours: None, review_seconds: None, worker_seconds: Some(14_400),
         retry_timed_out: vec![], attempts_per_label: None, review_quorum: None, task_id: None, candidate: None,
-        repair: None };
+        repair: None, max_review_rounds: None, max_task_retries: None, max_concurrent_assignments: None, min_independent_reviewers: None,};
     f.command_as(&f.driver, Command::ExtendPolicy { policy }).unwrap();
     let run: Run = f.db.load(EntityKind::Run, &f.run.0.to_string()).unwrap().unwrap().0;
     assert_eq!(run.worker_seconds, Some(14_400));
@@ -2463,7 +3096,7 @@ fn repeated_repair_issues_a_fresh_grant_after_the_first_is_consumed() {
     let policy = DelegatedPolicy { grant_id: None, human_source: Some("The human chose one more round".into()),
         reason: Some("Exhausted review budget".into()), extend_run_hours: None, review_seconds: None,
         worker_seconds: None, retry_timed_out: vec![], attempts_per_label: None, review_quorum: None,
-        task_id: Some(task), candidate: None, repair: Some(RepairRequest { authorize: true }) };
+        task_id: Some(task), candidate: None, repair: Some(RepairRequest { authorize: true }), max_review_rounds: None, max_task_retries: None, max_concurrent_assignments: None, min_independent_reviewers: None,};
     let first = f.command_as(&f.driver, Command::ExtendPolicy { policy: policy.clone() }).unwrap().value;
     let first_grant = first.attempt_budget_grants.last().unwrap().grant_id;
     let mut state = f.state();

@@ -143,6 +143,7 @@ impl Coordination for PersistedCoordination {
         deadline_extensions: vec![],
         review_seconds: None,
         worker_seconds: None,
+            policy: None,
         };
         self.db
             .commit_mutation(MutationInput {

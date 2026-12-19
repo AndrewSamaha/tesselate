@@ -402,9 +402,9 @@ fn build_run(dir: &Path, mut record: RunRecord) -> RunView {
                     } else if let Some(waiting) = waiting {
                         waiting
                     } else if record.error.is_some() {
-                        "needs driver · run stopped".into()
+                        "paused · run stopped; resume to retry".into()
                     } else {
-                        "needs driver · no supervisor heartbeat".into()
+                        "idle · no live process; resume continues, no decision pending".into()
                     },
                     working: false,
                     elapsed: run_elapsed(&record, !done),
@@ -992,7 +992,7 @@ mod tests {
         let runs = snapshot(&temp.0, true, None);
         assert!(runs[0].supervisor_stale);
         assert!(!runs[0].supervisor.working);
-        assert_eq!(runs[0].supervisor.status, "needs driver · no supervisor heartbeat");
+        assert_eq!(runs[0].supervisor.status, "idle · no live process; resume continues, no decision pending");
         assert_eq!(runs[0].agents.len(), 1);
         assert!(runs[0].agents[0].working);
         assert!(runs[0].agents[0].status.starts_with("editing files"));

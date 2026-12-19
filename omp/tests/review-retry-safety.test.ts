@@ -1,9 +1,24 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-const source = readFileSync(new URL("../tesselate.ts", import.meta.url), "utf8");
-assert.match(source, /role === "reviewer"\s*\?\s*validReviewScope\(result, laneForLabel\?\.previous_finding_ids\)/,
-  "a reviewer must satisfy the prior-round scope rule before the attempt is marked successful");
-assert.match(source, /terminal attempt outcome is immutable|review_rejection/,
-  "an ineligible verdict is detected before the success mark rather than overwritten afterwards");
-assert.match(source, /COPY exact finding IDs byte-for-byte/, "the reviewer prompt must require exact ID copying");
-console.log("PASS review retry safety: scope is decided before the immutable success mark");
+import { reviewDiagnostic, reviewReplyExample } from "../tesselate.ts";
+
+const scope = { groups: [{ finding_ids: ["fix"] }, { finding_ids: ["exception"], disposition: "accepted" }], required: ["fix", "exception"] };
+const example = reviewReplyExample(2, true);
+const pass = JSON.parse(example);
+const check = (value: unknown) => reviewDiagnostic(JSON.stringify(value), scope, []);
+assert.equal(reviewDiagnostic(example, scope, []), undefined);
+assert.match(check({ ...pass, findings: undefined })!, /^missing_array \/findings/);
+assert.match(check({ ...pass, findings: null })!, /^invalid_review_schema \/findings/);
+assert.match(check({ ...pass, passed: false, findings: undefined })!, /^invalid_review_schema \/findings/);
+assert.match(check({ ...pass, passed: undefined })!, /^invalid_review_schema \/passed/);
+assert.match(check({ ...pass, findings: undefined, unverified: ["Not tested"] })!, /^invalid_review_schema/);
+assert.match(check({ ...pass, resolved_findings: pass.resolved_findings.slice(0, 1) })!, /missing refs 2/);
+assert.match(check({ ...pass, unverified: ["Browser", "Timing", "Live behavior"] })!, /^pass_with_unverified \/passed:.*3 unverified/);
+assert.match(check({ ...pass, unverified: null })!, /^invalid_review_schema \/unverified/);
+assert.match(check({ ...pass, findings: [{}], unverified: ["Not verified"] })!, /^pass_with_findings/);
+assert.match(check({ ...pass, resolved_findings: [...pass.resolved_findings, pass.resolved_findings[0]] })!, /^invalid_review_reference/);
+assert.match(reviewDiagnostic(example.replace('"passed":true', '"passed":false,"passed":true'), scope, [])!, /^invalid_review_json/);
+assert.match(reviewDiagnostic(example.replace('"ref":1', '"ref":2,"ref":1'), scope, [])!, /^invalid_review_json/);
+assert.match(reviewDiagnostic("text instead of a response", scope, [])!, /^invalid_review_json/);
+assert.match(reviewDiagnostic(example, scope, [], "a".repeat(64))!, /acknowledgment/);
+assert.equal(check({ ...pass, passed: false, unverified: ["Not verified"], resolved_findings: [] }), undefined);
+console.log("PASS review retry safety: invalid output is distinguished from a complete scoped response");

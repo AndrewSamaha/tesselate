@@ -66,6 +66,8 @@ pub(super) fn apply(state: &mut SupervisionState, command: &Command) -> CoreResu
     match command {
         Command::AdmitArtifact { artifact } => {
             let scoped = if artifact.checkpoint_id.is_nil() {
+                // Run-scoped evidence, such as a full review body referenced by a
+                // packet, is still bounded and hashed but belongs to no checkpoint.
                 artifact.kind == ArtifactKind::AdvisoryMarkdown && artifact.candidate.is_none()
             } else {
                 state.checkpoints.iter().any(|c| {
