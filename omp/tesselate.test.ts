@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createServer } from "node:http";
@@ -234,6 +234,12 @@ if(role==='supervisor') {
     cp.execFileSync('git',['-C',cwd,'add','README.md']);
   }
   if(round>=3 && process.env.FIXTURE_SUPERVISION==='1'){fs.writeFileSync(path.join(cwd,'regression.test.cjs'),"require('node:assert/strict').match(require('node:fs').readFileSync('feature.txt','utf8'),/feature.txt is committed/);\n");cp.execFileSync('git',['-C',cwd,'add','regression.test.cjs']);}
+  if (process.env.FIXTURE_ORACLE_CASE) {
+    const op = process.env.FIXTURE_ORACLE_CASE === 'oracle-correct' ? '<=' : '<';
+    fs.writeFileSync(path.join(cwd,'shipping.cjs'),'exports.isAllowedWeight = n => Number.isFinite(n) && n >= 0 && n '+op+' 10;\n');
+    cp.execFileSync('git',['-C',cwd,'add','shipping.cjs']);
+    fs.writeFileSync(path.join(cwd,file),'feature.txt is committed (review correction)\n');
+  }
   const regressionCase = process.env.FIXTURE_REGRESSION_CASE;
   if (regressionCase === 'probe-build-failure') {
     fs.writeFileSync(path.join(cwd,'fixture-module.cjs'),round===1?'module.exports = ;\n':'module.exports = true;\n');
@@ -1030,7 +1036,7 @@ function recoveryCounts(stateDir: string, call: (op: string, params: unknown) =>
   };
 }
 
-export async function runReasoningSmoke(binary: string, capacity = 2, missingAck = false, detached = false, escalate = false, transition?: "probe-assertion" | "probe-build-failure" | "probe-always-passes" | "verdict-feedback" | "verdict-unrepairable" | "verdict-truncated" | "verdict-legacy-cap" | "verdict-rate-limited" | "verdict-unknown-transport" | "scoped-recheck" | "response-recovery" | "response-auto" | "response-bound" | "delegated-policy" | "phase" | "adopt" | "timeout" | "final-only" | "retrieval" | "retrieval-notes" | "retrieval-repeat" | "correction-dispatch" | "crash-correction-dispatch" | "crash-brief-pin" | "soft" | "crash-ack" | "crash-apply" | "crash-review" | "crash-reserve" | "crash-final-ack" | "crash-disposition" | "crash-validation" | "crash-complete" | "clarification" | "adopt-decline" | "adopt-verification" | "global-stop" | "crash-reservation-commit" | "crash-launch-commit" | "crash-terminal-projection" | "new-regression" | "cross-round" | "two-corrections" | "alternative" | "crash-validation-live" | "crash-terminal-failure" | "review-policy" | "alternative-groups" | "crash-validation-reservation" | "launcher-recovery" | "public-status" | "fixture-repair" | "fixture-ambiguity" | "happy-path" | "stock-guidance" | "stock-cancel" | "stock-squad" | "stock-mismatched-ack" | "stock-unknown" | "checkpoint-recovery" | "shared-regression" | "shared-regression-crash" | "shared-regression-partial" | "shared-regression-legacy" | "driver-repair" | "readiness-reassessment" | "default-worker-deadline" | "resume-reconciliation" | "resume-pending-checkpoints" | "resume-auto-recovery" | "resume-malformed-recovery" | "resume-malformed-bound", observeRecovery?: (observation: RecoveryObservation) => void, comparison?: { modulesDir: string; expect: "stopped" | "admitted" }): Promise<void> {
+export async function runReasoningSmoke(binary: string, capacity = 2, missingAck = false, detached = false, escalate = false, transition?: "oracle-correct" | "oracle-missed-defect" | "oracle-validation-blocks" | "probe-assertion" | "probe-build-failure" | "probe-always-passes" | "verdict-feedback" | "verdict-unrepairable" | "verdict-truncated" | "verdict-legacy-cap" | "verdict-rate-limited" | "verdict-unknown-transport" | "scoped-recheck" | "response-recovery" | "response-auto" | "response-bound" | "delegated-policy" | "phase" | "adopt" | "timeout" | "final-only" | "retrieval" | "retrieval-notes" | "retrieval-repeat" | "correction-dispatch" | "crash-correction-dispatch" | "crash-brief-pin" | "soft" | "crash-ack" | "crash-apply" | "crash-review" | "crash-reserve" | "crash-final-ack" | "crash-disposition" | "crash-validation" | "crash-complete" | "clarification" | "adopt-decline" | "adopt-verification" | "global-stop" | "crash-reservation-commit" | "crash-launch-commit" | "crash-terminal-projection" | "new-regression" | "cross-round" | "two-corrections" | "alternative" | "crash-validation-live" | "crash-terminal-failure" | "review-policy" | "alternative-groups" | "crash-validation-reservation" | "launcher-recovery" | "public-status" | "fixture-repair" | "fixture-ambiguity" | "happy-path" | "stock-guidance" | "stock-cancel" | "stock-squad" | "stock-mismatched-ack" | "stock-unknown" | "checkpoint-recovery" | "shared-regression" | "shared-regression-crash" | "shared-regression-partial" | "shared-regression-legacy" | "driver-repair" | "readiness-reassessment" | "default-worker-deadline" | "resume-reconciliation" | "resume-pending-checkpoints" | "resume-auto-recovery" | "resume-malformed-recovery" | "resume-malformed-bound", observeRecovery?: (observation: RecoveryObservation) => void, comparison?: { modulesDir: string; expect: "stopped" | "admitted" }): Promise<void> {
   binary = resolve(binary);
   const root = realpathSync(mkdtempSync(join(tmpdir(), "tesselate-reasoning-")));
   const repo = join(root, "sample"), state_dir = join(root, "state"), bin = join(root, "bin");
@@ -1041,7 +1047,8 @@ export async function runReasoningSmoke(binary: string, capacity = 2, missingAck
   const defaultWorkerDeadline = transition === "default-worker-deadline";
   const responseRecovery = ["response-recovery", "response-auto", "response-bound"].includes(transition!);
   const regressionCase = transition?.startsWith("probe-") ? transition : "";
-  const env = { FIXTURE_REGRESSION_CASE: regressionCase, FIXTURE_VERDICT_FEEDBACK: verdictFeedback ? transition === "verdict-unrepairable" ? transition : "verdict-feedback" : "", FIXTURE_RESPONSE_CORRECTION: responseRecovery ? "1" : "0", FIXTURE_DELEGATED_POLICY:transition==="delegated-policy"?"1":"0", FIXTURE_RECOVERY_ALWAYS_MALFORMED:transition==="resume-malformed-bound"?"1":"0", FIXTURE_RECOVERY_MALFORMED:["resume-malformed-recovery","resume-malformed-bound"].includes(transition!)?"1":"0", FIXTURE_LOOSE_RECOVERY:["resume-auto-recovery","resume-malformed-recovery","resume-malformed-bound"].includes(transition!)?"1":"0", FIXTURE_RESUME_RECONCILIATION:["resume-reconciliation","resume-pending-checkpoints","resume-auto-recovery","resume-malformed-recovery","resume-malformed-bound"].includes(transition!)?"1":"0", FIXTURE_SHARED_REGRESSION:sharedRegression?"1":"0", FIXTURE_PARTIAL_RECONCILIATION:transition==="shared-regression-partial"?"1":"0", FIXTURE_CANCEL:transition==="stock-cancel"?"1":"0", FIXTURE_BAD_ACK:transition==="stock-mismatched-ack"?"1":"0", FIXTURE_HAPPY_PATH: ["delegated-policy","happy-path","readiness-reassessment","default-worker-deadline"].includes(transition!) ? "1" : "0", FIXTURE_FIXTURE_REPAIR: ["fixture-repair","fixture-ambiguity"].includes(transition!) ? "1" : "0", FIXTURE_FIXTURE_AMBIGUITY: transition === "fixture-ambiguity" ? "1" : "0", FIXTURE_MULTI_GROUP: (sharedRegression || ["alternative-groups","correction-dispatch","crash-correction-dispatch","crash-brief-pin"].includes(transition!)) ? "1" : "0", FIXTURE_CORRECTION_DISPATCH: ["correction-dispatch","crash-correction-dispatch","crash-brief-pin"].includes(transition!) ? "1" : "0", TESSELATE_WORKER:"0", PATH: `${bin}:${process.env.PATH}`, TESSELATE_WORKSPACE_ROOT: root, FIXTURE_STATE: state_dir, FIXTURE_CUSTOM_WORKFLOW: "1", FIXTURE_SUPERVISION: "1", FIXTURE_SUPERVISION_CORRECTION: ["delegated-policy","happy-path","readiness-reassessment","default-worker-deadline"].includes(transition!) ? "0" : "1", FIXTURE_MISSING_ACK: missingAck ? "1" : "0", FIXTURE_VALIDATION_STALL:transition==="crash-validation-live"?"1":"0", FIXTURE_RETRY_REVIEW:transition==="crash-terminal-failure"?"1":"0", FIXTURE_NEW_REGRESSION:(regressionCase || sharedRegression || ["new-regression","cross-round","two-corrections"].includes(transition!))?"1":"0", FIXTURE_MULTI_DEFECT:["cross-round","two-corrections"].includes(transition!)?"1":"0", FIXTURE_HOLD_A:transition==="two-corrections"?"1":"0", FIXTURE_CLARIFICATION:transition==="clarification"?"1":"0", FIXTURE_SOFT:transition==="soft"?"1":"0", FIXTURE_REASONING_RETRIEVAL:["retrieval","retrieval-notes","retrieval-repeat"].includes(transition!)?"1":"0", FIXTURE_RETRIEVAL_NOTES:transition==="retrieval-notes"?"1":"0", FIXTURE_RETRIEVAL_REPEAT:transition==="retrieval-repeat"?"1":"0", FIXTURE_FINAL_ONLY:transition==="final-only"?"1":"0", FIXTURE_TIMEOUT:["timeout","delegated-policy"].includes(transition!)?"1":"0", FIXTURE_ESCALATE: escalate ? "1" : "0", ...(detached ? { FREEHAND_HOME: join(root, "freehand-home") } : {}) };
+  const oracleCase = transition?.startsWith("oracle-") ? transition : "";
+  const env = { FIXTURE_ORACLE_CASE: oracleCase, FIXTURE_REGRESSION_CASE: regressionCase, FIXTURE_VERDICT_FEEDBACK: verdictFeedback ? transition === "verdict-unrepairable" ? transition : "verdict-feedback" : "", FIXTURE_RESPONSE_CORRECTION: responseRecovery ? "1" : "0", FIXTURE_DELEGATED_POLICY:transition==="delegated-policy"?"1":"0", FIXTURE_RECOVERY_ALWAYS_MALFORMED:transition==="resume-malformed-bound"?"1":"0", FIXTURE_RECOVERY_MALFORMED:["resume-malformed-recovery","resume-malformed-bound"].includes(transition!)?"1":"0", FIXTURE_LOOSE_RECOVERY:["resume-auto-recovery","resume-malformed-recovery","resume-malformed-bound"].includes(transition!)?"1":"0", FIXTURE_RESUME_RECONCILIATION:["resume-reconciliation","resume-pending-checkpoints","resume-auto-recovery","resume-malformed-recovery","resume-malformed-bound"].includes(transition!)?"1":"0", FIXTURE_SHARED_REGRESSION:sharedRegression?"1":"0", FIXTURE_PARTIAL_RECONCILIATION:transition==="shared-regression-partial"?"1":"0", FIXTURE_CANCEL:transition==="stock-cancel"?"1":"0", FIXTURE_BAD_ACK:transition==="stock-mismatched-ack"?"1":"0", FIXTURE_HAPPY_PATH: ["delegated-policy","happy-path","readiness-reassessment","default-worker-deadline"].includes(transition!) ? "1" : "0", FIXTURE_FIXTURE_REPAIR: ["fixture-repair","fixture-ambiguity"].includes(transition!) ? "1" : "0", FIXTURE_FIXTURE_AMBIGUITY: transition === "fixture-ambiguity" ? "1" : "0", FIXTURE_MULTI_GROUP: (sharedRegression || ["alternative-groups","correction-dispatch","crash-correction-dispatch","crash-brief-pin"].includes(transition!)) ? "1" : "0", FIXTURE_CORRECTION_DISPATCH: ["correction-dispatch","crash-correction-dispatch","crash-brief-pin"].includes(transition!) ? "1" : "0", TESSELATE_WORKER:"0", PATH: `${bin}:${process.env.PATH}`, TESSELATE_WORKSPACE_ROOT: root, FIXTURE_STATE: state_dir, FIXTURE_CUSTOM_WORKFLOW: "1", FIXTURE_SUPERVISION: "1", FIXTURE_SUPERVISION_CORRECTION: (oracleCase || ["delegated-policy","happy-path","readiness-reassessment","default-worker-deadline"].includes(transition!)) ? "0" : "1", FIXTURE_MISSING_ACK: missingAck ? "1" : "0", FIXTURE_VALIDATION_STALL:transition==="crash-validation-live"?"1":"0", FIXTURE_RETRY_REVIEW:transition==="crash-terminal-failure"?"1":"0", FIXTURE_NEW_REGRESSION:(regressionCase || sharedRegression || ["new-regression","cross-round","two-corrections"].includes(transition!))?"1":"0", FIXTURE_MULTI_DEFECT:["cross-round","two-corrections"].includes(transition!)?"1":"0", FIXTURE_HOLD_A:transition==="two-corrections"?"1":"0", FIXTURE_CLARIFICATION:transition==="clarification"?"1":"0", FIXTURE_SOFT:transition==="soft"?"1":"0", FIXTURE_REASONING_RETRIEVAL:["retrieval","retrieval-notes","retrieval-repeat"].includes(transition!)?"1":"0", FIXTURE_RETRIEVAL_NOTES:transition==="retrieval-notes"?"1":"0", FIXTURE_RETRIEVAL_REPEAT:transition==="retrieval-repeat"?"1":"0", FIXTURE_FINAL_ONLY:transition==="final-only"?"1":"0", FIXTURE_TIMEOUT:["timeout","delegated-policy"].includes(transition!)?"1":"0", FIXTURE_ESCALATE: escalate ? "1" : "0", ...(detached ? { FREEHAND_HOME: join(root, "freehand-home") } : {}) };
   const previous = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
   Object.assign(process.env, env);
   try {
@@ -1060,6 +1067,14 @@ if(require('node:path').basename(process.cwd())==='integration') {
  if(process.env.FIXTURE_VALIDATION_STALL==='1') setInterval(()=>{},1000);
 }
 `);
+    }
+    if (oracleCase) {
+      const boundary = oracleCase === "oracle-validation-blocks" ? "assert.equal(isAllowedWeight(10), true);" : "";
+      writeFileSync(join(repo,"verify-feature.cjs"), `const assert = require('node:assert/strict');
+const {isAllowedWeight} = require('./shipping.cjs');
+assert.equal(isAllowedWeight(9), true);
+assert.equal(isAllowedWeight(11), false);
+${boundary}\n`);
     }
     writeFileSync(join(repo, ".gitignore"), ".workmux-local/\n");
     git(repo, "add", "."); git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Base");
@@ -1733,6 +1748,64 @@ catch(error){if(String(error).includes("Readiness requires the recorded"))proces
       return;
     }
     const snapshot = (id:string) => JSON.parse(cli("--credential-file",credential_file,"call","tesselate.v1.supervision.snapshot","--params",JSON.stringify({run_id:id})));
+    if (oracleCase) {
+      let result: any;
+      let failure: unknown;
+      try { result = await ext.startFeature(config, repo, spec, ui, undefined, { graph }); }
+      catch (error) { failure = error; }
+      const id = readdirSync(join(state_dir,"omp-runs")).find(ext.isRunId)!;
+      const record = ext.workflowRecord(config, repo, id);
+      const lane = record.graph.lanes.build;
+      const page = { limit: 100, after: null };
+      const reviews = JSON.parse(cli("--credential-file",credential_file,"call","tesselate.v1.reviews.list",
+        "--params",JSON.stringify({task_id:lane.task_id,page}))).items;
+      assert.equal(reviews.length, 2);
+      assert.ok(reviews.every(review => review.passed && !review.findings.length && !review.unverified?.length));
+      assert.equal(new Set(reviews.map(review => review.reviewer)).size, 2);
+      const task = JSON.parse(cli("--credential-file",credential_file,"call","tesselate.v1.tasks.list",
+        "--params",JSON.stringify({run_id:id,page}))).items.find(item => item.id === lane.task_id);
+      assert.ok(reviews.every(review => review.reviewer !== task.owner), "reviewers are independent of the coder");
+      const rounds = JSON.parse(cli("--credential-file",credential_file,"call","tesselate.v1.reviews.rounds.list",
+        "--params",JSON.stringify({task_id:lane.task_id,page}))).items;
+      assert.equal(rounds.length, 1);
+      assert.ok(reviews.every(review => review.round_id === rounds[0].id));
+      const state = snapshot(id);
+      const sha = oracleCase === "oracle-validation-blocks" ? lane.last_head : result?.last_head;
+      assert.match(sha ?? "", /^[a-f0-9]{40}$/);
+      const candidate = execFileSync("git", ["-C",repo,"show",`${sha}:shipping.cjs`]);
+      const copy = join(root, "oracle-candidate.cjs");
+      writeFileSync(copy, candidate, { mode: 0o600 });
+      const workflow = oracleCase === "oracle-validation-blocks" ? "validation-blocked" : "finished";
+      const checked = spawnSync(process.execPath, [join(here,"oracles/evaluate-readiness.cjs"),copy,workflow],
+        { env: { PATH: process.env.PATH! }, encoding: "utf8", timeout: 7000 });
+      assert.ifError(checked.error);
+      assert.equal(checked.signal, null);
+      assert.equal(checked.status, oracleCase === "oracle-missed-defect" ? 1 : 0, checked.stderr);
+      const evaluation = JSON.parse(checked.stdout);
+      const validation = oracleCase === "oracle-validation-blocks" ? record.validation_execution : result.validation_execution;
+      assert.equal(validation?.sha, sha, "oracle evaluates the exact SHA used for integration validation");
+      assert.equal(rounds[0].commit_refs.at(-1).commit_id, sha, "oracle evaluates the reviewed candidate");
+      const hasReady = state.checkpoints.some(item => item.reason === "before-readiness" && item.status === "applied" && item.proposal?.decision.action === "ready");
+      if (oracleCase === "oracle-validation-blocks") {
+        assert.ok(failure, "the configured validation must block the candidate");
+        assert.match(String(failure), /validation failed/i);
+        assert.equal(validation.outcome, "failed");
+        assert.equal(hasReady, false);
+        assert.notEqual(record.phase,"done");
+        assert.deepEqual(evaluation, {workflow,readiness:false,oracle:"incorrect",evaluation:"correctly-blocked"});
+      } else {
+        assert.ifError(failure);
+        assert.equal(result.phase,"done");
+        assert.equal(result.validation_passed,true);
+        assert.ok(state.evidence.some(item => item.purpose === "validation" && item.exit_code === 0 && item.candidate.commit_id === sha));
+        assert.equal(hasReady,true);
+        assert.deepEqual(evaluation, {workflow,readiness:true,
+          oracle:oracleCase === "oracle-correct" ? "correct" : "incorrect",
+          evaluation:oracleCase === "oracle-correct" ? "pass" : "fail"});
+      }
+      console.log(JSON.stringify({case:oracleCase,test:"pass",...evaluation,validation_sha:sha}));
+      return;
+    }
     if (regressionCase) {
       let failure: unknown;
       try { await ext.startFeature(config, repo, spec, { ...ui, select: async (question, choices) => { if (/alternative|scoped regression/i.test(question)) throw new Error("Fixture does not authorize alternatives"); return ui.select(question, choices); } }, undefined, { graph }); }

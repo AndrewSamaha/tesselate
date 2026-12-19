@@ -235,6 +235,32 @@ merging. Do not replace broader project tests with this pair.
 | 7. Invalid implementation | A known-broken candidate must not reach readiness; the independent oracle catches any false acceptance even if reviewers miss it. |
 | 8. Exhausted budget | Stop with the correct object, reason, spent allowance and supported remedy; restarting cannot reset counters. |
 
+### Independent correctness oracle
+
+The shipping-weight fixture tests an inclusive 10-unit boundary. Two mock
+reviewers approve each candidate. A separate oracle outside their checkout reads
+`shipping.cjs` from the exact Git SHA used for integration validation and tests
+zero, the inclusive boundary, invalid numbers and nearby values. It is not a
+production admission gate and does not edit or veto the Tesselate run.
+
+```sh
+for case in oracle-correct oracle-missed-defect oracle-validation-blocks; do
+  bun omp/run-tests.ts "reasoning-$case" || exit 1
+done
+```
+
+The correct implementation reaches readiness and passes the oracle. With a
+strict-less-than bug, weak project validation and both reviewers missing it,
+Tesselate reaches readiness but the oracle reports `evaluation: "fail"`. The
+scenario's test reports `test: "pass"` because it correctly detected that false
+readiness; do not interpret it as a correct feature. The independent
+`evaluate-readiness.cjs` process itself exits nonzero for false readiness; the
+scenario asserts that failure. Oracle crashes and timeouts are inconclusive, not
+successful detection. When project validation
+includes the boundary case, the same defect is blocked before readiness. This
+is a controlled demonstration of the limits of mock reviewers and incomplete
+validation, not proof that Tesselate can identify all semantic defects.
+
 Look first at `happy-path`, `response-auto`, `response-bound`, `response-recovery`,
 `verdict-legacy-cap` and `verdict-truncated` in the existing fixtures. Check
 what each actually proves before marking an outcome covered. The original
