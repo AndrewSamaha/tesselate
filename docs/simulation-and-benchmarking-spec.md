@@ -1,6 +1,6 @@
 # Tesselate simulation and benchmarking
 
-Status: the two-case quick check is implemented. Reports and revision
+Status: the two-case quick check and JSON Lines report are implemented. Revision
 comparisons are proposed. No new production CLI feature is required.
 
 ## Start with two tests, not a platform
@@ -69,22 +69,33 @@ not enforce a timing gate from one observation. Keep the default pair small.
 
 ### 2. Show what got cheaper
 
-**Decision:** Did a fix eliminate repeated work or just finish sooner? Add a
-small optional result object at each fixture's existing assertion point, before
-cleanup. Read the actual task, reviewer attempts, verdicts and mock call log.
-Do not parse prose or print expected counts as measurements.
+**Decision:** Did a fix eliminate repeated work or just finish sooner? The normal
+runner prints observed counts alongside elapsed time. Use `--json` to capture one
+versioned JSON Lines record per attempted case:
 
-Print one row per case and optionally save JSON lines. Record case and fixture
-revision, build and bridge identity, expected and observed workflow outcome,
-test pass/fail, elapsed milliseconds, coding attempts, full reviewer launches,
-review rounds, admitted verdicts and correction calls. Use deltas from the fault
-where setup itself required earlier rounds. Missing data is unknown, not zero.
+```sh
+node scripts/check-recovery.mjs --json > recovery.jsonl
+```
 
-Done when a saved before/after pair can be compared side by side without a
-new runner. For `response-auto`, show one provider call across restart and no
-extra coder or full review dispatch to repair the response. For the refusal,
-show no new vote for the conflicting reviewer. Preserve assertion failures in
-the report. A faster early stop is not a speedup.
+Each row records the checkout revision and content digests for the fixture,
+Rust binary and TypeScript workflow modules. It keeps test pass/fail separate
+from the expected and observed workflow outcomes. A failure still exits
+nonzero and preserves observations collected before the failure; without a
+final observation the workflow outcome is `null`. Diagnostics go to stderr.
+
+The fixture counts coder and full reviewer launches from its mock worker log,
+task attempts, review rounds and admitted verdicts from persisted state,
+correction reservations from the native ledger, and received requests from the
+loopback provider. No provider is started by `verdict-unrepairable`, so its
+provider count is `null`, while the ledger confirms zero reservations. The
+refusal reports the preserved peer verdicts and the number admitted for the
+conflicting reviewer separately.
+
+For `response-auto`, the observations distinguish the two required scoped
+reviewer launches from receipt replay. `receipt_replay_delta` subtracts counts
+observed just before replay from the final counts. One provider call total and
+zero additional coder launches, reviewer launches, or provider calls during
+replay are the evidence of bounded recovery. A faster early stop is not a speedup.
 
 ### 3. Demonstrate one real improvement across revisions
 

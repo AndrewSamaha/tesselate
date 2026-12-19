@@ -979,7 +979,44 @@ export async function runWorkflowSmoke(binary: string): Promise<void> {
   }
 }
 
-export async function runReasoningSmoke(binary: string, capacity = 2, missingAck = false, detached = false, escalate = false, transition?: "verdict-feedback" | "verdict-unrepairable" | "verdict-truncated" | "verdict-legacy-cap" | "verdict-rate-limited" | "verdict-unknown-transport" | "scoped-recheck" | "response-recovery" | "response-auto" | "response-bound" | "delegated-policy" | "phase" | "adopt" | "timeout" | "final-only" | "retrieval" | "retrieval-notes" | "retrieval-repeat" | "correction-dispatch" | "crash-correction-dispatch" | "soft" | "crash-ack" | "crash-apply" | "crash-review" | "crash-reserve" | "crash-final-ack" | "crash-disposition" | "crash-validation" | "crash-complete" | "clarification" | "adopt-decline" | "adopt-verification" | "global-stop" | "crash-reservation-commit" | "crash-terminal-projection" | "new-regression" | "cross-round" | "two-corrections" | "alternative" | "crash-validation-live" | "crash-terminal-failure" | "review-policy" | "alternative-groups" | "crash-validation-reservation" | "launcher-recovery" | "public-status" | "fixture-repair" | "fixture-ambiguity" | "happy-path" | "stock-guidance" | "stock-cancel" | "stock-squad" | "stock-mismatched-ack" | "stock-unknown" | "checkpoint-recovery" | "shared-regression" | "shared-regression-crash" | "shared-regression-partial" | "shared-regression-legacy" | "driver-repair" | "readiness-reassessment" | "default-worker-deadline" | "resume-reconciliation" | "resume-pending-checkpoints" | "resume-auto-recovery" | "resume-malformed-recovery" | "resume-malformed-bound"): Promise<void> {
+type RecoveryObservation = {
+  point: "before_scoped_review" | "before_receipt_replay" | "final";
+  workflow_state: string | null;
+  coding_attempts: number;
+  coder_launches: number;
+  full_reviewer_launches: number;
+  review_rounds: number;
+  admitted_verdicts: number;
+  correction_calls_reserved: number;
+  mock_provider_calls: number | null;
+  conflicting_reviewer_verdicts: number | null;
+};
+
+function recoveryCounts(stateDir: string, call: (op: string, params: unknown) => any, runId: string, taskId: string) {
+  const page = { limit: 100, after: null };
+  const items = (op: string, params: object) => {
+    const result = call(op, { ...params, page });
+    assert.ok(result.items.length < page.limit, `Recovery report requires an untruncated ${op} page`);
+    return result.items;
+  };
+  const task = items("tasks.list", { run_id: runId }).find(item => item.id === taskId);
+  assert.ok(task, "Recovery report requires the recorded task");
+  const verdicts = items("reviews.list", { task_id: taskId });
+  const rounds = items("reviews.rounds.list", { task_id: taskId });
+  const launchRoles = readFileSync(join(stateDir, "worker-launches.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line).role);
+  const state = call("supervision.snapshot", { run_id: runId });
+  return {
+    coding_attempts: task.attempts,
+    coder_launches: launchRoles.filter(role => role === "coder").length,
+    full_reviewer_launches: launchRoles.filter(role => role === "reviewer").length,
+    review_rounds: rounds.length,
+    admitted_verdicts: verdicts.length,
+    correction_calls_reserved: (state.review_corrections ?? []).flatMap(plan => plan.turns).length,
+    verdicts,
+  };
+}
+
+export async function runReasoningSmoke(binary: string, capacity = 2, missingAck = false, detached = false, escalate = false, transition?: "verdict-feedback" | "verdict-unrepairable" | "verdict-truncated" | "verdict-legacy-cap" | "verdict-rate-limited" | "verdict-unknown-transport" | "scoped-recheck" | "response-recovery" | "response-auto" | "response-bound" | "delegated-policy" | "phase" | "adopt" | "timeout" | "final-only" | "retrieval" | "retrieval-notes" | "retrieval-repeat" | "correction-dispatch" | "crash-correction-dispatch" | "soft" | "crash-ack" | "crash-apply" | "crash-review" | "crash-reserve" | "crash-final-ack" | "crash-disposition" | "crash-validation" | "crash-complete" | "clarification" | "adopt-decline" | "adopt-verification" | "global-stop" | "crash-reservation-commit" | "crash-terminal-projection" | "new-regression" | "cross-round" | "two-corrections" | "alternative" | "crash-validation-live" | "crash-terminal-failure" | "review-policy" | "alternative-groups" | "crash-validation-reservation" | "launcher-recovery" | "public-status" | "fixture-repair" | "fixture-ambiguity" | "happy-path" | "stock-guidance" | "stock-cancel" | "stock-squad" | "stock-mismatched-ack" | "stock-unknown" | "checkpoint-recovery" | "shared-regression" | "shared-regression-crash" | "shared-regression-partial" | "shared-regression-legacy" | "driver-repair" | "readiness-reassessment" | "default-worker-deadline" | "resume-reconciliation" | "resume-pending-checkpoints" | "resume-auto-recovery" | "resume-malformed-recovery" | "resume-malformed-bound", observeRecovery?: (observation: RecoveryObservation) => void): Promise<void> {
   binary = resolve(binary);
   const root = realpathSync(mkdtempSync(join(tmpdir(), "tesselate-reasoning-")));
   const repo = join(root, "sample"), state_dir = join(root, "state"), bin = join(root, "bin");
@@ -1083,6 +1120,16 @@ process.stdout.write(JSON.stringify({type:'result',status:'done',summary,model:'
         assert.equal(rejected.remedy, undefined);
         assert.ok(!pending.response_corrections?.preview_candidates.length);
         assert.deepEqual(pending.status.remedies, []);
+        if (observeRecovery) {
+          const { verdicts, ...counts } = recoveryCounts(state_dir, call, id, lane.task_id);
+          const conflictingVerdicts = verdicts.filter(verdict => verdict.reviewer === lane.reviewer_actor_ids[2]);
+          observeRecovery({ point: "final", workflow_state: pending.state, ...counts,
+            mock_provider_calls: null, conflicting_reviewer_verdicts: conflictingVerdicts.length });
+          assert.equal(pending.state, "stopped");
+          assert.deepEqual(verdicts, originalVerdicts, "reporting the refusal does not admit a verdict");
+          assert.equal(conflictingVerdicts.length, 0);
+          assert.equal(counts.correction_calls_reserved, 0);
+        }
         return;
       }
       assert.equal(rejected.remedy, "preview");
@@ -1240,6 +1287,17 @@ process.stdout.write(JSON.stringify({type:'result',status:'done',summary,model:'
       assert.equal(prompt.choices[0],"Re-review unchanged commits");
       assert.equal(prompt.id,ext.promptId({runId:id},prompt.kind,prompt.question,prompt.choices));
       for (const finding of ids) assert.ok(prompt.question.includes(finding));
+      const observeAutoRecovery = transition === "response-auto" ? observeRecovery : undefined;
+      const observe = (point: RecoveryObservation["point"], mock_provider_calls: number, workflow_state: string | null = null) => {
+        if (!observeAutoRecovery) return;
+        const { verdicts, ...counts } = recoveryCounts(state_dir, call, id, task_id);
+        const observation = { point, workflow_state, ...counts, mock_provider_calls, conflicting_reviewer_verdicts: null };
+        observeAutoRecovery(observation);
+        return observation;
+      };
+      const beforeScopedReview = observe("before_scoped_review", 0);
+      let beforeReplay: RecoveryObservation | undefined;
+      let after: RecoveryObservation | undefined;
       ext.setFaultInjectorForTests((point:string)=>{if(point==="after-recheck-request") throw new ext.AwaitingInput("crash after native request");});
       await assert.rejects(ext.resumeRecord(config,load(),ui),/crash after native request/);
       ext.setFaultInjectorForTests(()=>{});
@@ -1294,6 +1352,7 @@ process.stdout.write(JSON.stringify({type:'result',status:'done',summary,model:'
           process.env.TESSELATE_CORRECTION_URL=`http://127.0.0.1:${server.address().port}/v1/chat/completions`;
           ext.setFaultInjectorForTests(point=>{if(point==="after-response-correction-receipt") throw new Error("controller crash after correction receipt");});
           await assert.rejects(ext.resumeRecord(config,load(),ask), /controller crash after correction receipt/);
+          beforeReplay = observe("before_receipt_replay", calls.length);
           assert.equal(calls.length,1);
           ext.setFaultInjectorForTests(()=>{});
           if (transition === "response-bound") {
@@ -1309,6 +1368,7 @@ process.stdout.write(JSON.stringify({type:'result',status:'done',summary,model:'
             return;
           }
           done = await ext.resumeRecord(config,load(),ask);
+          if (observeAutoRecovery) after = observe("final", calls.length, (await ext.workflowStatus(config, repo, id)).state);
           assert.equal(calls.length,1,"receipt replay makes no second model call");
           assert.equal(calls[0].max_tokens,512);
           assert.equal(calls[0].n,1);
@@ -1328,6 +1388,15 @@ process.stdout.write(JSON.stringify({type:'result',status:'done',summary,model:'
           for(const [key,value] of Object.entries(savedEnv)) if(value===undefined) delete process.env[key]; else process.env[key]=value;
         }
       } else done = await ext.resumeRecord(config,load(),ask);
+      if (beforeScopedReview && beforeReplay && after) {
+        assert.equal(after.workflow_state, "finished");
+        assert.equal(after.coding_attempts, beforeScopedReview.coding_attempts);
+        assert.equal(after.coder_launches, beforeScopedReview.coder_launches);
+        assert.equal(after.full_reviewer_launches - beforeScopedReview.full_reviewer_launches, 2, "only the two scoped reviewers launch");
+        assert.equal(after.full_reviewer_launches, beforeReplay.full_reviewer_launches, "receipt replay does not relaunch a reviewer");
+        assert.equal(after.review_rounds, beforeReplay.review_rounds);
+        assert.equal(after.correction_calls_reserved, beforeReplay.correction_calls_reserved);
+      }
       assert.equal(done.phase,"done");
       assert.equal(done.validation_passed,true);
       assert.deepEqual(task().submitted_commits,before.submitted_commits);
