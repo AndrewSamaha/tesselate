@@ -1,0 +1,181 @@
+# Tesselate simulation and benchmarking
+
+Status: the two-case quick check is implemented. Reports and revision
+comparisons are proposed. No new production CLI feature is required.
+
+## Start with two tests, not a platform
+
+The first question after a coordinator edit is **did we recover the work we
+should, and refuse the work we shouldn't?** Answer it with two existing real
+coordinator fixtures. Then measure the work it took. Add a simulation feature
+only when it helps reproduce a specific incident or compare a specific change.
+
+The first release is just a convenient, isolated way to run these two tests. It does
+not need a new project, scenario language, production CLI, mock framework,
+virtual clock, benchmark database or all eight original scenarios. Each step
+below is useful even if we stop there.
+
+### Quick check available now
+
+From the Tesselate checkout, with Rust dependencies cached, Git and a Node
+version supporting type stripping (tested with Node 26.11.1):
+
+```sh
+cargo build --locked --offline
+node scripts/check-recovery.mjs
+```
+
+Use `cargo build --locked` instead if Cargo still needs to fetch dependencies.
+The runner reuses `target/debug/tesselate` without rebuilding. Rebuild after
+changing Rust. To run only one case, pass its name, for example
+`node scripts/check-recovery.mjs verdict-unrepairable`. Each case has a 90-second
+watchdog. A failed case prints its rerun command and sets a nonzero exit code.
+A pass means the case's assertions completed, not necessarily that the workflow
+reached readiness.
+
+One local
+serial run on `3332128` produced the following observations:
+
+| Fixture | What passing the test means | Wall time |
+| --- | --- | ---: |
+| `response-auto` | A missing array is normalized, the missing assessment takes one mock call, and restart reuses its receipt. The unchanged submission gets two scoped reviews and reaches validation and readiness. | 16.395 s |
+| `verdict-unrepairable` | A reviewer claims a pass with findings. Two peer rejections survive, the conflicting reply stays rejected, and status offers no unsupported repair. | 7.065 s |
+
+**23.460 seconds combined** excludes compilation and outer process startup. This
+is a feasibility check, not a performance comparison, target guarantee or
+measurement of model latency. The second test passes because the workflow stops.
+
+These [fixtures](../omp/tesselate.test.ts) use the current TypeScript workflow
+module, real Rust CLI and SQLite state, temporary Git repositories, scripted
+workers and a loopback provider where needed. They use test hooks to arrange
+failures. They do not test the installed Freehand launcher, real model behavior
+or arbitrary product correctness. Keep the separate [Freehand smoke test](../freehand/smoke.py)
+for the launcher and the [broader workflow suite](../omp/run-tests.ts) for coverage.
+
+## Small releases, each with a decision it enables
+
+### 1. Make the quick check routine
+
+**Decision:** Is this edit safe to keep working on? The repository-local
+runner reuses `runReasoningSmoke` as-is, with no production changes. It runs
+one named case or the default pair serially in isolated child processes
+because fixtures change their process environment.
+
+Done when the script reports case, outcome, elapsed time and a rerun command;
+rejects unknown or empty selections; and exits nonzero on assertion failure,
+crash or timeout. Verify a failing invocation cannot appear green. Aim for about
+30 seconds for the pair on the development machine, excluding compilation. Do
+not enforce a timing gate from one observation. Keep the default pair small.
+
+### 2. Show what got cheaper
+
+**Decision:** Did a fix eliminate repeated work or just finish sooner? Add a
+small optional result object at each fixture's existing assertion point, before
+cleanup. Read the actual task, reviewer attempts, verdicts and mock call log.
+Do not parse prose or print expected counts as measurements.
+
+Print one row per case and optionally save JSON lines. Record case and fixture
+revision, build and bridge identity, expected and observed workflow outcome,
+test pass/fail, elapsed milliseconds, coding attempts, full reviewer launches,
+review rounds, admitted verdicts and correction calls. Use deltas from the fault
+where setup itself required earlier rounds. Missing data is unknown, not zero.
+
+Done when a saved before/after pair can be compared side by side without a
+new runner. For `response-auto`, show one provider call across restart and no
+extra coder or full review dispatch to repair the response. For the refusal,
+show no new vote for the conflicting reviewer. Preserve assertion failures in
+the report. A faster early stop is not a speedup.
+
+### 3. Demonstrate one real improvement across revisions
+
+**Decision:** Would we have caught the Movers incident before deploying? Add
+`verdict-legacy-cap` as an opt-in case, not another default test. Use the
+original receipt shape (at the cap, no finish reason). Compare `e4d5185` with
+`3332128` using one fixed test harness. Start with two manual runs and a small
+diff of the saved results, not a Git checkout and build manager.
+
+The fixture currently copies workflow modules from beside the test file. For
+this comparison, point it at each build's matching `tesselate.ts`, `workflow.ts`
+and `roles.ts` as well as its binary. Swapping only Rust would mix versions.
+Keep fault inputs, assertions, resource limits and toolchain fixed. Check that
+both runs reach the same first failure. If the old protocol lacks a command,
+record the observed stop or unsupported capability, not a timing win. A harness
+error or untriggered fault is not evidence of a baseline failure.
+
+Done when the report shows where the old build stops and whether the candidate
+admits the incomplete verdict using just the authorized second call. Preserve
+all three unknowns, two peer verdicts and the first receipt. Replaying the
+second receipt must not spend a third call. This fixture ends at review
+admission, not feature readiness. Count scripted approval separately from
+automatic recovery. Add `verdict-truncated` when testing confirmed truncation.
+
+### 4. Use the next incident to drive the next change
+
+**Decision:** Can we prove a new defect, fix it and keep the proof? Start with
+the pre-fix compile failure mistaken for a behavioral regression. Use the
+existing tiny Git fixture and local validation command. Include an assertion
+failure control, a build failure and a check that passes on both revisions.
+Only the assertion failure followed by a pass demonstrates the intended change.
+Record the failing baseline before changing policy. Ship the reproduction and
+fix together or track the known failure explicitly; never weaken the assertion.
+
+Repeat this pattern for the next incident: one failing case, one focused fix,
+one before/after result. Prefer a fast unit test for a local rule and one
+integration case only when the fault spans components. Add a shared helper when
+multiple real cases need the same behavior, not before.
+
+## Rules from the first release
+
+- Mock agent decisions and provider replies, not coordinator state transitions.
+  Use real credentials scoped to the disposable run and real persisted receipts.
+  Never write a passing verdict or validation result on Tesselate's behalf.
+- Use disposable home, state and repositories. No Bitwars access, installed
+  bridge changes, production credentials, real provider calls or network beyond
+  loopback. Fail closed on missing mocks. Bound subprocess lifetimes, clean up
+  owned resources and retain only sanitized diagnostics outside the sandbox.
+- Keep worker exit, response admission, review pass and readiness distinct.
+  Lost evidence, duplicate spend, unauthorized actions and bypassed required
+  reviews or validation are failures regardless of speed. Fail unexpected stops.
+- Prefer deterministic counts and state transitions over noisy wall times.
+  Compare like outcomes only. For timing claims, repeat paired trials on the
+  same host, alternate order, record sample counts and variability, and report
+  build time separately. Do not infer model cost or production speed from mocks.
+
+## Coverage backlog, not a release gate
+
+The original eight outcomes remain useful. Adopt existing tests first. Add
+cases individually when they protect real changes. Run the affected case during
+development, the quick pair before pushing, and relevant extended cases before
+merging. Do not replace broader project tests with this pair.
+
+| Case | Required observation |
+| --- | --- |
+| 1. Successful supervised feature | Correct integrated candidate, independent passes, real validation on the delivered SHA and readiness. |
+| 2. Defect and revision | Real boundary bug, rejection, correction, fresh independent review and correct final behavior. |
+| 3. Malformed review | Recover the original response without another investigation, vote, coding attempt or review round. |
+| 4. Truncated correction | Preserve the first receipt, authorize only the remaining bounded call, keep unverified items and peer verdicts, and never turn uncertainty into a pass. |
+| 5. Coordinator crash | Interrupt after a durable receipt and restart; reconcile exactly once without a duplicate dispatch or vote. |
+| 6. Compile failure | A pre-fix check that cannot compile is inconclusive, not evidence of a behavioral regression. |
+| 7. Invalid implementation | A known-broken candidate must not reach readiness; the independent oracle catches any false acceptance even if reviewers miss it. |
+| 8. Exhausted budget | Stop with the correct object, reason, spent allowance and supported remedy; restarting cannot reset counters. |
+
+Look first at `happy-path`, `response-auto`, `response-bound`, `response-recovery`,
+`verdict-legacy-cap` and `verdict-truncated` in the existing fixtures. Check
+what each actually proves before marking an outcome covered. The original
+two-minute target is a possible budget for a future extended suite, not a
+requirement for the first release.
+
+## Expand only when the simpler approach falls short
+
+| Trigger | Next investment |
+| --- | --- |
+| A real behavior bug cannot be expressed with `feature.txt` | Add one dependency-free function with an inclusive shipping weight limit, known broken revision and independent boundary cases outside the worker checkout. Check the delivered SHA. Grow a calculator only if later cases need it. |
+| Multiple tests duplicate worker mistakes | Extract a small typed behavior or response mutation helper. Start with one omitted field or contradictory verdict. Keep expected answers out of worker inputs. No YAML parser until scenario authors need one. |
+| An incident is hard to recreate | Keep a sanitized response shape, trigger, expected receipts and forbidden actions as a named fixture. Regenerate identities and credentials. Never import a live ledger or private transcript. |
+| Fixed cases miss interactions | Add seeded combinations. Save actual fault triggers, logical actors and event order for replay; a seed alone cannot reproduce concurrency. Report divergent or unused triggers. |
+| Real waits dominate a deadline or lease test | Introduce a controllable clock only on that path. Keep a real watchdog. Separate simulated production latency from measured coordinator time. Never change the host clock. |
+| Manual comparisons become repetitive | Automate paired builds and reports, then trends and distributions. Record both successes and stops, sample sizes and unknowns. Avoid a dashboard until it answers a recurring question. |
+| Prompt changes pass mocks but fail live | Run a separate opt-in real-model evaluation on the tiny fixture. Use observed usage and latency to calibrate estimates; never make network calls part of the offline default. |
+
+Related: [response correction](response-correction-spec.md) and
+[recovery and traceability](recovery-and-traceability-spec.md).
