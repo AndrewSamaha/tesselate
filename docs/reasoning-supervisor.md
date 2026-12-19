@@ -353,6 +353,12 @@ packets mark that answer as inactive history and include the release provenance.
 A free-text retry reason alone cannot release a human pause. Pending questions
 and product decisions still require their exact answer through `feature resolve`.
 
+Detailed `feature status` includes `checkpoint_supersessions`, linking each
+superseded checkpoint to any recorded replacement. When exactly one Driver repair
+receipt names the checkpoint, its actor, reason, event, time, and human source
+are shown. Other paths and missing or ambiguous receipts report attribution as
+unavailable; a replacement link alone does not establish who acted or why.
+
 Every pending replacement assessment refreshes its packet and evidence version
 from current coordinator facts before its remaining attempt starts, including
 review reconciliation rather than readiness alone. A stale historical packet is

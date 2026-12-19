@@ -865,7 +865,7 @@ type SupervisionSnapshot = {
   recovery_previews?:RecoveryPreview[];
   review_corrections?: ReviewCorrection[];
   review_correction_preview?: CorrectionPreview;
-  driver_repairs?:Array<{event_id:string;at:string;reason:string;human_source?:string;released_holds?:string[];superseded_checkpoints:string[];replacement_checkpoints:string[]}>;
+  driver_repairs?:Array<{event_id:string;actor?:string;at:string;reason:string;human_source?:string;released_holds?:string[];superseded_checkpoints:string[];replacement_checkpoints:string[]}>;
   authorization_grants?: Array<{id:string;human_source:string;reason:string;scope:{actions:string[];review_seconds_max?:number;run_extension_hours_max?:number;review_quorum_min?:number};issued_at:string;expires_at:string;one_shot:boolean;consumed_at?:string|null;revoked_at?:string|null;actor:string}>;
   review_quorum?: number;
   attempts_per_label?: number;
@@ -4724,6 +4724,19 @@ async function pendingPrompt(config: Config, record: RunRecord, limits?: Limits)
   return { ...pending, id: promptId({ runId: record.run_id }, pending.kind, pending.question, pending.choices) };
 }
 
+export function checkpointSupersessions(state: Pick<SupervisionSnapshot, "checkpoints" | "driver_repairs">) {
+  return state.checkpoints.filter(checkpoint => checkpoint.status === "superseded").map(checkpoint => {
+    const receipts = (state.driver_repairs ?? []).filter(receipt => receipt.superseded_checkpoints.includes(checkpoint.id));
+    const receipt = receipts.length === 1 ? receipts[0] : undefined;
+    return {
+      checkpoint_id: checkpoint.id,
+      replacement_checkpoint_ids: state.checkpoints.filter(candidate => candidate.supersedes === checkpoint.id).map(candidate => candidate.id),
+      attribution: receipt ? { source: "driver_repair" as const, event_id: receipt.event_id, actor: receipt.actor ?? null,
+        at: receipt.at, reason: receipt.reason, human_source: receipt.human_source ?? null } : { source: "unavailable" as const },
+    };
+  });
+}
+
 export async function workflowStatus(config: Config, repo: string, id?: string) {
   const root = join(config.state_dir, "omp-runs");
   const entries = existsSync(root) ? readdirSync(root) : [];
@@ -4853,7 +4866,7 @@ export async function workflowStatus(config: Config, repo: string, id?: string) 
       ? await findingVerification(config, record).catch(error => ({ status: "unavailable", reason: cleanError(error) })) : undefined;
     const answerStatus = prompt && status && { ...status, remedies: ["resume"], blocked: {
       condition: "a person must decide", object: prompt.id, remedy: "Show waiting.question and choices, then resume with answers keyed by waiting.id" } };
-    return { ...runs[0], ...(verification ? { finding_verification: verification } : {}), ...(correctionStatus ? {status: correctionStatus, attention: attentionSignal({run_id:id, updated:runs[0].updated, ...correctionStatus})} : {}), ...(feedback.length ? {submission_feedback: feedback} : {}), ...(summary.length || eligible.length ? { response_corrections: { plans: summary, preview_candidates: eligible, retry_candidates: retryCandidates, metrics: correctionMetrics(summary) } } : {}), ...(prompt && answerStatus ? { waiting: prompt, status: answerStatus,
+    return { ...runs[0], ...(state ? { checkpoint_supersessions: checkpointSupersessions(state) } : {}), ...(verification ? { finding_verification: verification } : {}), ...(correctionStatus ? {status: correctionStatus, attention: attentionSignal({run_id:id, updated:runs[0].updated, ...correctionStatus})} : {}), ...(feedback.length ? {submission_feedback: feedback} : {}), ...(summary.length || eligible.length ? { response_corrections: { plans: summary, preview_candidates: eligible, retry_candidates: retryCandidates, metrics: correctionMetrics(summary) } } : {}), ...(prompt && answerStatus ? { waiting: prompt, status: answerStatus,
       attention: attentionSignal({run_id:id, updated:runs[0].updated, ...answerStatus}) } : {}), spec: record.spec, graph: record.graph?.graph, results: record.graph?.results,
       output_set: record.graph?.graph.output !== undefined,
       ...(record.graph && !record.graph.graph.output && record.graph.waiting?.kind === "batch"

@@ -1752,6 +1752,15 @@ catch(error){if(String(error).includes("Readiness requires the recorded"))proces
       assert.ok(replacement.packet.reviews.every(r=>r.id && r.round_id && r.candidate.commit_id===done.last_head));
       const old=after.checkpoints.find(c=>c.id===stopped.id);
       assert.deepEqual(old,{...stopped,status:"superseded"},"preserve the original decision, packet, error, clock and spent attempt");
+      const detail=await ext.workflowStatus(config,repo,id);
+      for(const checkpoint of [stopped,failed]) {
+        const entry=detail.checkpoint_supersessions.find(c=>c.checkpoint_id===checkpoint.id);
+        assert.equal(entry.attribution.source,"driver_repair");
+        assert.equal(entry.attribution.event_id,repaired.receipt.event_id);
+        assert.equal(entry.attribution.actor,repaired.receipt.actor);
+        assert.equal(entry.attribution.reason,repaired.receipt.reason);
+      }
+      assert.deepEqual(detail.checkpoint_supersessions.find(c=>c.checkpoint_id===stopped.id).replacement_checkpoint_ids,[replacement.id]);
       const later=readFileSync(join(state_dir,"worker-launches.jsonl"),"utf8").trim().split("\n").map(JSON.parse);
       for(const role of ["coder","reviewer"]) assert.equal(later.filter(w=>w.role===role).length,launches.filter(w=>w.role===role).length,`no repeated ${role} work`);
       await ext.resumeRecord(config,done,ui);
