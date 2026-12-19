@@ -96,6 +96,28 @@ it is refused. After the launch is committed, a missing receipt is ambiguous
 and does not authorize a replacement. Older reservations without this marker
 keep the existing recovery rules.
 
+## Finding Verification Basis
+
+For a completed supervised run, detailed `feature status` derives
+`finding_verification` from the recorded disposition events, current submitted
+commits, review rounds and reviewer submissions of tasks contributing to the
+delivered commit. Each finding keeps its disposition, reason and recording actor.
+It is `independently_reviewed` only when the required number of distinct
+non-author reviewers explicitly assessed that finding in passing reviews on the
+exact current commit, after the disposition was recorded. Accepted exceptions
+remain accepted. A missing or ambiguous disposition, incomplete or older review,
+missing event, or insufficient reviewer count is `not_independently_verified`;
+that does not imply that someone inspected it or that it is wrong.
+
+New completion summaries give counts; detailed status gives the individual
+findings and event and round references. If the evidence cannot be read, status
+and the summary say it is unavailable rather than inventing a basis. The report
+is limited to 100 tasks, 1,000 findings, and 10 pages of 100 records per queried
+history; if a limit is reached, inspect the original evidence instead. Older completion
+summaries may not have a captured report; detailed status derives it
+from the retained history. This is a reporting view, not a new completion gate,
+and it does not alter findings, dispositions or review verdicts.
+
 ## Correction Briefs At Dispatch
 
 For supervised coding, the current dispatch checkpoint and applicable applied

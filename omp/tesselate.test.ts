@@ -1495,6 +1495,17 @@ process.stdout.write(JSON.stringify({type:'result',status:'done',summary,model:'
         if (!responseRecovery) assert.ok(ready.packet.artifact_manifest.some(a=>a.id===item.full_artifact_id));
       }
       for (const review of fresh) assert.deepEqual(review.resolved_findings.map(a=>a.finding_id).sort(),ids.sort());
+      if (transition === "response-auto") {
+        const status = await ext.workflowStatus(config, repo, id);
+        assert.equal(status.finding_verification?.status, "available", status.finding_verification?.reason);
+        assert.equal(status.finding_verification.delivered_commit, done.last_head);
+        const checked = status.finding_verification.findings.filter(finding => ids.includes(finding.finding_id));
+        assert.equal(checked.length, ids.length);
+        assert.ok(checked.every(finding => finding.basis === "independently_reviewed" && finding.reviewer_count === 2));
+        assert.deepEqual(checked.map(finding => finding.disposition).sort(), ["accepted", "fixed"]);
+        const completion = JSON.parse(readFileSync(join(state_dir, "omp-runs", id, "completion.json"), "utf8"));
+        assert.match(completion.summary, /finding dispositions: 2 independently reviewed, 0 not independently verified/);
+      }
       return;
     }
     if (["resume-reconciliation","resume-pending-checkpoints","resume-auto-recovery","resume-malformed-recovery","resume-malformed-bound"].includes(transition!)) {
