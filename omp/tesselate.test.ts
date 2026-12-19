@@ -1030,7 +1030,7 @@ function recoveryCounts(stateDir: string, call: (op: string, params: unknown) =>
   };
 }
 
-export async function runReasoningSmoke(binary: string, capacity = 2, missingAck = false, detached = false, escalate = false, transition?: "probe-assertion" | "probe-build-failure" | "probe-always-passes" | "verdict-feedback" | "verdict-unrepairable" | "verdict-truncated" | "verdict-legacy-cap" | "verdict-rate-limited" | "verdict-unknown-transport" | "scoped-recheck" | "response-recovery" | "response-auto" | "response-bound" | "delegated-policy" | "phase" | "adopt" | "timeout" | "final-only" | "retrieval" | "retrieval-notes" | "retrieval-repeat" | "correction-dispatch" | "crash-correction-dispatch" | "crash-brief-pin" | "soft" | "crash-ack" | "crash-apply" | "crash-review" | "crash-reserve" | "crash-final-ack" | "crash-disposition" | "crash-validation" | "crash-complete" | "clarification" | "adopt-decline" | "adopt-verification" | "global-stop" | "crash-reservation-commit" | "crash-terminal-projection" | "new-regression" | "cross-round" | "two-corrections" | "alternative" | "crash-validation-live" | "crash-terminal-failure" | "review-policy" | "alternative-groups" | "crash-validation-reservation" | "launcher-recovery" | "public-status" | "fixture-repair" | "fixture-ambiguity" | "happy-path" | "stock-guidance" | "stock-cancel" | "stock-squad" | "stock-mismatched-ack" | "stock-unknown" | "checkpoint-recovery" | "shared-regression" | "shared-regression-crash" | "shared-regression-partial" | "shared-regression-legacy" | "driver-repair" | "readiness-reassessment" | "default-worker-deadline" | "resume-reconciliation" | "resume-pending-checkpoints" | "resume-auto-recovery" | "resume-malformed-recovery" | "resume-malformed-bound", observeRecovery?: (observation: RecoveryObservation) => void, comparison?: { modulesDir: string; expect: "stopped" | "admitted" }): Promise<void> {
+export async function runReasoningSmoke(binary: string, capacity = 2, missingAck = false, detached = false, escalate = false, transition?: "probe-assertion" | "probe-build-failure" | "probe-always-passes" | "verdict-feedback" | "verdict-unrepairable" | "verdict-truncated" | "verdict-legacy-cap" | "verdict-rate-limited" | "verdict-unknown-transport" | "scoped-recheck" | "response-recovery" | "response-auto" | "response-bound" | "delegated-policy" | "phase" | "adopt" | "timeout" | "final-only" | "retrieval" | "retrieval-notes" | "retrieval-repeat" | "correction-dispatch" | "crash-correction-dispatch" | "crash-brief-pin" | "soft" | "crash-ack" | "crash-apply" | "crash-review" | "crash-reserve" | "crash-final-ack" | "crash-disposition" | "crash-validation" | "crash-complete" | "clarification" | "adopt-decline" | "adopt-verification" | "global-stop" | "crash-reservation-commit" | "crash-launch-commit" | "crash-terminal-projection" | "new-regression" | "cross-round" | "two-corrections" | "alternative" | "crash-validation-live" | "crash-terminal-failure" | "review-policy" | "alternative-groups" | "crash-validation-reservation" | "launcher-recovery" | "public-status" | "fixture-repair" | "fixture-ambiguity" | "happy-path" | "stock-guidance" | "stock-cancel" | "stock-squad" | "stock-mismatched-ack" | "stock-unknown" | "checkpoint-recovery" | "shared-regression" | "shared-regression-crash" | "shared-regression-partial" | "shared-regression-legacy" | "driver-repair" | "readiness-reassessment" | "default-worker-deadline" | "resume-reconciliation" | "resume-pending-checkpoints" | "resume-auto-recovery" | "resume-malformed-recovery" | "resume-malformed-bound", observeRecovery?: (observation: RecoveryObservation) => void, comparison?: { modulesDir: string; expect: "stopped" | "admitted" }): Promise<void> {
   binary = resolve(binary);
   const root = realpathSync(mkdtempSync(join(tmpdir(), "tesselate-reasoning-")));
   const repo = join(root, "sample"), state_dir = join(root, "state"), bin = join(root, "bin");
@@ -1929,7 +1929,7 @@ await ext.startFeature(config,repo,spec,ui,undefined,{graph});`);
       return;
     }
     if(transition?.startsWith("crash-") || transition==="global-stop" || transition==="stock-unknown") {
-      const point={"crash-correction-dispatch":"after-finding-disposition","crash-brief-pin":"after-correction-brief-pin","crash-validation-reservation":"after-validation-reservation:validation","crash-validation-live":"during-validation:validation","crash-terminal-failure":"after-terminal-projection:reviewer","global-stop":"after-attempt-reservation:coder","crash-reservation-commit":"after-reservation-commit:coder","crash-terminal-projection":"after-terminal-projection:coder","crash-ack":"after-terminal-receipt:coder","crash-review":"after-review-submission","crash-reserve":"after-attempt-reservation:coder","crash-final-ack":"after-acknowledgment:coder","crash-disposition":"after-finding-disposition","crash-validation":"after-validation-evidence","crash-complete":"after-run-completion"}[transition] ?? (transition==="stock-unknown"?"after-terminal-receipt:coder":"after-decision-apply");
+      const point={"crash-correction-dispatch":"after-finding-disposition","crash-brief-pin":"after-correction-brief-pin","crash-validation-reservation":"after-validation-reservation:validation","crash-validation-live":"during-validation:validation","crash-terminal-failure":"after-terminal-projection:reviewer","global-stop":"after-attempt-reservation:coder","crash-reservation-commit":"after-reservation-commit:coder","crash-launch-commit":"after-attempt-launch-commit:coder","crash-terminal-projection":"after-terminal-projection:coder","crash-ack":"after-terminal-receipt:coder","crash-review":"after-review-submission","crash-reserve":"after-attempt-reservation:coder","crash-final-ack":"after-acknowledgment:coder","crash-disposition":"after-finding-disposition","crash-validation":"after-validation-evidence","crash-complete":"after-run-completion"}[transition] ?? (transition==="stock-unknown"?"after-terminal-receipt:coder":"after-decision-apply");
       const options=join(root,"crash-options.json"),script=join(root,"controller.ts");
       writeFileSync(options,JSON.stringify({config,repo,spec,graph}),{mode:0o600});
       writeFileSync(script,`import {readFileSync,readdirSync} from "node:fs";import {join} from "node:path";
@@ -1941,6 +1941,42 @@ process.exit(93)}});await ext.startFeature(config,repo,spec,ui,undefined,{graph}
 else{const id=readdirSync(join(config.state_dir,"omp-runs")).find(ext.isRunId);await ext.resumeFeature(config,repo,ui,id);}
 `);
       assert.throws(()=>execFileSync("bun",[script,"start"],{env:process.env}),error=>error.status===93);
+      if (["crash-reserve", "crash-reservation-commit"].includes(transition)) {
+        const id = readdirSync(join(state_dir, "omp-runs")).find(ext.isRunId)!;
+        const before = snapshot(id).attempts.find(a => a.role === "coder");
+        assert.equal(before.outcome, "reserved");
+        assert.equal(before.launch_fenced, true);
+        const readLaunches = () => readFileSync(join(state_dir, "worker-launches.jsonl"), "utf8");
+        const launches = readLaunches();
+        assert.ok(!launches.trim().split("\n").map(line => JSON.parse(line)).some(item => item.role === "coder"));
+        execFileSync("bun", [script, "resume"], { env: process.env });
+        const attempts = snapshot(id).attempts;
+        const closed = attempts.find(a => a.id === before.id);
+        assert.equal(closed.outcome, "failed");
+        assert.equal(closed.deadline_at, before.deadline_at);
+        assert.match(closed.receipt, /no process was launched/);
+        assert.equal(attempts.filter(a => a.label === before.label && a.outcome === "succeeded").length, 1);
+        const final = readLaunches();
+        assert.equal(final.trim().split("\n").map(line => JSON.parse(line)).filter(item => item.role === "coder").length, 2,
+          "one replacement and one normal correction, not duplicate dispatch");
+        assert.equal(ext.workflowRecord(config, repo, id).phase, "done");
+        execFileSync("bun", [script, "resume"], { env: process.env });
+        assert.equal(readLaunches(), final);
+        return;
+      }
+      if (transition === "crash-launch-commit") {
+        const id = readdirSync(join(state_dir, "omp-runs")).find(ext.isRunId)!;
+        const before = snapshot(id).attempts.find(a => a.role === "coder");
+        assert.equal(before.outcome, "running");
+        assert.equal(before.launch_fenced, true);
+        const readLaunches = () => readFileSync(join(state_dir, "worker-launches.jsonl"), "utf8");
+        const launches = readLaunches();
+        assert.ok(!launches.trim().split("\n").map(line => JSON.parse(line)).some(item => item.role === "coder"));
+        assert.throws(() => execFileSync("bun", [script, "resume"], { env: process.env, stdio: "pipe" }), /inside its deadline and has no receipt/);
+        assert.deepEqual(snapshot(id).attempts.find(a => a.id === before.id), before);
+        assert.equal(readLaunches(), launches);
+        return;
+      }
       if (transition === "stock-unknown") {
         const id=readdirSync(join(state_dir,"omp-runs")).find(ext.isRunId)!;
         const current=ext.workflowRecord(config,repo,id);

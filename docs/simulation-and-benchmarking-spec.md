@@ -181,6 +181,12 @@ digest must match the one brief the coder receives, even when `record.json`
 contains stale handoff text. Run it with `bun omp/run-tests.ts
 reasoning-crash-brief-pin`.
 
+Three reservation fixtures now cover controller exit before saving the launch
+projection, just after saving the reservation, and just after committing launch
+permission. The first two recover the assignment without duplicate work; the
+third stays blocked without a receipt. Run `reasoning-crash-reservation-commit`,
+`reasoning-crash-reserve`, and `reasoning-crash-launch-commit` with the same runner.
+
 Repeat this pattern for the next incident: one failing case, one focused fix,
 one before/after result. Prefer a fast unit test for a local rule and one
 integration case only when the fault spans components. Add a shared helper when

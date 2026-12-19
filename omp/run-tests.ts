@@ -57,6 +57,7 @@ const cases: Array<[string, () => Promise<void>]> = [
   ["reasoning-two-corrections", () => runReasoningSmoke(binary,2,false,false,false,"two-corrections")],
   ["reasoning-adopt-verification", () => runReasoningSmoke(binary,2,false,false,false,"adopt-verification")],
   ["reasoning-global-stop", () => runReasoningSmoke(binary,2,false,false,false,"global-stop")],
+  ["reasoning-crash-launch-commit", () => runReasoningSmoke(binary,2,false,false,false,"crash-launch-commit")],
   ["reasoning-crash-reservation-commit", () => runReasoningSmoke(binary,1,false,false,false,"crash-reservation-commit")],
   ["reasoning-crash-terminal-projection", () => runReasoningSmoke(binary,2,false,false,false,"crash-terminal-projection")],
   ["reasoning-adopt-decline", () => runReasoningSmoke(binary,2,false,false,false,"adopt-decline")],

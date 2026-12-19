@@ -86,8 +86,15 @@ If the controller exits after saving a successful coder or reviewer result but
 before admitting it to the execution ledger, resume verifies the same attempt's
 terminal receipt, output digest, prompt delivery and acknowledgment before
 admitting it. This does not launch a replacement or admit a new review verdict.
-A missing or changed receipt does not count. A bare reservation without proof
-of a launch or a terminal result remains a separate recovery case.
+A missing or changed receipt does not count.
+
+New supervised worker reservations record that a separate coordinator command
+must commit the launch before the bridge starts a process. Resume may close a
+reservation before that step and continue the assignment within its existing
+budget. The closed attempt remains in history, and a delayed launch request for
+it is refused. After the launch is committed, a missing receipt is ambiguous
+and does not authorize a replacement. Older reservations without this marker
+keep the existing recovery rules.
 
 ## Correction Briefs At Dispatch
 

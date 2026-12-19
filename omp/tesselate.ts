@@ -20,7 +20,7 @@ export type Spec = { goal: string; acceptance_criteria: string; constraints: str
   accept_provisioning?: boolean; publish_branch?: string; independent_work?:boolean; predecessor_run_id?:string; supervision?: { enabled: true; phase?: "planning" | "implementation"; max_checkpoint_seconds?: number; max_review_seconds?: number; max_worker_seconds?: number; review_soft_seconds?:number; retrieval_limits?:{max_count:number;max_bytes:number;max_seconds:number} } };
 type Workflow = { candidates: 1 | 2; reviewers_per_candidate: number; comparison_reviewers?: 1; winner_approval?: "human" };
 type AttemptResult = { outcome: "interrupted" | "timed_out" | "unknown" | "succeeded" | "invalid_output" | "exit_failure" | "launch_failure" | "no_final_result"; exit_code?: number; failure_code?: "usage_limit_reached" };
-type AttemptSettlement = { label: string; outcome: string; receipt?: string | null };
+type AttemptSettlement = { id: string; label: string; outcome: string; receipt?: string | null };
 type WorkerAttempt = { review_diagnostic?: string; prompt_hash?: string; retry_authorized?: boolean; prompt_path?: string; id: string; model?: string; result?: AttemptResult; manifest_hash?: string; acknowledged?: boolean; finished_at?:string; deadline_at?: string; receipt?: string; transport_receipt?:RunnerReceipt };
 type Worker = { capacity_wait_ms?: number; role: "planner" | "UX designer" | "plan selector" | "design reconciler" | "coder" | "reviewer" | "comparison reviewer" | "advisory" | "decision" | "supervisor"; job_role?: string; cwd: string; credential_file?: string; log: string; session_dir: string; pid?: number; finished?: boolean; assignment?: string; started_at?: string; session_id?: string; attempt?: WorkerAttempt };
 type Heartbeat = { version: 1; run_id: string; agent: string; role: string; assignment: string; status: string; state: "working" | "waiting" | "finished" | "failed" | "stopped"; pid?: number; started_at: string; updated_at: string; working: boolean; error?: string };
@@ -881,7 +881,7 @@ type SupervisionSnapshot = {
   milestones?:Array<{id:string;sequence:number;kind:string;at:string}>;
   resolutions?:Array<{action_id:string;finding_ids?:string[]}>;
   previews?: Array<{ id: string; hash: string; evidence_version:string; adoption?:boolean; applied_revision?: number; answer?: { approve: boolean }; specification: SupervisionSnapshot["revisions"][number]["content"]; context: unknown; retained: unknown }> ;
-  attempts?: Array<{id: string; label: string; started_at: string; deadline_at: string; outcome: string; recovery?:Worker}>;
+  attempts?: Array<{id: string; label: string; started_at: string; deadline_at: string; outcome: string; receipt?: string | null; recovery?:Worker}>;
   actions?: Array<{id:string;checkpoint_id:string; candidate?:{repository_id:string;commit_id:string}; task_id?: string; spec_revision: number; decision: SupervisorProposal}>;
   deliveries: Array<{ prompt?: {hash:string;launch_log_hash?:string}; startup_acknowledged: boolean; attempt_id: string; manifest_hash: string; instruction_ids: string[]; acknowledged: boolean; blocked: boolean }>;
 };
@@ -1657,17 +1657,20 @@ async function recordAttemptResult(config: Config, record: RunRecord, label: str
 // An open ledger entry is settled from its own evidence: a terminal receipt, or
 // the fact that no process was launched. The coordinator decides; the caller only
 // names the attempt.
+function isPrelaunchSettlement(attempt: AttemptSettlement): boolean {
+  return attempt.outcome === "failed" && Boolean(attempt.receipt?.startsWith("reconciled: no process was launched;"));
+}
 async function reconcileOpenAttempts(config: Config, record: RunRecord): Promise<AttemptSettlement[]> {
   if (!record.spec.supervision?.enabled) return [];
   const snapshot = await supervisionSnapshot(config, record);
   const open = (snapshot?.attempts ?? []).filter(a => ["reserved", "running", "unknown"].includes(a.outcome));
   const blocked: string[] = [];
-  const settled: AttemptSettlement[] = [];
+  const settled: AttemptSettlement[] = (snapshot?.attempts ?? []).filter(isPrelaunchSettlement);
   for (const attempt of open) {
     try {
       const state = await supervisionCommand(config, record, { kind: "reconcile_attempt", attempt_id: attempt.id }, `reconcile:${attempt.id}`);
       const recorded = state.attempts.find(a => a.id === attempt.id);
-      if (recorded) settled.push({ label: attempt.label, outcome: recorded.outcome, receipt: recorded.receipt });
+      if (recorded) settled.push({ id: recorded.id, label: attempt.label, outcome: recorded.outcome, receipt: recorded.receipt });
     }
     catch (error) { blocked.push(`${attempt.label} (${attempt.role}): ${cleanError(error)}`); }
   }
@@ -1756,7 +1759,7 @@ async function launchWorker(record: RunRecord, config: Config, label: string, ro
     if (settings) {
       try {
         await supervisionCommand(config, record, {kind:"reserve_attempt", attempt:{id:worker.attempt!.id, label, role, started_at:worker.started_at,
-          deadline_at:worker.attempt!.deadline_at, task_id:(role==="coder" || role==="reviewer")?(record.graph?.lanes[laneForWorker(record,label)] ?? record.comparison?.lanes.find(l=>l.task_id===laneForWorker(record,label)) ?? record).task_id:null, recovery:worker, outcome:"reserved", receipt:null}}, `reserve:${worker.attempt!.id}`);
+          deadline_at:worker.attempt!.deadline_at, launch_fenced:true, task_id:(role==="coder" || role==="reviewer")?(record.graph?.lanes[laneForWorker(record,label)] ?? record.comparison?.lanes.find(l=>l.task_id===laneForWorker(record,label)) ?? record).task_id:null, recovery:worker, outcome:"reserved", receipt:null}}, `reserve:${worker.attempt!.id}`);
       } catch (error) {
         // A rejected reservation never owned a process, so the record must not keep a
         // pending attempt: it would block every later repair as an ambiguous worker.
@@ -1807,6 +1810,7 @@ async function launchWorker(record: RunRecord, config: Config, label: string, ro
     if (!freehand) args.push(prompt);
     const fd = openSync(worker.log, "wx", 0o600);
     let stderr = fd;
+    let launchCommitted = !record.spec.supervision?.enabled;
     try {
       if (freehand) stderr = openSync(`${worker.log}.stderr`, "wx", 0o600);
       const runnerPath = join(config.state_dir, "omp-runs", record.run_id, `runner-${worker.attempt.id}.cjs`);
@@ -1818,6 +1822,11 @@ async function launchWorker(record: RunRecord, config: Config, label: string, ro
         prompt_hash:worker.attempt.prompt_hash,id:worker.attempt.id,manifest:worker.attempt.manifest_hash,
         deadline:worker.attempt.deadline_at,receipt,log:worker.log}), {mode:0o600, flag:"wx"});
       save(record, config);
+      if (record.spec.supervision?.enabled) {
+        await supervisionCommand(config, record, { kind: "begin_attempt_launch", attempt_id: id }, `launch-fence:${id}:${randomUUID()}`);
+        launchCommitted = true;
+      }
+      faultInjector?.(`after-attempt-launch-commit:${role}`);
       const child = spawn(process.execPath, [runnerPath, requestPath], {cwd, env:ensureWorkerEnv(), detached:true, stdio:["ignore",fd,stderr]});
       const { promise, resolve } = Promise.withResolvers<WorkerExit>();
       child.once("error", error => resolve({ error }));
@@ -1829,7 +1838,7 @@ async function launchWorker(record: RunRecord, config: Config, label: string, ro
       liveWorkers.set(child.pid, promise);
       worker.pid = child.pid;
     } catch (error) {
-      await finishAttempt(config, record, label, worker, { outcome: "launch_failure" });
+      if (launchCommitted) await finishAttempt(config, record, label, worker, { outcome: "launch_failure" });
       throw error;
     } finally {
       if (stderr !== fd) closeSync(stderr);
@@ -4230,10 +4239,10 @@ export async function resumeRecord(config: Config, record: RunRecord, ui: UIOps,
   // A reservation that never launched failed without producing work or a claim.
   // Reconciliation just closed it from evidence, so it is not a reason to ask a
   // person for a retry decision; the same assignment can start again.
-  const prelaunch = settled.filter(a => a.outcome === "failed" && a.receipt?.includes("no process was launched"));
-  if (prelaunch.length && record.error) {
-    delete record.workers[prelaunch[0].label];
-    record.error = undefined;
+  const prelaunch = settled.filter(isPrelaunchSettlement);
+  const removed = prelaunch.filter(a => record.workers[a.label]?.attempt?.id === a.id);
+  if (removed.length) {
+    for (const attempt of removed) delete record.workers[attempt.label];
     save(record, config);
   }
   const failedValidation = [record, ...Object.values(record.graph?.lanes ?? {}), ...(record.comparison?.lanes ?? [])]

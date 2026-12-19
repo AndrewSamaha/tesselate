@@ -498,6 +498,9 @@ pub enum Command {
     ReserveAttempt {
         attempt: ExecutionAttempt,
     },
+    BeginAttemptLaunch {
+        attempt_id: Uuid,
+    },
     FinishAttempt {
         attempt_id: Uuid,
         outcome: AttemptOutcome,
@@ -1281,6 +1284,7 @@ pub fn execute(
         | Command::ResolvePreview { .. }
         | Command::ApplyPreview { .. }
         | Command::ReserveAttempt { .. }
+        | Command::BeginAttemptLaunch { .. }
         | Command::FinishAttempt { .. }
         | Command::ReconcileAttempt { .. }
         | Command::Startup { .. }
@@ -2058,6 +2062,7 @@ pub fn execute(
         Command::CarryForward { .. } => Some("instruction-carried-forward"),
         Command::Queue { .. } => Some("instruction-queued"),
         Command::Evidence { .. } => Some("check-recorded"),
+        Command::BeginAttemptLaunch { .. } => Some("attempt-launch-committed"),
         Command::FinishAttempt { .. } => Some("attempt-finished"),
         Command::ReconcileAttempt { .. } => Some("attempt-reconciled"),
         Command::Propose { proposal } if matches!(proposal.decision, Action::Escalate { .. }) => {
