@@ -112,6 +112,22 @@ Do not append text to a cached `record.json` brief or edit the controller
 projection. An edited cache is not an approval and may be discarded. Use the
 recorded approval and amendment flows for changes to the approved work.
 
+## Installing A Local Bridge
+
+The installers embed their bridge assets at compile time. For the binary in the
+checkout's default `target/debug` or `target/release`, installation compares the
+embedded files against that checkout before modifying the installed bridge or
+skill. A mismatch names the asset and refuses installation; touch that asset and
+run `cargo build` (or `cargo build --release`) before retrying. This catches an
+asset edit whose preserved timestamp prevented Cargo from rebuilding.
+
+A copied or packaged binary, a custom target directory, or a checkout no longer
+present at its original build path is not treated as a local checkout build. Its
+embedded assets remain self-contained and are not compared to arbitrary sources.
+For a custom target directory, rebuild and verify the installed assets explicitly.
+The offline reproduction uses disposable state and builds a fresh binary:
+`python3 scripts/test-stale-install.py`.
+
 ## Advisory Handoff And Bounded Retrieval
 
 Checkpoint packets include the scoped prerequisite summaries as worker evidence,

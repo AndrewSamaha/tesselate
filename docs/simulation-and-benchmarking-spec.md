@@ -187,6 +187,14 @@ permission. The first two recover the assignment without duplicate work; the
 third stays blocked without a receipt. Run `reasoning-crash-reservation-commit`,
 `reasoning-crash-reserve`, and `reasoning-crash-launch-commit` with the same runner.
 
+The stale-installer reproduction builds in a disposable checkout, edits an
+embedded TypeScript asset while preserving its timestamp, and rebuilds. The old
+installer would install the earlier bytes. The fixed local installer refuses the
+mismatch without overwriting either existing harness installation; after a touch
+and rebuild, both install the current bytes. Run `python3
+scripts/test-stale-install.py` with cached Cargo dependencies. This is an offline
+integration check, separate from the fast default pair.
+
 Repeat this pattern for the next incident: one failing case, one focused fix,
 one before/after result. Prefer a fast unit test for a local rule and one
 integration case only when the fault spans components. Add a shared helper when

@@ -80,6 +80,13 @@ pub(in crate::cli) fn install(
     state: &Path,
     credential: Option<&Path>,
 ) -> Result<Value, CliError> {
+    check_checkout_assets(&env::current_exe()?, Path::new(env!("CARGO_MANIFEST_DIR")), &[
+        ("omp/tesselate.ts", EXTENSION),
+        ("omp/workflow.ts", WORKFLOW_MODULE),
+        ("omp/roles.ts", ROLES_MODULE),
+        ("freehand/bridge.ts", BRIDGE),
+        ("freehand/SKILL.md", FREEHAND_SKILL),
+    ])?;
     let user = freehand_home()?;
     let paths = paths(state, &user);
     let manifest_path = state.join(FREEHAND_MANIFEST);

@@ -67,6 +67,30 @@ struct IntegrationFiles {
     copy: Vec<String>,
 }
 
+fn check_checkout_assets(executable: &Path, source: &Path, assets: &[(&str, &str)]) -> Result<(), CliError> {
+    let executable = fs::canonicalize(executable)?;
+    let is_local_build = ["debug", "release"].iter().any(|profile| {
+        fs::canonicalize(source.join("target").join(profile).join("tesselate"))
+            .is_ok_and(|candidate| candidate == executable)
+    });
+    if !is_local_build || !source.join("Cargo.toml").is_file() {
+        return Ok(());
+    }
+    for (relative, embedded) in assets {
+        let path = source.join(relative);
+        let current = fs::read(&path).map_err(|error| CoreError::Invalid(format!(
+            "cannot verify embedded installer asset {}: {error}", path.display()
+        )))?;
+        if current != embedded.as_bytes() {
+            return Err(CoreError::Invalid(format!(
+                "installer asset {relative} differs from the local source checkout {}; the binary is stale. Touch the changed asset and rebuild with cargo build before installing.",
+                source.display()
+            )).into());
+        }
+    }
+    Ok(())
+}
+
 fn home() -> Result<PathBuf, CliError> {
     let home = env::var_os("HOME").ok_or_else(|| CoreError::Invalid("HOME is required for OMP integration".into()))?;
     Ok(fs::canonicalize(home)?)
@@ -304,6 +328,12 @@ fn select_driver_credential(app: &Application, state: &Path, supervisor: &Path, 
 }
 
 pub(super) fn install(app: &Application, state: &Path, credential: Option<&Path>) -> Result<Value, CliError> {
+    check_checkout_assets(&env::current_exe()?, Path::new(env!("CARGO_MANIFEST_DIR")), &[
+        ("omp/tesselate.ts", EXTENSION),
+        ("omp/workflow.ts", WORKFLOW_MODULE),
+        ("omp/roles.ts", ROLES_MODULE),
+        ("omp/skills/tesselate-feature/SKILL.md", SKILL),
+    ])?;
     let agent = agent_dir()?;
     let workspace = fs::canonicalize(workspace_root()?)?;
     let binary = fs::canonicalize(env::current_exe()?)?;
@@ -545,6 +575,25 @@ mod tests {
 
     impl Drop for Fixture {
         fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+
+    #[test]
+    fn local_installer_rejects_stale_or_missing_assets_but_not_packaged_binaries() {
+        let fixture = Fixture::new();
+        let source = &fixture.0;
+        let executable = source.join("target/debug/tesselate");
+        fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        fs::write(&executable, "binary").unwrap();
+        fs::write(source.join("Cargo.toml"), "[package]\n").unwrap();
+        fs::write(source.join("asset.txt"), "current").unwrap();
+        assert!(check_checkout_assets(&executable, source, &[("asset.txt", "current")]).is_ok());
+        let stale = check_checkout_assets(&executable, source, &[("asset.txt", "old")]).unwrap_err();
+        assert!(stale.to_string().contains("asset.txt"));
+        assert!(stale.to_string().contains("binary is stale"));
+        assert!(check_checkout_assets(&executable, source, &[("missing.txt", "old")]).is_err());
+        let portable = source.join("portable");
+        fs::write(&portable, "binary").unwrap();
+        assert!(check_checkout_assets(&portable, source, &[("missing.txt", "old")]).is_ok());
     }
 
     #[test]
