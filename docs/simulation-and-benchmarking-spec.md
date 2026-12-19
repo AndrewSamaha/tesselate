@@ -175,6 +175,12 @@ non-duration stops. Neither fixture waits for a wall-clock deadline:
 cargo test --lib expired_
 ```
 
+The correction-brief restart fixture kills the controller after it pins the
+second round's brief and before any coder is launched. On resume, the saved
+digest must match the one brief the coder receives, even when `record.json`
+contains stale handoff text. Run it with `bun omp/run-tests.ts
+reasoning-crash-brief-pin`.
+
 Repeat this pattern for the next incident: one failing case, one focused fix,
 one before/after result. Prefer a fast unit test for a local rule and one
 integration case only when the fault spans components. Add a shared helper when

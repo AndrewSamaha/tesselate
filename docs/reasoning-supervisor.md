@@ -82,6 +82,22 @@ SQLite; missing or stale `record.json` views are reconstructed on load. Driver
 and CLI snapshots do not expose those private worker credential references. Expected human gates remain waiting states
 when heartbeats expire.
 
+## Correction Briefs At Dispatch
+
+For supervised coding, the current dispatch checkpoint and applicable applied
+correction actions are the sources of the brief. A fresh clarification and
+remaining findings are rendered together. Resolved groups and clarifications
+from an older dispatch are not reused. The controller pins the digest of the
+rendered brief against the task's specification revision, round, candidate and
+checkpoint in SQLite before reserving the coder. On restart it reconstructs and
+checks that brief. A mismatch stops dispatch and identifies the checkpoint; it
+does not authorize a replacement coder. The regular prompt record still retains
+the actual launched prompt and the normal manifest checks still apply.
+
+Do not append text to a cached `record.json` brief or edit the controller
+projection. An edited cache is not an approval and may be discarded. Use the
+recorded approval and amendment flows for changes to the approved work.
+
 ## Advisory Handoff And Bounded Retrieval
 
 Checkpoint packets include the scoped prerequisite summaries as worker evidence,

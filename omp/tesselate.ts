@@ -57,7 +57,7 @@ type TaskLane = {
   phase: "planning" | "coding" | "review" | "revision" | "integrating" | "comparing" | "failed" | "done";
   review_rejection?: string;
   round: number; last_head?: string; commit_refs?: Array<{ repository_id: string; commit_id: string }>;
-  coder_summary?: string; correction_brief?: string; current_finding_ids?: string[]; resolved_finding_ids?: string[];
+  coder_summary?: string; correction_brief_pin?: CorrectionBriefPin; amendment_reconciliation?: {revision:number;round:number}; current_finding_ids?: string[]; resolved_finding_ids?: string[];
   recheck?: Recheck; round_id?: string; previous_finding_ids: string[]; failure?: string;
 };
 type Candidate = TaskLane & ValidationState & { slot: CandidateSlot };
@@ -1516,7 +1516,7 @@ async function projectSpecification(config: Config, record: RunRecord, state: Su
         const rounds = await listed<RoundState>(config, config.supervisor_credential_file, "reviews.rounds.list", {task_id:lane.task_id});
         lane.round = Math.max(lane.round, ...rounds.map(r => r.round + 1));
         lane.phase = "revision"; lane.commit_refs = undefined; lane.round_id = undefined;
-        lane.correction_brief = "Reconcile the preserved candidate with the full current specification. Preserve behavior outside the approved amendment; add regression evidence and obtain fresh independent reviews.";
+        lane.amendment_reconciliation = { revision: revision.revision, round: lane.round };
         delete record.graph.results[node];
       }
     }
@@ -2731,6 +2731,45 @@ export function unresolvedCorrections(state:Pick<SupervisionSnapshot,"actions"|"
   return (state.actions ?? []).filter(a=>a.task_id===lane.task_id && a.spec_revision===state.revisions.at(-1)!.revision && a.decision.decision.action==="correct")
     .flatMap(action=>(action.decision.finding_groups as CorrectionGroup[]).filter(group=>!group.finding_ids.every(id=>resolved.has(id))&&!state.resolutions?.some(r=>r.action_id===action.id && (!r.finding_ids?.length || group.finding_ids.every(id=>r.finding_ids!.includes(id))))).map(group=>({action,group})));
 }
+type CorrectionBriefPin = { revision: number; round: number; candidate: string | null; checkpoint_id: string; digest: string };
+
+export function approvedCorrectionBrief(state: SupervisionSnapshot,
+  lane: Pick<TaskLane, "task_id" | "round" | "phase" | "resolved_finding_ids" | "amendment_reconciliation">,
+  dispatch: SupervisorProposal, repositoryId: string, candidate: string | null): string | undefined {
+  const revision = state.revisions.at(-1)?.revision;
+  const checkpoint = state.checkpoints.find(item => item.id === dispatch.checkpoint_id);
+  const expectedCandidate = candidate ? { repository_id: repositoryId, commit_id: candidate } : null;
+  if (!revision || !checkpoint || checkpoint.task_id !== lane.task_id || checkpoint.status !== "applied" ||
+      checkpoint.spec_revision !== revision || dispatch.spec_revision !== revision ||
+      canonical(checkpoint.proposal) !== canonical(dispatch) || canonical(checkpoint.candidate ?? null) !== canonical(expectedCandidate) ||
+      canonical(dispatch.candidate) !== canonical(expectedCandidate)) {
+    throw new Error(`Cannot dispatch task ${lane.task_id} round ${lane.round}: checkpoint ${dispatch.checkpoint_id} does not match the approved revision and candidate. Inspect the recorded checkpoint before resuming.`);
+  }
+  const groups = lane.phase === "revision" ? unresolvedCorrections(state, lane) : [];
+  const corrections = groups.map(({ action, group }) => {
+    const origin = state.checkpoints.find(item => item.id === action.checkpoint_id);
+    if (origin?.status !== "applied" || origin.task_id !== lane.task_id || origin.spec_revision !== revision ||
+        action.candidate?.repository_id !== repositoryId || canonical(origin.candidate) !== canonical(action.candidate) ||
+        canonical(origin.proposal) !== canonical(action.decision)) {
+      throw new Error(`Cannot dispatch task ${lane.task_id} round ${lane.round}: correction ${action.id} has no matching applied checkpoint. Inspect its recorded approval before resuming.`);
+    }
+    return { action_id: action.id, correction: action.decision.decision, finding_groups: [group] };
+  });
+  const clarification = dispatch.decision.action === "correct" && !groups.some(({ action }) => action.checkpoint_id === dispatch.checkpoint_id)
+    ? { correction: dispatch.decision, finding_groups: dispatch.finding_groups } : undefined;
+  const amendment = lane.amendment_reconciliation?.revision === revision && lane.amendment_reconciliation.round === lane.round
+    ? "Reconcile the preserved candidate with the full current specification. Preserve behavior outside the approved amendment; add regression evidence and obtain fresh independent reviews." : undefined;
+  if (corrections.length) return JSON.stringify({ corrections, dispatch_clarification: clarification, amendment });
+  if (clarification) return JSON.stringify({ ...clarification, amendment });
+  return amendment;
+}
+
+export function verifyCorrectionBriefPin(prior: CorrectionBriefPin | undefined, next: CorrectionBriefPin, taskId: string): void {
+  if (prior?.revision === next.revision && prior.round === next.round && canonical(prior) !== canonical(next)) {
+    throw new Error(`Cannot dispatch task ${taskId} round ${next.round}: the approved correction brief changed after it was pinned. Inspect checkpoint ${prior.checkpoint_id}; no replacement coder was launched.`);
+  }
+}
+
 export function reviewerReconciliation(state:Pick<SupervisionSnapshot,"actions"|"revisions"|"resolutions"|"regression_plans">,lane:Pick<TaskLane,"task_id"|"resolved_finding_ids">) {
   // action_id is an instruction identifier, never a finding ID. Leaving it in
   // reviewer evidence invited the model to reconcile against it by mistake.
@@ -3028,7 +3067,6 @@ export function restoreRecheck(lane: TaskLane, round: RoundState) {
   lane.commit_refs = round.commit_refs;
   lane.previous_finding_ids = round.previous_finding_ids ?? [];
   lane.recheck = round.recheck;
-  lane.correction_brief = undefined;
   lane.current_finding_ids = [];
 }
 
@@ -3127,9 +3165,23 @@ async function superviseLane(config: Config, record: RunRecord, lane: TaskLane,
           continue;
         }
       }
+      const label = laneKey(lane, `coder-round-${lane.round}`);
+      let correctionBrief: string | undefined;
+      let authoritative: SupervisionSnapshot | undefined;
       if (record.spec.supervision?.enabled) {
-        const dispatch=await supervisorCheckpoint(config,record,`dispatch:${lane.task_id}:${lane.round}`,"before-implementation",lane);
-        if(dispatch.decision.action==="correct") lane.correction_brief=JSON.stringify({correction:dispatch.decision,finding_groups:dispatch.finding_groups});
+        const dispatch = await supervisorCheckpoint(config, record, `dispatch:${lane.task_id}:${lane.round}`, "before-implementation", lane);
+        authoritative = (await supervisionSnapshot(config, record))!;
+        const captured = Boolean(lane.commit_refs?.length && record.workers[label]?.attempt?.result?.outcome === "succeeded");
+        const candidate = captured ? dispatch.candidate?.commit_id ?? null : lane.last_head ?? null;
+        correctionBrief = approvedCorrectionBrief(authoritative, lane, dispatch, record.repository_id, candidate);
+        const pin = { revision: dispatch.spec_revision, round: lane.round, candidate, checkpoint_id: dispatch.checkpoint_id,
+          digest: hashText(correctionBrief ?? "") };
+        verifyCorrectionBriefPin(lane.correction_brief_pin, pin, lane.task_id);
+        if (canonical(lane.correction_brief_pin) !== canonical(pin)) {
+          lane.correction_brief_pin = pin;
+          save(record, config);
+          if (revision) faultInjector?.("after-correction-brief-pin");
+        }
       }
       if (task.status === "revision_required") {
         if (limits && ((task.attempts ?? 0) > limits.max_task_retries || lane.round > limits.max_review_rounds)) {
@@ -3143,17 +3195,9 @@ async function superviseLane(config: Config, record: RunRecord, lane: TaskLane,
       if (task.status !== "coding") await mutate(config, record, "tasks.claim", { task_id: lane.task_id }, laneKey(lane, `claim:${lane.round}`), lane.coder_credential_file);
       await call(config, lane.coder_credential_file, "assignments.lease.renew", { task_id: lane.task_id }, randomUUID());
       leased.add(lane);
-      const label = laneKey(lane, `coder-round-${lane.round}`);
       if (revision && !record.workers[label]) {
         const workspace = await mutate<WorkspaceState>(config, record, "workspaces.request", { task_id: lane.task_id, repository_id: record.repository_id, base_commit: lane.last_head }, laneKey(lane, `workspace:${lane.round}`));
         lane.workspace_id = workspace.id; lane.workspace_dir = workspace.path; save(record, config);
-      }
-      if (revision && record.spec.supervision?.enabled) {
-        const authoritative = (await supervisionSnapshot(config, record))!;
-        const corrections=unresolvedCorrections(authoritative,lane);
-        const direction=authoritative.actions?.filter(a=>a.task_id===lane.task_id && a.decision.decision.action==="correct" && !a.decision.finding_groups.length).at(-1);
-        if(corrections.length) lane.correction_brief=JSON.stringify({corrections:corrections.map(({action,group})=>({action_id:action.id,correction:action.decision.decision,finding_groups:[group]}))});
-        else if(direction) lane.correction_brief=JSON.stringify({correction:direction.decision.decision});
       }
       const priorFindings = revision ? (await listed<ReviewState>(config, config.supervisor_credential_file, "reviews.list", { task_id: lane.task_id }))
         .flatMap(r => r.findings).filter(f => (lane.current_finding_ids ?? lane.previous_finding_ids).includes(f.id))
@@ -3165,13 +3209,13 @@ async function superviseLane(config: Config, record: RunRecord, lane: TaskLane,
       const collaboration = profile?.combine?.length
         ? "Inspect the named contribution commits in this worktree. Do not inspect other worktrees or merge unrelated commits."
         : "Work independently; do not inspect other worktrees or other agents' work. Do not merge.";
-      const openActions = (await supervisionSnapshot(config, record))?.actions
+      const openActions = authoritative?.actions
         ?.filter(action => action.task_id === lane.task_id && action.decision.decision.action === "correct")
         .map(action => action.id) ?? [];
       const regressionActionHint = openActions.length
         ? `If you do include action_id, it must be one of: ${openActions.join(", ")}.`
         : "No correction action is open on this task, so do not emit a TESSELATE_REGRESSION footer.";
-      const prompt = `Implement Tesselate task ${lane.task_id}, round ${lane.round}. Goal: ${record.spec.goal}\nAcceptance criteria: ${record.spec.acceptance_criteria}\nConstraints: ${record.spec.constraints}${plan}${graphBrief}\n${lane.correction_brief?`Controller-approved current correction/clarification for this attempt (not evidence of completion): ${lane.correction_brief}\n`:""}${revision ? `Address these reviewer findings with new commits:\n${lane.correction_brief ?? priorFindings}` : ""}\n${workerCommands(config, "coder")} ${collaboration} Do not push or start shared app/server/Redis services in this task worktree. Do not copy secrets or assume they exist. Commit your changes on this task branch. Do not use Tesselate credentials or operations. For a correction requiring a new automated regression, commit a self-contained test in .tesselate-regressions/<name>.cjs (or .mjs/.js/.ts), without changing the approved full validation command. Include one footer per regression: TESSELATE_REGRESSION {"path":".tesselate-regressions/<name>.cjs","command":"node .tesselate-regressions/<name>.cjs"}. Omit action_id; Tesselate attributes the regression to the open correction itself. ${regressionActionHint} The controller runs this exact immutable test against both source SHAs. Use an uncaught node:assert check of behavior; build failures, generic process failures and an already-green baseline are not behavioral evidence. Do not depend on new implementation-only helpers. End with a concise plain-text summary; Tesselate captures the Git commits directly.`;
+      const prompt = `Implement Tesselate task ${lane.task_id}, round ${lane.round}. Goal: ${record.spec.goal}\nAcceptance criteria: ${record.spec.acceptance_criteria}\nConstraints: ${record.spec.constraints}${plan}${graphBrief}\n${correctionBrief ? `Controller-approved current correction/clarification for this attempt (not evidence of completion): ${correctionBrief}` : revision ? `Address these reviewer findings with new commits:\n${priorFindings}` : ""}\n${workerCommands(config, "coder")} ${collaboration} Do not push or start shared app/server/Redis services in this task worktree. Do not copy secrets or assume they exist. Commit your changes on this task branch. Do not use Tesselate credentials or operations. For a correction requiring a new automated regression, commit a self-contained test in .tesselate-regressions/<name>.cjs (or .mjs/.js/.ts), without changing the approved full validation command. Include one footer per regression: TESSELATE_REGRESSION {"path":".tesselate-regressions/<name>.cjs","command":"node .tesselate-regressions/<name>.cjs"}. Omit action_id; Tesselate attributes the regression to the open correction itself. ${regressionActionHint} The controller runs this exact immutable test against both source SHAs. Use an uncaught node:assert check of behavior; build failures, generic process failures and an already-green baseline are not behavioral evidence. Do not depend on new implementation-only helpers. End with a concise plain-text summary; Tesselate captures the Git commits directly.`;
       const tools = workerTools(config, record, label, lane.coder_credential_file);
       const coderReport = await launch(record, config, label, "coder", lane.workspace_dir, lane.coder_credential_file, assignment,
         `${prompt}${workerToolPrompt(tools)}`, profile, undefined, tools);
@@ -3210,7 +3254,6 @@ async function superviseLane(config: Config, record: RunRecord, lane: TaskLane,
           : undefined;
         if (ids.length && proposal?.decision.action !== "correct") throw new Error("Blocking findings require correction or human resolution; no review gate was waived.");
         if (proposal?.decision.action === "correct") {
-          lane.correction_brief = JSON.stringify({ correction: proposal.decision, finding_groups: proposal.finding_groups });
           const state=(await supervisionSnapshot(config,record))!;
           const action=state.actions!.find(a=>a.checkpoint_id===proposal.checkpoint_id);
           if(ids.length && action) await regressionProbe(config,record,lane,lane.last_head!,"regression_before",ids,action.id);
