@@ -257,6 +257,14 @@ for case in oracle-correct oracle-missed-defect oracle-validation-blocks; do
 done
 ```
 
+The `reasoning-oracle-defect-revision` scenario exercises the full correction
+cycle: mock reviewers execute the inclusive-boundary check against the first
+commit and reject it, the coder changes the function, and two independent
+reviewers assess the new commit. The controller records a failing pre-fix
+assertion and passing post-fix regression check. The external oracle rejects
+the first SHA and passes the exact reviewed and validated final SHA. Run
+`bun omp/run-tests.ts reasoning-oracle-defect-revision` after building.
+
 The correct implementation reaches readiness and passes the oracle. With a
 strict-less-than bug, weak project validation and both reviewers missing it,
 Tesselate reaches readiness but the oracle reports `evaluation: "fail"`. The

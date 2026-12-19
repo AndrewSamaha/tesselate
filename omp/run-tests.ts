@@ -39,6 +39,7 @@ const cases: Array<[string, () => Promise<void>]> = [
   ["stock-cancel", () => runReasoningSmoke(binary,2,false,false,false,"stock-cancel")],
   ["stock-squad", () => runReasoningSmoke(binary,2,false,false,false,"stock-squad")],
   ["stock-mismatched-ack", () => runReasoningSmoke(binary,2,false,false,false,"stock-mismatched-ack")],
+  ["reasoning-oracle-defect-revision", () => runReasoningSmoke(binary,2,false,false,false,"oracle-defect-revision")],
   ["reasoning-oracle-correct", () => runReasoningSmoke(binary,2,false,false,false,"oracle-correct")],
   ["reasoning-oracle-missed-defect", () => runReasoningSmoke(binary,2,false,false,false,"oracle-missed-defect")],
   ["reasoning-oracle-validation-blocks", () => runReasoningSmoke(binary,2,false,false,false,"oracle-validation-blocks")],

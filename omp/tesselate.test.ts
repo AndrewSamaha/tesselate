@@ -173,7 +173,7 @@ if(role==='supervisor') {
   const missingReadiness=packet.evidence.reason==='before-readiness' && (!readinessReviews.length || readinessReviews.some(r=>
     !r.id || !r.task_id || !r.round_id || !r.candidate?.commit_id || !r.task_author || r.reviewer===r.task_author || !r.passed || r.findings.length || r.unverified?.length ||
     new Set(readinessReviews.filter(other=>other.task_id===r.task_id).map(other=>other.reviewer)).size < r.required_reviewers));
-  const decision=process.env.FIXTURE_DELEGATED_POLICY==='1' && packet.evidence.reason==='workflow-failure'?{action:'stop'}:repeatFailure?{action:'stop'}:resumeReconciliation && (packet.evidence.reason==='workflow-failure' || (packet.evidence.reason==='after-human' && humanChoices.at(-1)==='hold'))?recoveryQuestion:resumeReconciliation && packet.evidence.reason==='after-human'?{action:'continue'}:resumeReconciliation && packet.evidence.reason==='reviews-complete' && humanChoices.at(-1)!=='continue-after-diagnosis' && !releasedPause?{action:'stop'}:clarify?{action:'correct',goal:'Preserve the accepted README and implement only the acceptance artifact',required_checks:['Run the approved verification command; retain README unchanged']}:ask?{action:'escalate',question:{question:'Should selection behavior stay unchanged?',choices:['preserve','change'],recommendation:'preserve',rationale:'Product behavior must be decided by the human',blocked:'implementation'}}:packet.evidence.reason==='before-readiness'?{action:missingReadiness?'stop':'ready'}:findings.length?{action:'correct',goal:process.env.FIXTURE_FIXTURE_REPAIR==='1'?'Repair the seed assertion to the accepted lowercase literal without changing behavior; requirement acceptance':'Include the accepted text without expanding scope',required_checks:['Verify the missing acceptance phrase before correction and its presence after correction']}:{action:'continue'};
+  const decision=process.env.FIXTURE_DELEGATED_POLICY==='1' && packet.evidence.reason==='workflow-failure'?{action:'stop'}:repeatFailure?{action:'stop'}:resumeReconciliation && (packet.evidence.reason==='workflow-failure' || (packet.evidence.reason==='after-human' && humanChoices.at(-1)==='hold'))?recoveryQuestion:resumeReconciliation && packet.evidence.reason==='after-human'?{action:'continue'}:resumeReconciliation && packet.evidence.reason==='reviews-complete' && humanChoices.at(-1)!=='continue-after-diagnosis' && !releasedPause?{action:'stop'}:clarify?{action:'correct',goal:'Preserve the accepted README and implement only the acceptance artifact',required_checks:['Run the approved verification command; retain README unchanged']}:ask?{action:'escalate',question:{question:'Should selection behavior stay unchanged?',choices:['preserve','change'],recommendation:'preserve',rationale:'Product behavior must be decided by the human',blocked:'implementation'}}:packet.evidence.reason==='before-readiness'?{action:missingReadiness?'stop':'ready'}:findings.length?{action:'correct',goal:process.env.FIXTURE_ORACLE_CASE==='oracle-defect-revision'?'Accept the inclusive shipping weight limit of 10':process.env.FIXTURE_FIXTURE_REPAIR==='1'?'Repair the seed assertion to the accepted lowercase literal without changing behavior; requirement acceptance':'Include the accepted text without expanding scope',required_checks:process.env.FIXTURE_ORACLE_CASE==='oracle-defect-revision'?['Verify weight 10 before and after correction']:['Verify the missing acceptance phrase before correction and its presence after correction']}:{action:'continue'};
   process.stdout.write(JSON.stringify({checkpoint_id:packet.checkpoint_id,spec_revision:packet.spec_revision,evidence_version:packet.evidence_version,candidate:packet.candidate,decision,finding_groups:carried.length?carried.map(({action_id,...group})=>group):findings.length?(process.env.FIXTURE_MULTI_GROUP==='1'?findings.map(f=>({requirement_id:'acceptance',finding_ids:[f.id],classification:'implementation_defect',resolution:'correction-required',evidence_refs:[]})):[{requirement_id:'acceptance',finding_ids:findings.map(f=>f.id),classification:'implementation_defect',resolution:'correction-required',evidence_refs:[]}]):[],summary:missingReadiness?'Readiness requires the recorded, candidate-bound independent review verdicts.':process.env.FIXTURE_LOOSE_RECOVERY==='1' && decision.action==='stop'?'Operational clearance missing from review packet.':'Scoped assessment of the supplied immutable specification.'})+'\n');
 } else if(role==='planner') {
   const proposal=prompt.match(/^Independent planner ([AB])/)[1];
@@ -234,8 +234,9 @@ if(role==='supervisor') {
     cp.execFileSync('git',['-C',cwd,'add','README.md']);
   }
   if(round>=3 && process.env.FIXTURE_SUPERVISION==='1'){fs.writeFileSync(path.join(cwd,'regression.test.cjs'),"require('node:assert/strict').match(require('node:fs').readFileSync('feature.txt','utf8'),/feature.txt is committed/);\n");cp.execFileSync('git',['-C',cwd,'add','regression.test.cjs']);}
+  if (process.env.FIXTURE_ORACLE_CASE === 'oracle-defect-revision' && round > 1 && !prompt.includes('Accept the inclusive shipping weight limit of 10')) throw Error('The correction brief must identify the boundary defect.');
   if (process.env.FIXTURE_ORACLE_CASE) {
-    const op = process.env.FIXTURE_ORACLE_CASE === 'oracle-correct' ? '<=' : '<';
+    const op = process.env.FIXTURE_ORACLE_CASE === 'oracle-correct' || (process.env.FIXTURE_ORACLE_CASE === 'oracle-defect-revision' && round > 1) ? '<=' : '<';
     fs.writeFileSync(path.join(cwd,'shipping.cjs'),'exports.isAllowedWeight = n => Number.isFinite(n) && n >= 0 && n '+op+' 10;\n');
     cp.execFileSync('git',['-C',cwd,'add','shipping.cjs']);
     fs.writeFileSync(path.join(cwd,file),'feature.txt is committed (review correction)\n');
@@ -257,7 +258,8 @@ if(role==='supervisor') {
       if(!existing){const isB=round===3 && !correction.finding_groups.some(g=>g.finding_ids.some(id=>(process.env.FIXTURE_HOLD_A==='1' ? (brief.corrections[0].finding_groups.flatMap(x=>x.finding_ids).includes(id)):false)));
         const source=isB?"require('node:assert/strict').doesNotMatch(require('node:fs').readFileSync('feature.txt','utf8'),/BAD/);\n":"require('node:assert/strict').match(require('node:fs').readFileSync('feature.txt','utf8'),/feature.txt is committed/);\n";
         const tracking=process.env.FIXTURE_SHARED_REGRESSION==='1' ? "require('node:fs').appendFileSync(require('node:path').join(process.env.FIXTURE_STATE,'regression-executions.jsonl'),JSON.stringify({cwd:process.cwd()})+'\\n');\n" : "";
-        const probe = regressionCase === 'probe-build-failure' ? "require('node:assert/strict').equal(require('../fixture-module.cjs'), true);\n"
+        const probe = process.env.FIXTURE_ORACLE_CASE === 'oracle-defect-revision' ? "require('node:assert/strict').equal(require('../shipping.cjs').isAllowedWeight(10), true);\n"
+          : regressionCase === 'probe-build-failure' ? "require('node:assert/strict').equal(require('../fixture-module.cjs'), true);\n"
           : regressionCase === 'probe-always-passes' ? "require('node:assert/strict').ok(require('node:fs').readFileSync('feature.txt','utf8').length);\n" : source;
         fs.writeFileSync(path.join(cwd,pathName),tracking+probe);cp.execFileSync('git',['-C',cwd,'add',pathName]);
         console.log('TESSELATE_REGRESSION '+JSON.stringify({action_id:correction.action_id,path:pathName,command:'node '+pathName}));
@@ -293,6 +295,10 @@ if(role==='supervisor') {
   const review = (!custom || process.env.FIXTURE_SUPERVISION_CORRECTION==='1') && slot!=='b' && round===1 && (prompt.startsWith('Independent reviewer 1') || process.env.FIXTURE_SUPERVISION==='1') && (process.env.FIXTURE_LOOSE_RECOVERY!=='1' || prompt.startsWith('Independent reviewer 1'))
     ? {passed:false,summary:'Missing explicit acceptance text',findings:[{severity:'medium',location:'feature.txt:1',evidence:'Expected acceptance phrase absent',proposed_correction:'Include acceptance phrase'}]}
     : {passed:true,summary:'Reviewed committed change independently',findings:[]};
+  if(process.env.FIXTURE_ORACLE_CASE==='oracle-defect-revision') {
+    const allowed = require(path.join(cwd,'shipping.cjs')).isAllowedWeight(10);
+    Object.assign(review, allowed ? {passed:true,summary:'Boundary 10 accepted',findings:[]} : {passed:false,summary:'Boundary 10 rejected',findings:[{severity:'medium',location:'shipping.cjs:1',evidence:'isAllowedWeight(10) returned false',proposed_correction:'Accept the inclusive maximum of 10'}]});
+  }
   if(process.env.FIXTURE_FIXTURE_REPAIR==='1' && round===1) {
     review.summary='Seed assertion contradicts the accepted literal';
     for(const finding of review.findings) Object.assign(finding,{location:'verify-feature.cjs:1',evidence:'The accepted requirement uses lowercase feature.txt is committed; the seed asserts uppercase while the implementation already preserves the required literal',proposed_correction:'Correct only the seed literal and preserve the accepted implementation and coverage'});
@@ -1036,7 +1042,7 @@ function recoveryCounts(stateDir: string, call: (op: string, params: unknown) =>
   };
 }
 
-export async function runReasoningSmoke(binary: string, capacity = 2, missingAck = false, detached = false, escalate = false, transition?: "oracle-correct" | "oracle-missed-defect" | "oracle-validation-blocks" | "probe-assertion" | "probe-build-failure" | "probe-always-passes" | "verdict-feedback" | "verdict-unrepairable" | "verdict-truncated" | "verdict-legacy-cap" | "verdict-rate-limited" | "verdict-unknown-transport" | "scoped-recheck" | "response-recovery" | "response-auto" | "response-bound" | "delegated-policy" | "phase" | "adopt" | "timeout" | "final-only" | "retrieval" | "retrieval-notes" | "retrieval-repeat" | "correction-dispatch" | "crash-correction-dispatch" | "crash-brief-pin" | "soft" | "crash-ack" | "crash-apply" | "crash-review" | "crash-reserve" | "crash-final-ack" | "crash-disposition" | "crash-validation" | "crash-complete" | "clarification" | "adopt-decline" | "adopt-verification" | "global-stop" | "crash-reservation-commit" | "crash-launch-commit" | "crash-terminal-projection" | "new-regression" | "cross-round" | "two-corrections" | "alternative" | "crash-validation-live" | "crash-terminal-failure" | "review-policy" | "alternative-groups" | "crash-validation-reservation" | "launcher-recovery" | "public-status" | "fixture-repair" | "fixture-ambiguity" | "happy-path" | "stock-guidance" | "stock-cancel" | "stock-squad" | "stock-mismatched-ack" | "stock-unknown" | "checkpoint-recovery" | "shared-regression" | "shared-regression-crash" | "shared-regression-partial" | "shared-regression-legacy" | "driver-repair" | "readiness-reassessment" | "default-worker-deadline" | "resume-reconciliation" | "resume-pending-checkpoints" | "resume-auto-recovery" | "resume-malformed-recovery" | "resume-malformed-bound", observeRecovery?: (observation: RecoveryObservation) => void, comparison?: { modulesDir: string; expect: "stopped" | "admitted" }): Promise<void> {
+export async function runReasoningSmoke(binary: string, capacity = 2, missingAck = false, detached = false, escalate = false, transition?: "oracle-defect-revision" | "oracle-correct" | "oracle-missed-defect" | "oracle-validation-blocks" | "probe-assertion" | "probe-build-failure" | "probe-always-passes" | "verdict-feedback" | "verdict-unrepairable" | "verdict-truncated" | "verdict-legacy-cap" | "verdict-rate-limited" | "verdict-unknown-transport" | "scoped-recheck" | "response-recovery" | "response-auto" | "response-bound" | "delegated-policy" | "phase" | "adopt" | "timeout" | "final-only" | "retrieval" | "retrieval-notes" | "retrieval-repeat" | "correction-dispatch" | "crash-correction-dispatch" | "crash-brief-pin" | "soft" | "crash-ack" | "crash-apply" | "crash-review" | "crash-reserve" | "crash-final-ack" | "crash-disposition" | "crash-validation" | "crash-complete" | "clarification" | "adopt-decline" | "adopt-verification" | "global-stop" | "crash-reservation-commit" | "crash-launch-commit" | "crash-terminal-projection" | "new-regression" | "cross-round" | "two-corrections" | "alternative" | "crash-validation-live" | "crash-terminal-failure" | "review-policy" | "alternative-groups" | "crash-validation-reservation" | "launcher-recovery" | "public-status" | "fixture-repair" | "fixture-ambiguity" | "happy-path" | "stock-guidance" | "stock-cancel" | "stock-squad" | "stock-mismatched-ack" | "stock-unknown" | "checkpoint-recovery" | "shared-regression" | "shared-regression-crash" | "shared-regression-partial" | "shared-regression-legacy" | "driver-repair" | "readiness-reassessment" | "default-worker-deadline" | "resume-reconciliation" | "resume-pending-checkpoints" | "resume-auto-recovery" | "resume-malformed-recovery" | "resume-malformed-bound", observeRecovery?: (observation: RecoveryObservation) => void, comparison?: { modulesDir: string; expect: "stopped" | "admitted" }): Promise<void> {
   binary = resolve(binary);
   const root = realpathSync(mkdtempSync(join(tmpdir(), "tesselate-reasoning-")));
   const repo = join(root, "sample"), state_dir = join(root, "state"), bin = join(root, "bin");
@@ -1048,7 +1054,7 @@ export async function runReasoningSmoke(binary: string, capacity = 2, missingAck
   const responseRecovery = ["response-recovery", "response-auto", "response-bound"].includes(transition!);
   const regressionCase = transition?.startsWith("probe-") ? transition : "";
   const oracleCase = transition?.startsWith("oracle-") ? transition : "";
-  const env = { FIXTURE_ORACLE_CASE: oracleCase, FIXTURE_REGRESSION_CASE: regressionCase, FIXTURE_VERDICT_FEEDBACK: verdictFeedback ? transition === "verdict-unrepairable" ? transition : "verdict-feedback" : "", FIXTURE_RESPONSE_CORRECTION: responseRecovery ? "1" : "0", FIXTURE_DELEGATED_POLICY:transition==="delegated-policy"?"1":"0", FIXTURE_RECOVERY_ALWAYS_MALFORMED:transition==="resume-malformed-bound"?"1":"0", FIXTURE_RECOVERY_MALFORMED:["resume-malformed-recovery","resume-malformed-bound"].includes(transition!)?"1":"0", FIXTURE_LOOSE_RECOVERY:["resume-auto-recovery","resume-malformed-recovery","resume-malformed-bound"].includes(transition!)?"1":"0", FIXTURE_RESUME_RECONCILIATION:["resume-reconciliation","resume-pending-checkpoints","resume-auto-recovery","resume-malformed-recovery","resume-malformed-bound"].includes(transition!)?"1":"0", FIXTURE_SHARED_REGRESSION:sharedRegression?"1":"0", FIXTURE_PARTIAL_RECONCILIATION:transition==="shared-regression-partial"?"1":"0", FIXTURE_CANCEL:transition==="stock-cancel"?"1":"0", FIXTURE_BAD_ACK:transition==="stock-mismatched-ack"?"1":"0", FIXTURE_HAPPY_PATH: ["delegated-policy","happy-path","readiness-reassessment","default-worker-deadline"].includes(transition!) ? "1" : "0", FIXTURE_FIXTURE_REPAIR: ["fixture-repair","fixture-ambiguity"].includes(transition!) ? "1" : "0", FIXTURE_FIXTURE_AMBIGUITY: transition === "fixture-ambiguity" ? "1" : "0", FIXTURE_MULTI_GROUP: (sharedRegression || ["alternative-groups","correction-dispatch","crash-correction-dispatch","crash-brief-pin"].includes(transition!)) ? "1" : "0", FIXTURE_CORRECTION_DISPATCH: ["correction-dispatch","crash-correction-dispatch","crash-brief-pin"].includes(transition!) ? "1" : "0", TESSELATE_WORKER:"0", PATH: `${bin}:${process.env.PATH}`, TESSELATE_WORKSPACE_ROOT: root, FIXTURE_STATE: state_dir, FIXTURE_CUSTOM_WORKFLOW: "1", FIXTURE_SUPERVISION: "1", FIXTURE_SUPERVISION_CORRECTION: (oracleCase || ["delegated-policy","happy-path","readiness-reassessment","default-worker-deadline"].includes(transition!)) ? "0" : "1", FIXTURE_MISSING_ACK: missingAck ? "1" : "0", FIXTURE_VALIDATION_STALL:transition==="crash-validation-live"?"1":"0", FIXTURE_RETRY_REVIEW:transition==="crash-terminal-failure"?"1":"0", FIXTURE_NEW_REGRESSION:(regressionCase || sharedRegression || ["new-regression","cross-round","two-corrections"].includes(transition!))?"1":"0", FIXTURE_MULTI_DEFECT:["cross-round","two-corrections"].includes(transition!)?"1":"0", FIXTURE_HOLD_A:transition==="two-corrections"?"1":"0", FIXTURE_CLARIFICATION:transition==="clarification"?"1":"0", FIXTURE_SOFT:transition==="soft"?"1":"0", FIXTURE_REASONING_RETRIEVAL:["retrieval","retrieval-notes","retrieval-repeat"].includes(transition!)?"1":"0", FIXTURE_RETRIEVAL_NOTES:transition==="retrieval-notes"?"1":"0", FIXTURE_RETRIEVAL_REPEAT:transition==="retrieval-repeat"?"1":"0", FIXTURE_FINAL_ONLY:transition==="final-only"?"1":"0", FIXTURE_TIMEOUT:["timeout","delegated-policy"].includes(transition!)?"1":"0", FIXTURE_ESCALATE: escalate ? "1" : "0", ...(detached ? { FREEHAND_HOME: join(root, "freehand-home") } : {}) };
+  const env = { FIXTURE_ORACLE_CASE: oracleCase, FIXTURE_REGRESSION_CASE: regressionCase, FIXTURE_VERDICT_FEEDBACK: verdictFeedback ? transition === "verdict-unrepairable" ? transition : "verdict-feedback" : "", FIXTURE_RESPONSE_CORRECTION: responseRecovery ? "1" : "0", FIXTURE_DELEGATED_POLICY:transition==="delegated-policy"?"1":"0", FIXTURE_RECOVERY_ALWAYS_MALFORMED:transition==="resume-malformed-bound"?"1":"0", FIXTURE_RECOVERY_MALFORMED:["resume-malformed-recovery","resume-malformed-bound"].includes(transition!)?"1":"0", FIXTURE_LOOSE_RECOVERY:["resume-auto-recovery","resume-malformed-recovery","resume-malformed-bound"].includes(transition!)?"1":"0", FIXTURE_RESUME_RECONCILIATION:["resume-reconciliation","resume-pending-checkpoints","resume-auto-recovery","resume-malformed-recovery","resume-malformed-bound"].includes(transition!)?"1":"0", FIXTURE_SHARED_REGRESSION:sharedRegression?"1":"0", FIXTURE_PARTIAL_RECONCILIATION:transition==="shared-regression-partial"?"1":"0", FIXTURE_CANCEL:transition==="stock-cancel"?"1":"0", FIXTURE_BAD_ACK:transition==="stock-mismatched-ack"?"1":"0", FIXTURE_HAPPY_PATH: ["delegated-policy","happy-path","readiness-reassessment","default-worker-deadline"].includes(transition!) ? "1" : "0", FIXTURE_FIXTURE_REPAIR: ["fixture-repair","fixture-ambiguity"].includes(transition!) ? "1" : "0", FIXTURE_FIXTURE_AMBIGUITY: transition === "fixture-ambiguity" ? "1" : "0", FIXTURE_MULTI_GROUP: (sharedRegression || ["alternative-groups","correction-dispatch","crash-correction-dispatch","crash-brief-pin"].includes(transition!)) ? "1" : "0", FIXTURE_CORRECTION_DISPATCH: ["correction-dispatch","crash-correction-dispatch","crash-brief-pin"].includes(transition!) ? "1" : "0", TESSELATE_WORKER:"0", PATH: `${bin}:${process.env.PATH}`, TESSELATE_WORKSPACE_ROOT: root, FIXTURE_STATE: state_dir, FIXTURE_CUSTOM_WORKFLOW: "1", FIXTURE_SUPERVISION: "1", FIXTURE_SUPERVISION_CORRECTION: (oracleCase || ["delegated-policy","happy-path","readiness-reassessment","default-worker-deadline"].includes(transition!)) ? "0" : "1", FIXTURE_MISSING_ACK: missingAck ? "1" : "0", FIXTURE_VALIDATION_STALL:transition==="crash-validation-live"?"1":"0", FIXTURE_RETRY_REVIEW:transition==="crash-terminal-failure"?"1":"0", FIXTURE_NEW_REGRESSION:(oracleCase === "oracle-defect-revision" || regressionCase || sharedRegression || ["new-regression","cross-round","two-corrections"].includes(transition!))?"1":"0", FIXTURE_MULTI_DEFECT:["cross-round","two-corrections"].includes(transition!)?"1":"0", FIXTURE_HOLD_A:transition==="two-corrections"?"1":"0", FIXTURE_CLARIFICATION:transition==="clarification"?"1":"0", FIXTURE_SOFT:transition==="soft"?"1":"0", FIXTURE_REASONING_RETRIEVAL:["retrieval","retrieval-notes","retrieval-repeat"].includes(transition!)?"1":"0", FIXTURE_RETRIEVAL_NOTES:transition==="retrieval-notes"?"1":"0", FIXTURE_RETRIEVAL_REPEAT:transition==="retrieval-repeat"?"1":"0", FIXTURE_FINAL_ONLY:transition==="final-only"?"1":"0", FIXTURE_TIMEOUT:["timeout","delegated-policy"].includes(transition!)?"1":"0", FIXTURE_ESCALATE: escalate ? "1" : "0", ...(detached ? { FREEHAND_HOME: join(root, "freehand-home") } : {}) };
   const previous = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
   Object.assign(process.env, env);
   try {
@@ -1792,17 +1798,45 @@ catch(error){if(String(error).includes("Readiness requires the recorded"))proces
       const page = { limit: 100, after: null };
       const reviews = JSON.parse(cli("--credential-file",credential_file,"call","tesselate.v1.reviews.list",
         "--params",JSON.stringify({task_id:lane.task_id,page}))).items;
-      assert.equal(reviews.length, 2);
-      assert.ok(reviews.every(review => review.passed && !review.findings.length && !review.unverified?.length));
+      const revision = oracleCase === "oracle-defect-revision";
+      assert.equal(reviews.length, revision ? 4 : 2);
+      if (!revision) assert.ok(reviews.every(review => review.passed && !review.findings.length && !review.unverified?.length));
       assert.equal(new Set(reviews.map(review => review.reviewer)).size, 2);
       const task = JSON.parse(cli("--credential-file",credential_file,"call","tesselate.v1.tasks.list",
         "--params",JSON.stringify({run_id:id,page}))).items.find(item => item.id === lane.task_id);
       assert.ok(reviews.every(review => review.reviewer !== task.owner), "reviewers are independent of the coder");
       const rounds = JSON.parse(cli("--credential-file",credential_file,"call","tesselate.v1.reviews.rounds.list",
         "--params",JSON.stringify({task_id:lane.task_id,page}))).items;
-      assert.equal(rounds.length, 1);
-      assert.ok(reviews.every(review => review.round_id === rounds[0].id));
+      assert.equal(rounds.length, revision ? 2 : 1);
+      if (revision) {
+        const initial = reviews.filter(review => review.round_id === rounds[0].id);
+        const rechecked = reviews.filter(review => review.round_id === rounds[1].id);
+        assert.equal(initial.length, 2);
+        assert.ok(initial.every(review => !review.passed && review.findings.some(finding => finding.location === "shipping.cjs:1")));
+        assert.equal(rechecked.length, 2);
+        assert.ok(rechecked.every(review => review.passed && !review.findings.length && !review.unverified?.length));
+        assert.notEqual(rounds[0].commit_refs.at(-1).commit_id, rounds[1].commit_refs.at(-1).commit_id);
+        const broken = join(root, "oracle-broken.cjs");
+        writeFileSync(broken, execFileSync("git", ["-C", repo, "show", `${rounds[0].commit_refs.at(-1).commit_id}:shipping.cjs`]));
+        const initialOracle = spawnSync(process.execPath, [join(here,"oracles/evaluate-readiness.cjs"),broken,"finished"], { env: { PATH: process.env.PATH! }, encoding: "utf8", timeout: 7000 });
+        assert.ifError(initialOracle.error);
+        assert.equal(initialOracle.status, 1);
+        assert.equal(JSON.parse(initialOracle.stdout).oracle, "incorrect");
+      } else assert.ok(reviews.every(review => review.round_id === rounds[0].id));
       const state = snapshot(id);
+      if (revision) {
+        const plan = state.regression_plans.find(item => item.finding_ids.length > 0);
+        assert.ok(plan, "the correction has an explicit regression plan");
+        const before = state.evidence.find(item => item.regression_plan === plan.id && item.purpose === "regression_before");
+        const after = state.evidence.find(item => item.regression_plan === plan.id && item.purpose === "regression_after");
+        assert.equal(before?.candidate.commit_id, rounds[0].commit_refs.at(-1).commit_id);
+        assert.equal(before?.exit_code, 1);
+        assert.equal(before?.assertion_failure, true);
+        assert.equal(after?.candidate.commit_id, rounds[1].commit_refs.at(-1).commit_id);
+        assert.equal(after?.exit_code, 0);
+        assert.ok(state.resolutions.some(item => item.action_id === plan.action_id));
+        for (const round of rounds) assert.equal(new Set(reviews.filter(review => review.round_id === round.id).map(review => review.reviewer)).size, 2);
+      }
       const sha = oracleCase === "oracle-validation-blocks" ? lane.last_head : result?.last_head;
       assert.match(sha ?? "", /^[a-f0-9]{40}$/);
       const candidate = execFileSync("git", ["-C",repo,"show",`${sha}:shipping.cjs`]);
@@ -1817,7 +1851,7 @@ catch(error){if(String(error).includes("Readiness requires the recorded"))proces
       const evaluation = JSON.parse(checked.stdout);
       const validation = oracleCase === "oracle-validation-blocks" ? record.validation_execution : result.validation_execution;
       assert.equal(validation?.sha, sha, "oracle evaluates the exact SHA used for integration validation");
-      assert.equal(rounds[0].commit_refs.at(-1).commit_id, sha, "oracle evaluates the reviewed candidate");
+      assert.equal(rounds.at(-1).commit_refs.at(-1).commit_id, sha, "oracle evaluates the reviewed candidate");
       const hasReady = state.checkpoints.some(item => item.reason === "before-readiness" && item.status === "applied" && item.proposal?.decision.action === "ready");
       if (oracleCase === "oracle-validation-blocks") {
         assert.ok(failure, "the configured validation must block the candidate");
@@ -1833,8 +1867,8 @@ catch(error){if(String(error).includes("Readiness requires the recorded"))proces
         assert.ok(state.evidence.some(item => item.purpose === "validation" && item.exit_code === 0 && item.candidate.commit_id === sha));
         assert.equal(hasReady,true);
         assert.deepEqual(evaluation, {workflow,readiness:true,
-          oracle:oracleCase === "oracle-correct" ? "correct" : "incorrect",
-          evaluation:oracleCase === "oracle-correct" ? "pass" : "fail"});
+          oracle:oracleCase === "oracle-missed-defect" ? "incorrect" : "correct",
+          evaluation:oracleCase === "oracle-missed-defect" ? "fail" : "pass"});
       }
       console.log(JSON.stringify({case:oracleCase,test:"pass",...evaluation,validation_sha:sha}));
       return;
