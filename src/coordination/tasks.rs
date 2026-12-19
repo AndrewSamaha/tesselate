@@ -566,11 +566,11 @@ impl TaskEngine {
         )? {
             let (mut run, revision) = self.load_run(run_record.id)?;
             if run.status == RunStatus::Active && duration_expired(&run) {
-                match self.stop_for_limit(ctx, &run, revision, "run duration limit reached") {
+                match self.stop_for_limit(ctx, &run, revision, RUN_DURATION_LIMIT_REASON) {
                     Ok(()) => {
                         run.status = RunStatus::Stopped;
                         run.outcome = Some(RunOutcome {
-                            reason: "run duration limit reached".into(),
+                            reason: RUN_DURATION_LIMIT_REASON.into(),
                             remaining_task_ids: self
                                 .all_tasks(run.id)?
                                 .into_iter()
@@ -1718,7 +1718,7 @@ impl TaskEngine {
             // deliberately extend the limit and resume instead of starting over.
             let mut expired = run.clone();
             expired.outcome = Some(RunOutcome {
-                reason: "run duration limit reached".into(),
+                reason: RUN_DURATION_LIMIT_REASON.into(),
                 remaining_task_ids: self
                     .all_tasks(run.id)?
                     .into_iter()
@@ -1732,7 +1732,7 @@ impl TaskEngine {
                 Some(run.id),
                 None,
                 "run.limit_expired",
-                json!({"reason":"run duration limit reached","remaining_task_ids":expired.outcome.as_ref().unwrap().remaining_task_ids}),
+                json!({"reason":RUN_DURATION_LIMIT_REASON,"remaining_task_ids":expired.outcome.as_ref().unwrap().remaining_task_ids}),
             );
             let mut updated = run.clone();
             // Mark the run stopped so it is not offered as available work; the
@@ -1743,7 +1743,7 @@ impl TaskEngine {
             self.commit_run(
                 ctx,
                 "runs.limit_expired",
-                &IdempotencyKey(format!("expired:{}", run.id.0)),
+                &IdempotencyKey(format!("expired:{}:{}", run.id.0, run.effective_deadline())),
                 &json!({"run_id":run.id}),
                 &updated,
                 changes,
@@ -1778,7 +1778,11 @@ impl TaskEngine {
                 .collect(),
         });
         let request = json!({"run_id":run.id,"reason":reason});
-        let key = IdempotencyKey(format!("limit:{}", run.id.0));
+        let key = IdempotencyKey(if reason == RUN_DURATION_LIMIT_REASON {
+            format!("limit:{}:{}", run.id.0, run.effective_deadline())
+        } else {
+            format!("limit:{}", run.id.0)
+        });
         let changes = vec![StateChange::update(
             EntityKind::Run,
             run.id.0.to_string(),

@@ -149,6 +149,25 @@ pub struct DelegatedPolicy {
     pub repair: Option<RepairRequest>,
 }
 
+impl DelegatedPolicy {
+    pub(super) fn deadline_only(&self) -> bool {
+        self.extend_run_hours.is_some()
+            && self.review_seconds.is_none()
+            && self.worker_seconds.is_none()
+            && self.retry_timed_out.is_empty()
+            && self.min_independent_reviewers.is_none()
+            && self.max_review_rounds.is_none()
+            && self.max_task_retries.is_none()
+            && self.max_concurrent_assignments.is_none()
+            && self.attempts_per_label.is_none()
+            && self.review_quorum.is_none()
+            && self.task_id.is_none()
+            && self.candidate.is_none()
+            && self.repair.is_none()
+    }
+}
+
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct RepairRequest {
@@ -1131,7 +1150,10 @@ pub(super) fn apply_delegated(
     };
 
     if let Some(hours) = request.extend_run_hours {
-        if hours == 0 { return Err(invalid("a run extension must be positive")); }
+        if !(1..=720).contains(&hours) { return Err(invalid("a run extension must be 1..720 hours")); }
+        if grant.scope.tasks.is_some() || grant.scope.candidates.is_some() || grant.scope.require_per_action_for.contains(&GrantAction::DeadlineExtend) {
+            return Err(invalid("a run extension requires run-wide human authorization for the deadline"));
+        }
         if grant.scope.run_extension_hours_max.is_some_and(|ceiling| hours > ceiling) {
             return Err(invalid("run extension exceeds the amount this grant authorizes"));
         }

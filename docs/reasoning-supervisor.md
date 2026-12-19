@@ -244,6 +244,15 @@ interrupted; only a fresh reviewer submission can produce a passing review.
 Quorum reductions require the grant to state the floor it authorizes. Effective
 deadlines and budgets are always derived, while pinned originals remain visible.
 
+If the run clock has expired, the attached Driver can use `feature extend` with
+`run_id`, `extend_run_hours`, a reason, and either the person's `human_source`
+or a valid run-wide `grant_id`. Do not combine this with another policy change.
+The extension adds hours to the previous deadline, not to the current time. It
+must put the deadline in the future. It can reactivate a run stopped because
+that deadline elapsed, but not one stopped for any other reason. It does
+not launch work, retry an attempt, resolve a checkpoint, or change previous
+review evidence. Resume the same run separately under the ordinary rules.
+
 ### Resume Reconciliation
 
 Ordinary resume checks active checkpoints before provisioning, resetting validation

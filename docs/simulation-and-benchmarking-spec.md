@@ -162,6 +162,19 @@ for case in probe-assertion probe-build-failure probe-always-passes; do
 done
 ```
 
+The same approach reproduced an expired run refusing the very extension that
+could recover it. The native fixture at baseline `4eba833` got `run is not
+active` on an attributed `ExtendPolicy` request. The fixed fixture covers both
+an elapsed clock with the run still marked active and a persisted duration
+stop. In both cases a deadline-only extension allows another dispatch on the
+same run, with the same task, checkpoints and attempt history. A separate test
+rejects unauthorized requests, unrelated policy changes, insufficient time and
+non-duration stops. Neither fixture waits for a wall-clock deadline:
+
+```sh
+cargo test --lib expired_
+```
+
 Repeat this pattern for the next incident: one failing case, one focused fix,
 one before/after result. Prefer a fast unit test for a local rule and one
 integration case only when the fault spans components. Add a shared helper when

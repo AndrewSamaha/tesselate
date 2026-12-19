@@ -946,10 +946,18 @@ pub fn execute(
             })
             .map_err(storage);
     }
+    let deadline_elapsed = Utc::now() >= run.effective_deadline();
+    let stopped_for_duration = run.stopped_for_duration();
+    let recover_deadline = (deadline_elapsed || stopped_for_duration)
+        && (run.status == RunStatus::Active || stopped_for_duration)
+        && matches!(&request.command, Command::ExtendPolicy { policy } if policy.deadline_only());
     if !matches!(request.command, Command::FinishAttempt { .. })
-        && (run.status != RunStatus::Active
-            || Utc::now() >= run.effective_deadline())
+        && !recover_deadline
+        && (run.status != RunStatus::Active || deadline_elapsed)
     {
+        if (run.status == RunStatus::Active && deadline_elapsed) || stopped_for_duration {
+            return Err(invalid("run is not active: duration limit reached; an attached Driver must extend the deadline separately"));
+        }
         return Err(invalid("run is not active"));
     }
     if (repairing || resolving || (presenting && ctx.role() == Role::Driver))
@@ -1153,6 +1161,15 @@ pub fn execute(
         }
         Command::ExtendPolicy { policy } => {
             driver::apply_delegated(ctx, &mut run, &mut state, policy, mutation_event)?;
+            if recover_deadline {
+                if run.effective_deadline() <= Utc::now() {
+                    return Err(invalid("extension must move the expired run deadline into the future"));
+                }
+                if stopped_for_duration {
+                    run.status = RunStatus::Active;
+                    run.outcome = None;
+                }
+            }
             extra_changes.push(
                 StateChange::update(
                     EntityKind::Run,
