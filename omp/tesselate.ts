@@ -2486,7 +2486,8 @@ function publicCorrection(plan: ReviewCorrection, transportAvailable = Boolean(c
     missing_ref: plan.missing_ref, unverified_count: plan.unverified_count, issue: reviewCorrectionIssue(plan), model: plan.model, transport_available: requiresTransport ? transportAvailable : undefined,
     ...(!plan.review_hash && requiresTransport && !transportAvailable ? { transport_blocker: "correction_transport_unavailable" } : {}),
     state: plan.review_hash ? "validated" : plan.blocked ? "blocked" : plan.turns.at(-1) && !plan.turns.at(-1)?.result ? "reserved" : "pending",
-    blocked: plan.blocked, remaining_calls: plan.review_hash || plan.blocked ? 0 : Math.max(0, plan.budget.calls - plan.turns.length), deadline: plan.deadline,
+    blocked: plan.blocked, calls_used: plan.turns.length, calls_limit: plan.budget.calls,
+    remaining_calls: plan.review_hash || plan.blocked ? 0 : Math.max(0, plan.budget.calls - plan.turns.length), deadline: plan.deadline,
     retry: plan.retry,
     turns: plan.turns.map(({ ordinal, result, usage, reserved_at, received_at, provider }) => ({ ordinal, result: result?.code, usage, reserved_at, received_at, provider })) };
 }
@@ -4825,7 +4826,9 @@ export async function workflowStatus(config: Config, repo: string, id?: string) 
           const diagnosis = provider?.finish_reason ? `Provider finish reason: ${provider.finish_reason}.`
             : provider ? `Provider HTTP status: ${provider.http_status}.`
             : last?.usage?.output_tokens === plan.budget.output_tokens ? `Provider reported ${plan.budget.output_tokens} output tokens (the cap), but no finish reason was saved.` : "";
-          issue = { ...issue, message: `${issue.message} Correction stopped: ${plan.blocked}. ${diagnosis}`.trim() };
+          const budget = plan.blocked === "correction_calls_exhausted"
+            ? `Correction used ${plan.turns.length} of ${plan.budget.calls} allowed calls; no further correction calls are available. Preserve the original response and review evidence for human inspection.` : "";
+          issue = { ...issue, message: `${issue.message} Correction stopped: ${plan.blocked}. ${diagnosis} ${budget}`.trim() };
           if (mayRepair && !plan.retry && last?.result?.code === "transport_failed" && plan.turns.length < plan.budget.calls) {
             const outputTokens = plan.blocked === "correction_rate_limited" ? plan.budget.output_tokens : 2048;
             try {

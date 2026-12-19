@@ -187,6 +187,14 @@ permission. The first two recover the assignment without duplicate work; the
 third stays blocked without a receipt. Run `reasoning-crash-reservation-commit`,
 `reasoning-crash-reserve`, and `reasoning-crash-launch-commit` with the same runner.
 
+The `reasoning-response-bound` fixture exhausts both correction calls with
+invalid patches, restarts, and verifies that no further call is spent. Detailed
+status reports the affected attempt and the used and allowed call counts; it
+must not offer a transport retry or admit the rejected review. The fixture uses
+real persisted correction receipts and a mock provider, not live model calls.
+The existing review round and submitted commits remain unchanged. Run it with
+`bun omp/run-tests.ts reasoning-response-bound` after building the binary.
+
 The stale-installer reproduction builds in a disposable checkout, edits an
 embedded TypeScript asset while preserving its timestamp, and rebuilds. The old
 installer would install the earlier bytes. The fixed local installer refuses the
