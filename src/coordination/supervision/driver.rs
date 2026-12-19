@@ -423,8 +423,23 @@ fn terminal(record: &Value, run: &Run, probe_id: &str) -> CoreResult<(Value, Val
     }
     let receipt = read_json(Path::new(text(e, "receipt")?))?;
     let request = read_json(Path::new(text(e, "request")?))?;
-    let expected = json!({"binary":"/bin/sh","args":["-c",e["command"]],"cwd":e["cwd"],"prompt":null,
+    let mut expected = json!({"binary":"/bin/sh","args":["-c",e["command"]],"cwd":e["cwd"],"prompt":null,
         "id":e["id"],"deadline":e["deadline"],"receipt":e["receipt"],"log":e["log"]});
+    let assertion_probe = e["assertion_probe"] == true;
+    if assertion_probe {
+        let command = text(e, "command")?;
+        let script = command.strip_prefix("node ").filter(|script| {
+            !script.starts_with('-')
+                && script.bytes().all(|b| b.is_ascii_alphanumeric() || b"_./-".contains(&b))
+                && [".cjs", ".mjs", ".js", ".ts"]
+                    .iter()
+                    .any(|ext| script.ends_with(ext) && script.len() > ext.len())
+        });
+        if script.is_none() || log != root.join(format!("probe-regression_before-{id}.log")) {
+            return Err(invalid("invalid retained assertion probe command or purpose"));
+        }
+        expected["assertion_probe"] = json!(true);
+    }
     let code = receipt["code"]
         .as_i64()
         .filter(|n| i32::try_from(*n).is_ok());
@@ -438,6 +453,7 @@ fn terminal(record: &Value, run: &Run, probe_id: &str) -> CoreResult<(Value, Val
         || !receipt["signal"].is_null()
         || !receipt["error"].is_null()
         || code.is_none()
+        || (receipt["assertion_failure"] == true && (!assertion_probe || code != Some(1)))
         || e["outcome"]
             != if code == Some(0) {
                 "succeeded"
@@ -458,6 +474,41 @@ fn terminal(record: &Value, run: &Run, probe_id: &str) -> CoreResult<(Value, Val
         ));
     }
     Ok((e.clone(), receipt))
+}
+
+pub(super) fn verify_assertion_evidence(
+    db: &Database,
+    run: &Run,
+    evidence: &CheckEvidence,
+    guards: &mut Vec<StatePrecondition>,
+) -> CoreResult<()> {
+    let (projection, revision) = db
+        .load::<ControllerRecord>(EntityKind::ControllerRecord, &run.id.0.to_string())
+        .map_err(storage)?
+        .ok_or_else(|| invalid("assertion evidence requires a durable controller projection"))?;
+    let (execution, receipt) = terminal(&projection.record, run, &evidence.id)?;
+    let worktree = Path::new(&evidence.worktree);
+    let log = Path::new(&evidence.log);
+    if evidence.purpose != CheckPurpose::RegressionBefore
+        || evidence.exit_code != 1
+        || execution["assertion_probe"] != true
+        || receipt["assertion_failure"] != true
+        || execution["command"] != json!(evidence.command)
+        || Path::new(text(&execution, "cwd")?) != worktree
+        || Path::new(text(&execution, "log")?) != log
+        || execution["sha"] != json!(evidence.candidate.commit_id)
+        || projection.record["repository_id"] != json!(evidence.candidate.repository_id)
+        || time(&execution, "started_at")? != evidence.started_at
+        || time(&receipt, "finished_at")? != evidence.finished_at
+    {
+        return Err(invalid("assertion evidence does not match the controller receipt"));
+    }
+    guards.push(StatePrecondition {
+        kind: EntityKind::ControllerRecord,
+        id: run.id.0.to_string(),
+        expected_revision: revision,
+    });
+    Ok(())
 }
 
 /// Read the terminal receipt a runner recorded, rejecting symlinks, oversized
@@ -733,6 +784,7 @@ pub(super) fn apply(
             started_at: time(&e, "started_at")?,
             finished_at: time(&observed, "finished_at")?,
             exit_code: observed["code"].as_i64().unwrap() as i32,
+            assertion_failure: e["assertion_probe"] == true && observed["assertion_failure"] == true,
             log: text(&e, "log")?.into(),
         };
         if let Some(prior) = state.evidence.iter().find(|p| p.id == id) {

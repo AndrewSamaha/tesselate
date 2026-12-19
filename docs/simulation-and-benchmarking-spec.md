@@ -141,13 +141,26 @@ fixtures covers a provider explicitly reporting truncation.
 
 ### 4. Use the next incident to drive the next change
 
-**Decision:** Can we prove a new defect, fix it and keep the proof? Start with
-the pre-fix compile failure mistaken for a behavioral regression. Use the
-existing tiny Git fixture and local validation command. Include an assertion
-failure control, a build failure and a check that passes on both revisions.
-Only the assertion failure followed by a pass demonstrates the intended change.
-Record the failing baseline before changing policy. Ship the reproduction and
-fix together or track the known failure explicitly; never weaken the assertion.
+**Decision:** Can we prove a new defect, fix it and keep the proof? The
+three-case fixture reproduces the pre-fix compile failure that was mistaken for
+behavioral evidence. It runs a real scoped probe on each revision and checks
+finding resolution in the native ledger.
+
+| Probe | Before / after exit codes | Baseline (`4b22eb0`) | Fixed gate |
+| --- | --- | --- | --- |
+| Assertion fails and then passes | `1` / `0` | Resolves | Resolves |
+| Imported module fails to parse, then loads and passes | `1` / `0` | Incorrectly resolves | Inconclusive; no resolution |
+| Assertion passes on both revisions | `0` / `0` | No resolution | No resolution |
+
+The baseline was measured before changing either gate. The fixed fixture also
+tries submitting an unsupported assertion claim and resolving findings directly
+against the inconclusive evidence; both are rejected. To rerun after building:
+
+```sh
+for case in probe-assertion probe-build-failure probe-always-passes; do
+  bun omp/run-tests.ts "reasoning-$case" || exit 1
+done
+```
 
 Repeat this pattern for the next incident: one failing case, one focused fix,
 one before/after result. Prefer a fast unit test for a local rule and one

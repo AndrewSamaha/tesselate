@@ -2192,6 +2192,7 @@ fn shared_plan_evidence_fixture() -> (Fixture, RegressionPlan, CheckEvidence) {
         started_at: now,
         finished_at: now,
         exit_code: 1,
+        assertion_failure: false,
         log: "/fixture/probe.log".into(),
     };
     (f, plan, evidence)
@@ -2427,7 +2428,9 @@ fn driver_can_import_verified_probe_with_full_coverage_without_rewriting_old_exe
     let before = f.state();
     let state = f.command_as(&f.driver, Command::DriverRepair { repair:fixture.repair.clone() }).unwrap().value;
     assert_eq!(state.evidence.len(),1); assert_eq!(state.evidence[0].finding_ids.len(),2);
-    assert_eq!(state.evidence[0].exit_code,1); assert!(state.resolutions.is_empty());
+    assert_eq!(state.evidence[0].exit_code,1);
+    assert!(!state.evidence[0].assertion_failure, "legacy imports preserve evidence without certifying assertions");
+    assert!(state.resolutions.is_empty());
     assert_eq!(state.checkpoints,before.checkpoints); assert_eq!(state.attempts,before.attempts);
     let record: ControllerRecord = f.db.load(EntityKind::ControllerRecord,&f.run.0.to_string()).unwrap().unwrap().0;
     assert_eq!(record.record,fixture.original);

@@ -237,6 +237,8 @@ pub struct CheckEvidence {
     pub started_at: DateTime<Utc>,
     pub finished_at: DateTime<Utc>,
     pub exit_code: i32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub assertion_failure: bool,
     pub log: String,
 }
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -1985,6 +1987,9 @@ pub fn execute(
             d.acknowledged = true;
         }
         Command::Evidence { evidence } => {
+            if evidence.assertion_failure {
+                driver::verify_assertion_evidence(db, &run, evidence, &mut guards)?;
+            }
             admit_check_evidence(&mut state, evidence)?;
         }
     }
@@ -2129,6 +2134,9 @@ if let Some(id) = &evidence.regression_plan {
 }
 if evidence.dirty {
     return Err(invalid("dirty validation evidence worktree"));
+}
+if evidence.assertion_failure && (evidence.purpose != CheckPurpose::RegressionBefore || evidence.exit_code != 1) {
+    return Err(invalid("assertion evidence requires a pre-fix probe with exit 1"));
 }
 if evidence.finished_at < evidence.started_at {
     return Err(invalid("validation evidence finished before it started"));

@@ -234,6 +234,11 @@ if(role==='supervisor') {
     cp.execFileSync('git',['-C',cwd,'add','README.md']);
   }
   if(round>=3 && process.env.FIXTURE_SUPERVISION==='1'){fs.writeFileSync(path.join(cwd,'regression.test.cjs'),"require('node:assert/strict').match(require('node:fs').readFileSync('feature.txt','utf8'),/feature.txt is committed/);\n");cp.execFileSync('git',['-C',cwd,'add','regression.test.cjs']);}
+  const regressionCase = process.env.FIXTURE_REGRESSION_CASE;
+  if (regressionCase === 'probe-build-failure') {
+    fs.writeFileSync(path.join(cwd,'fixture-module.cjs'),round===1?'module.exports = ;\n':'module.exports = true;\n');
+    cp.execFileSync('git',['-C',cwd,'add','fixture-module.cjs']);
+  }
   if(process.env.FIXTURE_NEW_REGRESSION==='1' && round>1) {
     const brief=JSON.parse(prompt.split('Controller-approved current correction/clarification for this attempt (not evidence of completion): ')[1].split('\n')[0]);
     fs.mkdirSync(path.join(cwd,'.tesselate-regressions'),{recursive:true});
@@ -246,7 +251,9 @@ if(role==='supervisor') {
       if(!existing){const isB=round===3 && !correction.finding_groups.some(g=>g.finding_ids.some(id=>(process.env.FIXTURE_HOLD_A==='1' ? (brief.corrections[0].finding_groups.flatMap(x=>x.finding_ids).includes(id)):false)));
         const source=isB?"require('node:assert/strict').doesNotMatch(require('node:fs').readFileSync('feature.txt','utf8'),/BAD/);\n":"require('node:assert/strict').match(require('node:fs').readFileSync('feature.txt','utf8'),/feature.txt is committed/);\n";
         const tracking=process.env.FIXTURE_SHARED_REGRESSION==='1' ? "require('node:fs').appendFileSync(require('node:path').join(process.env.FIXTURE_STATE,'regression-executions.jsonl'),JSON.stringify({cwd:process.cwd()})+'\\n');\n" : "";
-        fs.writeFileSync(path.join(cwd,pathName),tracking+source);cp.execFileSync('git',['-C',cwd,'add',pathName]);
+        const probe = regressionCase === 'probe-build-failure' ? "require('node:assert/strict').equal(require('../fixture-module.cjs'), true);\n"
+          : regressionCase === 'probe-always-passes' ? "require('node:assert/strict').ok(require('node:fs').readFileSync('feature.txt','utf8').length);\n" : source;
+        fs.writeFileSync(path.join(cwd,pathName),tracking+probe);cp.execFileSync('git',['-C',cwd,'add',pathName]);
         console.log('TESSELATE_REGRESSION '+JSON.stringify({action_id:correction.action_id,path:pathName,command:'node '+pathName}));
       }
     }
@@ -1023,7 +1030,7 @@ function recoveryCounts(stateDir: string, call: (op: string, params: unknown) =>
   };
 }
 
-export async function runReasoningSmoke(binary: string, capacity = 2, missingAck = false, detached = false, escalate = false, transition?: "verdict-feedback" | "verdict-unrepairable" | "verdict-truncated" | "verdict-legacy-cap" | "verdict-rate-limited" | "verdict-unknown-transport" | "scoped-recheck" | "response-recovery" | "response-auto" | "response-bound" | "delegated-policy" | "phase" | "adopt" | "timeout" | "final-only" | "retrieval" | "retrieval-notes" | "retrieval-repeat" | "correction-dispatch" | "crash-correction-dispatch" | "soft" | "crash-ack" | "crash-apply" | "crash-review" | "crash-reserve" | "crash-final-ack" | "crash-disposition" | "crash-validation" | "crash-complete" | "clarification" | "adopt-decline" | "adopt-verification" | "global-stop" | "crash-reservation-commit" | "crash-terminal-projection" | "new-regression" | "cross-round" | "two-corrections" | "alternative" | "crash-validation-live" | "crash-terminal-failure" | "review-policy" | "alternative-groups" | "crash-validation-reservation" | "launcher-recovery" | "public-status" | "fixture-repair" | "fixture-ambiguity" | "happy-path" | "stock-guidance" | "stock-cancel" | "stock-squad" | "stock-mismatched-ack" | "stock-unknown" | "checkpoint-recovery" | "shared-regression" | "shared-regression-crash" | "shared-regression-partial" | "shared-regression-legacy" | "driver-repair" | "readiness-reassessment" | "default-worker-deadline" | "resume-reconciliation" | "resume-pending-checkpoints" | "resume-auto-recovery" | "resume-malformed-recovery" | "resume-malformed-bound", observeRecovery?: (observation: RecoveryObservation) => void, comparison?: { modulesDir: string; expect: "stopped" | "admitted" }): Promise<void> {
+export async function runReasoningSmoke(binary: string, capacity = 2, missingAck = false, detached = false, escalate = false, transition?: "probe-assertion" | "probe-build-failure" | "probe-always-passes" | "verdict-feedback" | "verdict-unrepairable" | "verdict-truncated" | "verdict-legacy-cap" | "verdict-rate-limited" | "verdict-unknown-transport" | "scoped-recheck" | "response-recovery" | "response-auto" | "response-bound" | "delegated-policy" | "phase" | "adopt" | "timeout" | "final-only" | "retrieval" | "retrieval-notes" | "retrieval-repeat" | "correction-dispatch" | "crash-correction-dispatch" | "soft" | "crash-ack" | "crash-apply" | "crash-review" | "crash-reserve" | "crash-final-ack" | "crash-disposition" | "crash-validation" | "crash-complete" | "clarification" | "adopt-decline" | "adopt-verification" | "global-stop" | "crash-reservation-commit" | "crash-terminal-projection" | "new-regression" | "cross-round" | "two-corrections" | "alternative" | "crash-validation-live" | "crash-terminal-failure" | "review-policy" | "alternative-groups" | "crash-validation-reservation" | "launcher-recovery" | "public-status" | "fixture-repair" | "fixture-ambiguity" | "happy-path" | "stock-guidance" | "stock-cancel" | "stock-squad" | "stock-mismatched-ack" | "stock-unknown" | "checkpoint-recovery" | "shared-regression" | "shared-regression-crash" | "shared-regression-partial" | "shared-regression-legacy" | "driver-repair" | "readiness-reassessment" | "default-worker-deadline" | "resume-reconciliation" | "resume-pending-checkpoints" | "resume-auto-recovery" | "resume-malformed-recovery" | "resume-malformed-bound", observeRecovery?: (observation: RecoveryObservation) => void, comparison?: { modulesDir: string; expect: "stopped" | "admitted" }): Promise<void> {
   binary = resolve(binary);
   const root = realpathSync(mkdtempSync(join(tmpdir(), "tesselate-reasoning-")));
   const repo = join(root, "sample"), state_dir = join(root, "state"), bin = join(root, "bin");
@@ -1033,7 +1040,8 @@ export async function runReasoningSmoke(binary: string, capacity = 2, missingAck
   const sharedRegression = ["shared-regression","shared-regression-crash","shared-regression-partial","shared-regression-legacy","driver-repair","checkpoint-recovery"].includes(transition!);
   const defaultWorkerDeadline = transition === "default-worker-deadline";
   const responseRecovery = ["response-recovery", "response-auto", "response-bound"].includes(transition!);
-  const env = { FIXTURE_VERDICT_FEEDBACK: verdictFeedback ? transition === "verdict-unrepairable" ? transition : "verdict-feedback" : "", FIXTURE_RESPONSE_CORRECTION: responseRecovery ? "1" : "0", FIXTURE_DELEGATED_POLICY:transition==="delegated-policy"?"1":"0", FIXTURE_RECOVERY_ALWAYS_MALFORMED:transition==="resume-malformed-bound"?"1":"0", FIXTURE_RECOVERY_MALFORMED:["resume-malformed-recovery","resume-malformed-bound"].includes(transition!)?"1":"0", FIXTURE_LOOSE_RECOVERY:["resume-auto-recovery","resume-malformed-recovery","resume-malformed-bound"].includes(transition!)?"1":"0", FIXTURE_RESUME_RECONCILIATION:["resume-reconciliation","resume-pending-checkpoints","resume-auto-recovery","resume-malformed-recovery","resume-malformed-bound"].includes(transition!)?"1":"0", FIXTURE_SHARED_REGRESSION:sharedRegression?"1":"0", FIXTURE_PARTIAL_RECONCILIATION:transition==="shared-regression-partial"?"1":"0", FIXTURE_CANCEL:transition==="stock-cancel"?"1":"0", FIXTURE_BAD_ACK:transition==="stock-mismatched-ack"?"1":"0", FIXTURE_HAPPY_PATH: ["delegated-policy","happy-path","readiness-reassessment","default-worker-deadline"].includes(transition!) ? "1" : "0", FIXTURE_FIXTURE_REPAIR: ["fixture-repair","fixture-ambiguity"].includes(transition!) ? "1" : "0", FIXTURE_FIXTURE_AMBIGUITY: transition === "fixture-ambiguity" ? "1" : "0", FIXTURE_MULTI_GROUP: (sharedRegression || ["alternative-groups","correction-dispatch","crash-correction-dispatch"].includes(transition!)) ? "1" : "0", FIXTURE_CORRECTION_DISPATCH: ["correction-dispatch","crash-correction-dispatch"].includes(transition!) ? "1" : "0", TESSELATE_WORKER:"0", PATH: `${bin}:${process.env.PATH}`, TESSELATE_WORKSPACE_ROOT: root, FIXTURE_STATE: state_dir, FIXTURE_CUSTOM_WORKFLOW: "1", FIXTURE_SUPERVISION: "1", FIXTURE_SUPERVISION_CORRECTION: ["delegated-policy","happy-path","readiness-reassessment","default-worker-deadline"].includes(transition!) ? "0" : "1", FIXTURE_MISSING_ACK: missingAck ? "1" : "0", FIXTURE_VALIDATION_STALL:transition==="crash-validation-live"?"1":"0", FIXTURE_RETRY_REVIEW:transition==="crash-terminal-failure"?"1":"0", FIXTURE_NEW_REGRESSION:(sharedRegression || ["new-regression","cross-round","two-corrections"].includes(transition!))?"1":"0", FIXTURE_MULTI_DEFECT:["cross-round","two-corrections"].includes(transition!)?"1":"0", FIXTURE_HOLD_A:transition==="two-corrections"?"1":"0", FIXTURE_CLARIFICATION:transition==="clarification"?"1":"0", FIXTURE_SOFT:transition==="soft"?"1":"0", FIXTURE_REASONING_RETRIEVAL:["retrieval","retrieval-notes","retrieval-repeat"].includes(transition!)?"1":"0", FIXTURE_RETRIEVAL_NOTES:transition==="retrieval-notes"?"1":"0", FIXTURE_RETRIEVAL_REPEAT:transition==="retrieval-repeat"?"1":"0", FIXTURE_FINAL_ONLY:transition==="final-only"?"1":"0", FIXTURE_TIMEOUT:["timeout","delegated-policy"].includes(transition!)?"1":"0", FIXTURE_ESCALATE: escalate ? "1" : "0", ...(detached ? { FREEHAND_HOME: join(root, "freehand-home") } : {}) };
+  const regressionCase = transition?.startsWith("probe-") ? transition : "";
+  const env = { FIXTURE_REGRESSION_CASE: regressionCase, FIXTURE_VERDICT_FEEDBACK: verdictFeedback ? transition === "verdict-unrepairable" ? transition : "verdict-feedback" : "", FIXTURE_RESPONSE_CORRECTION: responseRecovery ? "1" : "0", FIXTURE_DELEGATED_POLICY:transition==="delegated-policy"?"1":"0", FIXTURE_RECOVERY_ALWAYS_MALFORMED:transition==="resume-malformed-bound"?"1":"0", FIXTURE_RECOVERY_MALFORMED:["resume-malformed-recovery","resume-malformed-bound"].includes(transition!)?"1":"0", FIXTURE_LOOSE_RECOVERY:["resume-auto-recovery","resume-malformed-recovery","resume-malformed-bound"].includes(transition!)?"1":"0", FIXTURE_RESUME_RECONCILIATION:["resume-reconciliation","resume-pending-checkpoints","resume-auto-recovery","resume-malformed-recovery","resume-malformed-bound"].includes(transition!)?"1":"0", FIXTURE_SHARED_REGRESSION:sharedRegression?"1":"0", FIXTURE_PARTIAL_RECONCILIATION:transition==="shared-regression-partial"?"1":"0", FIXTURE_CANCEL:transition==="stock-cancel"?"1":"0", FIXTURE_BAD_ACK:transition==="stock-mismatched-ack"?"1":"0", FIXTURE_HAPPY_PATH: ["delegated-policy","happy-path","readiness-reassessment","default-worker-deadline"].includes(transition!) ? "1" : "0", FIXTURE_FIXTURE_REPAIR: ["fixture-repair","fixture-ambiguity"].includes(transition!) ? "1" : "0", FIXTURE_FIXTURE_AMBIGUITY: transition === "fixture-ambiguity" ? "1" : "0", FIXTURE_MULTI_GROUP: (sharedRegression || ["alternative-groups","correction-dispatch","crash-correction-dispatch"].includes(transition!)) ? "1" : "0", FIXTURE_CORRECTION_DISPATCH: ["correction-dispatch","crash-correction-dispatch"].includes(transition!) ? "1" : "0", TESSELATE_WORKER:"0", PATH: `${bin}:${process.env.PATH}`, TESSELATE_WORKSPACE_ROOT: root, FIXTURE_STATE: state_dir, FIXTURE_CUSTOM_WORKFLOW: "1", FIXTURE_SUPERVISION: "1", FIXTURE_SUPERVISION_CORRECTION: ["delegated-policy","happy-path","readiness-reassessment","default-worker-deadline"].includes(transition!) ? "0" : "1", FIXTURE_MISSING_ACK: missingAck ? "1" : "0", FIXTURE_VALIDATION_STALL:transition==="crash-validation-live"?"1":"0", FIXTURE_RETRY_REVIEW:transition==="crash-terminal-failure"?"1":"0", FIXTURE_NEW_REGRESSION:(regressionCase || sharedRegression || ["new-regression","cross-round","two-corrections"].includes(transition!))?"1":"0", FIXTURE_MULTI_DEFECT:["cross-round","two-corrections"].includes(transition!)?"1":"0", FIXTURE_HOLD_A:transition==="two-corrections"?"1":"0", FIXTURE_CLARIFICATION:transition==="clarification"?"1":"0", FIXTURE_SOFT:transition==="soft"?"1":"0", FIXTURE_REASONING_RETRIEVAL:["retrieval","retrieval-notes","retrieval-repeat"].includes(transition!)?"1":"0", FIXTURE_RETRIEVAL_NOTES:transition==="retrieval-notes"?"1":"0", FIXTURE_RETRIEVAL_REPEAT:transition==="retrieval-repeat"?"1":"0", FIXTURE_FINAL_ONLY:transition==="final-only"?"1":"0", FIXTURE_TIMEOUT:["timeout","delegated-policy"].includes(transition!)?"1":"0", FIXTURE_ESCALATE: escalate ? "1" : "0", ...(detached ? { FREEHAND_HOME: join(root, "freehand-home") } : {}) };
   const previous = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
   Object.assign(process.env, env);
   try {
@@ -1725,6 +1733,45 @@ catch(error){if(String(error).includes("Readiness requires the recorded"))proces
       return;
     }
     const snapshot = (id:string) => JSON.parse(cli("--credential-file",credential_file,"call","tesselate.v1.supervision.snapshot","--params",JSON.stringify({run_id:id})));
+    if (regressionCase) {
+      let failure: unknown;
+      try { await ext.startFeature(config, repo, spec, { ...ui, select: async (question, choices) => { if (/alternative|scoped regression/i.test(question)) throw new Error("Fixture does not authorize alternatives"); return ui.select(question, choices); } }, undefined, { graph }); }
+      catch (error) { failure = error; }
+      if (!existsSync(join(state_dir, "omp-runs"))) throw failure ?? new Error("Missing fixture run");
+      const id = readdirSync(join(state_dir, "omp-runs")).find(ext.isRunId)!;
+      const record = ext.workflowRecord(config, repo, id);
+      const state = snapshot(id);
+      assert.equal(state.regression_plans.length, 1);
+      const plan = state.regression_plans[0];
+      const evidence = state.evidence.filter(item => item.regression_plan === plan.id);
+      const before = evidence.find(item => item.purpose === "regression_before");
+      const after = evidence.find(item => item.purpose === "regression_after");
+      assert.equal(before?.exit_code, regressionCase === "probe-always-passes" ? 0 : 1);
+      assert.equal(after?.exit_code, 0);
+      const resolutions = state.resolutions.filter(item => item.action_id === plan.action_id);
+      console.log(JSON.stringify({ regressionCase, before: before.exit_code, after: after.exit_code,
+        assertion_failure: before.assertion_failure === true, resolutions: resolutions.length, phase: record.phase }));
+      assert.equal(before.assertion_failure === true, regressionCase === "probe-assertion");
+      if (regressionCase === "probe-assertion") {
+        assert.ifError(failure);
+        assert.equal(resolutions.length, 1);
+        assert.equal(record.phase, "done");
+      } else {
+        assert.equal(resolutions.length, 0, "an inconclusive pre-fix probe cannot resolve a finding");
+        assert.notEqual(record.phase, "done");
+        const question = String(failure ?? record.pending_input?.question);
+        assert.match(question, regressionCase === "probe-build-failure" ? /inconclusive/ : /pre-fix check passed/);
+        const decide = (command: unknown) => cli("--credential-file", credential_file, "call", "tesselate.v1.supervision.command",
+          "--params", JSON.stringify({ run_id: id, expected_version: state.version, command }), "--idempotency-key", randomUUID());
+        assert.throws(() => decide({ kind: "resolve_findings", resolution: { action_id: plan.action_id,
+          finding_ids: plan.finding_ids, candidate: after.candidate, evidence_ids: [before.id, after.id] } }), /requires a recorded pre-fix assertion failure/);
+        if (regressionCase === "probe-build-failure") {
+          assert.match(readFileSync(before.log, "utf8"), /SyntaxError/);
+          assert.throws(() => decide({ kind: "evidence", evidence: { ...before, assertion_failure: true } }), /does not match the controller receipt/);
+        }
+      }
+      return;
+    }
     const assertSharedRegression = (record:any, state:any) => {
       const action=state.actions.find((a:any)=>a.decision.decision.action==="correct" && a.decision.finding_groups.length);
       assert.equal(action.decision.finding_groups.length,2,"two separate original finding groups");

@@ -342,6 +342,17 @@ new implementation run and not permission to fabricate a pass.
   explicit independent assessments for each resolved group. A may resolve while
   unrelated B still rejects the current candidate; omission alone proves nothing.
   Behavioral fixes require action/finding-specific fail-before/pass-after probes.
+  The pre-fix exit must carry a verified behavioral assertion receipt. A plain
+  nonzero exit (including build, dependency or runtime failure) is inconclusive;
+  a green pre-fix run did not reproduce the issue. Currently the controller
+  observes uncaught `node:assert` failures from direct `node <script>` probes.
+  Scripts that catch errors, use other test runners, or delegate the check to a
+  subprocess need an equivalent direct assertion or a separately authorized
+  verification alternative. Do not make a build error count by asserting on its
+  exit code. Existing receipts without this observation remain auditable but
+  cannot establish a new behavioral resolution. Previously recorded resolutions
+  are not rewritten. Final validation still uses its approved command and
+  normal exit-status rule.
   A newly committed regular test under `.tesselate-regressions/` can be recorded
   using a `TESSELATE_REGRESSION` manifest with `action_id`, `path`, and its exact
   `node <path>` or `bun <path>` command. The controller pins its payload/source,
