@@ -96,6 +96,28 @@ it is refused. After the launch is committed, a missing receipt is ambiguous
 and does not authorize a replacement. Older reservations without this marker
 keep the existing recovery rules.
 
+## Finding Verification Basis
+
+For a completed supervised run, detailed `feature status` derives
+`finding_verification` from the recorded disposition events, current submitted
+commits, review rounds and reviewer submissions of tasks contributing to the
+delivered commit. Each finding keeps its disposition, reason and recording actor.
+It is `independently_reviewed` only when the required number of distinct
+non-author reviewers explicitly assessed that finding in passing reviews on the
+exact current commit, after the disposition was recorded. Accepted exceptions
+remain accepted. A missing or ambiguous disposition, incomplete or older review,
+missing event, or insufficient reviewer count is `not_independently_verified`;
+that does not imply that someone inspected it or that it is wrong.
+
+New completion summaries give counts; detailed status gives the individual
+findings and event and round references. If the evidence cannot be read, status
+and the summary say it is unavailable rather than inventing a basis. The report
+is limited to 100 tasks, 1,000 findings, and 10 pages of 100 records per queried
+history; if a limit is reached, inspect the original evidence instead. Older completion
+summaries may not have a captured report; detailed status derives it
+from the retained history. This is a reporting view, not a new completion gate,
+and it does not alter findings, dispositions or review verdicts.
+
 ## Correction Briefs At Dispatch
 
 For supervised coding, the current dispatch checkpoint and applicable applied
@@ -330,6 +352,18 @@ the native recovery receipt records the source and released IDs. Supervisor
 packets mark that answer as inactive history and include the release provenance.
 A free-text retry reason alone cannot release a human pause. Pending questions
 and product decisions still require their exact answer through `feature resolve`.
+
+Detailed `feature status` includes `checkpoint_supersessions`, linking each
+superseded checkpoint to any recorded replacement. When exactly one Driver repair
+receipt names the checkpoint, its actor, reason, event, time, and human source
+are shown. Other paths and missing or ambiguous receipts report attribution as
+unavailable; a replacement link alone does not establish who acted or why.
+
+If an open attempt has no terminal receipt and may still launch or run, the
+reconciliation refusal identifies its attempt, worker, role and deadline. Keep
+its output, do not launch a replacement, and retry reconciliation when a verified
+terminal receipt is available or after the deadline. Reconciliation does not
+itself authorize a replacement or override other safety gates.
 
 Every pending replacement assessment refreshes its packet and evidence version
 from current coordinator facts before its remaining attempt starts, including

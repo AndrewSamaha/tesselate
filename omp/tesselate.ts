@@ -41,7 +41,7 @@ type RunSummary = { started_at?: string; deadline_extensions?: Array<{hours:numb
   outcome?: { reason: string } | null; comparison?: { workflow: Workflow; candidates: [string, string]; winner?: Winner | null } };
 type RepairResult = { run: RunSummary; task: TaskState };
 type TaskState = { result?: string; id: string; status: string; attempts?: number; owner?:string; submitted_commits?:Array<{repository_id:string;commit_id:string}> };
-type ReviewState = Review & { recheck_of?: string; id:string; task_id?:string; candidate?:{repository_id:string;commit_id:string}; task_author?:string; required_reviewers?:number; round_id: string; reviewer: string; findings: Array<Review["findings"][number] & { id: string }> };
+type ReviewState = Review & { event_id?: string; recheck_of?: string; id:string; task_id?:string; candidate?:{repository_id:string;commit_id:string}; task_author?:string; required_reviewers?:number; round_id: string; reviewer: string; findings: Array<Review["findings"][number] & { id: string }> };
 type Recheck = { source_round_id: string; dispositions: Array<{ finding_id: string; disposition: string; reason: string }> };
 type RoundState = { previous_finding_ids?: string[]; recheck?: Recheck; id: string; round: number; commit_refs?:Array<{repository_id:string;commit_id:string}> };
 type WorkspaceState = { id: string; path: string };
@@ -90,6 +90,7 @@ export type RunRecord = TaskLane & ValidationState & {
   capacity_waits?: Record<string, {role: string; since: string; reason: "execution-capacity"}>;
   failed_worker_attempts?: Record<string, number>;
   probes?:Record<string,ValidationState>;
+  finding_verification?: FindingVerificationSummary;
   pending_input?: { kind: string; question: string; choices?: string[] };
   nudge_error?: string;
   supervisor_contexts?: Record<string, SupervisorCarryForward>;
@@ -864,7 +865,7 @@ type SupervisionSnapshot = {
   recovery_previews?:RecoveryPreview[];
   review_corrections?: ReviewCorrection[];
   review_correction_preview?: CorrectionPreview;
-  driver_repairs?:Array<{event_id:string;at:string;reason:string;human_source?:string;released_holds?:string[];superseded_checkpoints:string[];replacement_checkpoints:string[]}>;
+  driver_repairs?:Array<{event_id:string;actor?:string;at:string;reason:string;human_source?:string;released_holds?:string[];superseded_checkpoints:string[];replacement_checkpoints:string[]}>;
   authorization_grants?: Array<{id:string;human_source:string;reason:string;scope:{actions:string[];review_seconds_max?:number;run_extension_hours_max?:number;review_quorum_min?:number};issued_at:string;expires_at:string;one_shot:boolean;consumed_at?:string|null;revoked_at?:string|null;actor:string}>;
   review_quorum?: number;
   attempts_per_label?: number;
@@ -978,6 +979,95 @@ export function selectReadinessReviews(task:TaskState, rounds:RoundState[], revi
   }
   return eligible.map(r=>({...r,task_id:task.id,candidate:head,task_author:task.owner,required_reviewers:required, ...(round.recheck ? {recheck_of:round.recheck.source_round_id} : {})}));
 }
+type DispositionEvent = { event_id: string; sequence?: number; event_type: string; task_id?: string; actor?: { id?: string; role?: string };
+  payload?: { review_id?: string; round_id?: string; passed?: boolean;
+    dispositions?: Array<{ finding_id: string; disposition: string; reason: string }> } };
+
+export function summarizeFindingVerification(task: TaskState, rounds: RoundState[], reviews: ReviewState[],
+  events: DispositionEvent[], required: number) {
+  const head = task.submitted_commits?.at(-1);
+  const current = rounds.reduce<RoundState | undefined>((latest, round) => !latest || round.round > latest.round ? round : latest, undefined);
+  const matchesCandidate = Boolean(head && current?.commit_refs && canonical(current.commit_refs) === canonical(task.submitted_commits));
+  const canVerify = task.status === "completed" && Boolean(task.owner) && matchesCandidate && Number.isSafeInteger(required) && required >= 2;
+  const findings = new Map<string, ReviewState["findings"][number]>();
+  for (const review of reviews) for (const finding of review.findings) {
+    if (findings.has(finding.id)) throw new Error(`Duplicate finding identity ${finding.id}; verification basis is unavailable.`);
+    findings.set(finding.id, finding);
+  }
+  return [...findings.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([id, finding]) => {
+    const dispositions = events.filter(event => event.event_type === "review.findings_dispositioned" && event.task_id === task.id)
+      .flatMap(event => (event.payload?.dispositions ?? []).filter(item => item.finding_id === id).map(item => ({ event, item })));
+    const disposition = dispositions.length === 1 ? dispositions[0] : undefined;
+    const dispositionSequence = disposition?.event.sequence;
+    const assessments = canVerify && Number.isSafeInteger(dispositionSequence) ? reviews.filter(review => {
+      const submission = events.find(event => event.event_id === review.event_id && event.event_type === "review.submitted" && event.task_id === task.id);
+      return Number.isSafeInteger(submission?.sequence) && submission!.sequence! > dispositionSequence!
+        && submission?.actor?.id === review.reviewer && submission.payload?.review_id === review.id
+        && submission.payload?.round_id === review.round_id && submission.payload?.passed === true
+        && review.round_id === current!.id && review.id && review.reviewer && review.reviewer !== task.owner
+        && review.passed && !review.findings.length && !review.unverified?.length
+        && review.resolved_findings?.some(item => item.finding_id === id && item.reason?.trim());
+    }) : [];
+    const reviewers = [...new Set(assessments.map(review => review.reviewer))].sort();
+    const verified = Boolean(disposition && reviewers.length >= required);
+    return { task_id: task.id, finding_id: id, location: finding.location, severity: finding.severity,
+      disposition: disposition?.item.disposition ?? null, disposition_reason: disposition?.item.reason ?? null,
+      disposition_event_id: disposition?.event.event_id ?? null, recorded_by: disposition?.event.actor?.id ?? null,
+      basis: verified ? "independently_reviewed" : "not_independently_verified",
+      review_round_id: verified ? current!.id : null, reviewer_count: reviewers.length,
+      required_reviewers: required, candidate: head ?? null };
+  });
+}
+
+type FindingVerification = { status: "available"; delivered_commit: string; findings: ReturnType<typeof summarizeFindingVerification> }
+  | { status: "unavailable"; reason: string };
+type FindingVerificationSummary = { status: "available"; delivered_commit: string; independently_reviewed: number; not_independently_verified: number }
+  | { status: "unavailable"; reason: string };
+
+async function findingVerification(config: Config, record: RunRecord): Promise<FindingVerification> {
+  if (!record.last_head) throw new Error("The delivered commit is unavailable.");
+  const bounded = async <T>(operation: string, params: Record<string, unknown>): Promise<T[]> => {
+    const items: T[] = [];
+    let after: string | null = null;
+    for (let pages = 0; pages < 10; pages++) {
+      const page = await call<Page<T>>(config, config.supervisor_credential_file, operation, { ...params, page: { limit: 100, after } });
+      if (!Array.isArray(page.items) || (page.next_cursor !== null && typeof page.next_cursor !== "string")) throw new Error(`Invalid ${operation} page`);
+      items.push(...page.items);
+      if (page.next_cursor === null) return items;
+      after = page.next_cursor;
+    }
+    throw new Error(`Finding verification exceeded the bounded ${operation} history; inspect recorded evidence directly.`);
+  };
+  const tasks = await bounded<TaskState>("tasks.list", { run_id: record.run_id });
+  if (tasks.length > 100) throw new Error("Finding verification exceeds the 100-task status limit; inspect recorded evidence directly.");
+  const findings: ReturnType<typeof summarizeFindingVerification> = [];
+  for (const task of tasks) {
+    const head = task.submitted_commits?.at(-1);
+    if (!head || head.repository_id !== record.repository_id) continue;
+    try { execFileSync("git", ["-C",record.repository,"merge-base","--is-ancestor",head.commit_id,record.last_head], { stdio:"pipe" }); }
+    catch (error) { if ((error as {status?: number}).status === 1) continue; throw error; }
+    const lane = Object.values(record.graph?.lanes ?? {}).find(l => l.task_id === task.id)
+      ?? record.comparison?.lanes.find(l => l.task_id === task.id) ?? record;
+    const rounds = await bounded<RoundState>("reviews.rounds.list",{task_id:task.id});
+    const reviews = await bounded<ReviewState>("reviews.list",{task_id:task.id});
+    const events = await bounded<DispositionEvent>("timeline.read",{scope:{run_id:record.run_id,task_id:task.id}});
+    findings.push(...summarizeFindingVerification(task,rounds,reviews,events,Math.max(record.graph?.min_reviewers ?? 0,reviewerCount(record,lane))));
+    if (findings.length > 1000) throw new Error("Finding verification exceeds the 1000-finding status limit; inspect recorded evidence directly.");
+  }
+  return { status: "available", delivered_commit: record.last_head, findings };
+}
+
+async function captureFindingVerification(config: Config, record: RunRecord): Promise<void> {
+  if (!record.spec.supervision?.enabled) return;
+  const evidence = await findingVerification(config, record)
+    .catch(error => ({ status: "unavailable" as const, reason: cleanError(error) }));
+  if (evidence.status === "unavailable") record.finding_verification = evidence;
+  else record.finding_verification = { status: "available", delivered_commit: evidence.delivered_commit,
+    independently_reviewed: evidence.findings.filter(item => item.basis === "independently_reviewed").length,
+    not_independently_verified: evidence.findings.filter(item => item.basis !== "independently_reviewed").length };
+
+}
+
 async function recordedReadinessReviews(config:Config,record:RunRecord):Promise<ReviewState[]> {
   if(!record.last_head) throw new Error("Readiness requires an exact delivered candidate.");
   const tasks=await listed<TaskState>(config,config.supervisor_credential_file,"tasks.list",{run_id:record.run_id});
@@ -2396,7 +2486,8 @@ function publicCorrection(plan: ReviewCorrection, transportAvailable = Boolean(c
     missing_ref: plan.missing_ref, unverified_count: plan.unverified_count, issue: reviewCorrectionIssue(plan), model: plan.model, transport_available: requiresTransport ? transportAvailable : undefined,
     ...(!plan.review_hash && requiresTransport && !transportAvailable ? { transport_blocker: "correction_transport_unavailable" } : {}),
     state: plan.review_hash ? "validated" : plan.blocked ? "blocked" : plan.turns.at(-1) && !plan.turns.at(-1)?.result ? "reserved" : "pending",
-    blocked: plan.blocked, remaining_calls: plan.review_hash || plan.blocked ? 0 : Math.max(0, plan.budget.calls - plan.turns.length), deadline: plan.deadline,
+    blocked: plan.blocked, calls_used: plan.turns.length, calls_limit: plan.budget.calls,
+    remaining_calls: plan.review_hash || plan.blocked ? 0 : Math.max(0, plan.budget.calls - plan.turns.length), deadline: plan.deadline,
     retry: plan.retry,
     turns: plan.turns.map(({ ordinal, result, usage, reserved_at, received_at, provider }) => ({ ordinal, result: result?.code, usage, reserved_at, received_at, provider })) };
 }
@@ -3604,6 +3695,7 @@ async function integrate(config: Config, record: RunRecord): Promise<void> {
   await mutate(config, record, "runs.complete", { run_id: record.run_id, outstanding_integration_steps: [] }, "complete-run");
   faultInjector?.("after-run-completion");
   await cli(config, config.supervisor_credential_file, ["artifact", "export", "--run-id", record.run_id]);
+  await captureFindingVerification(config, record);
   record.phase = "done"; record.error = undefined; record.finished_at ??= new Date().toISOString(); save(record, config);
 }
 
@@ -3634,6 +3726,7 @@ async function supervise(config: Config, record: RunRecord, ui: UIOps): Promise<
         if (!state.checkpoints.some(c => c.status === "applied" && c.proposal?.decision.action === "ready" && c.candidate?.commit_id === record.last_head)) throw new Error("Completed run lacks exact durable readiness; preserve and reconcile.");
       }
       await cli(config,config.supervisor_credential_file,["artifact","export","--run-id",record.run_id]);
+      await captureFindingVerification(config, record);
       record.phase="done";record.error=undefined;record.finished_at ??= new Date().toISOString();save(record,config);writeCompletion(config,record);return record;
     }
     if (current?.limits) { record.limits = current.limits; if (record.comparison) record.comparison.limits = current.limits; save(record, config); }
@@ -4194,7 +4287,11 @@ function completionSummary(record: RunRecord): string {
     const validation = record.validation_passed ? "validation passed" : "validation not verified";
     const exempt = (record.graph?.graph.nodes ?? []).filter(node => node.kind === "code" && node.reviews === "none").map(node => node.id);
     const review = exempt.length ? `; not independently reviewed: ${exempt.join(", ")}` : "";
-    return `Tesselate run ${record.run_id}: done. Integration branch ${record.branch}${head}; ${validation}${review}. No push or main merge.`;
+    const evidence = record.finding_verification;
+    const basis = evidence?.status === "available" && evidence.delivered_commit === record.last_head
+      ? `; finding dispositions: ${evidence.independently_reviewed} independently reviewed, ${evidence.not_independently_verified} not independently verified`
+      : record.spec.supervision?.enabled ? "; finding verification basis unavailable" : "";
+    return `Tesselate run ${record.run_id}: done. Integration branch ${record.branch}${head}; ${validation}${review}${basis}. No push or main merge.`;
   }
   if (record.error) return `Tesselate run ${record.run_id} paused: ${record.error}`;
   const waiting = record.graph?.waiting;
@@ -4628,6 +4725,19 @@ async function pendingPrompt(config: Config, record: RunRecord, limits?: Limits)
   return { ...pending, id: promptId({ runId: record.run_id }, pending.kind, pending.question, pending.choices) };
 }
 
+export function checkpointSupersessions(state: Pick<SupervisionSnapshot, "checkpoints" | "driver_repairs">) {
+  return state.checkpoints.filter(checkpoint => checkpoint.status === "superseded").map(checkpoint => {
+    const receipts = (state.driver_repairs ?? []).filter(receipt => receipt.superseded_checkpoints.includes(checkpoint.id));
+    const receipt = receipts.length === 1 ? receipts[0] : undefined;
+    return {
+      checkpoint_id: checkpoint.id,
+      replacement_checkpoint_ids: state.checkpoints.filter(candidate => candidate.supersedes === checkpoint.id).map(candidate => candidate.id),
+      attribution: receipt ? { source: "driver_repair" as const, event_id: receipt.event_id, actor: receipt.actor ?? null,
+        at: receipt.at, reason: receipt.reason, human_source: receipt.human_source ?? null } : { source: "unavailable" as const },
+    };
+  });
+}
+
 export async function workflowStatus(config: Config, repo: string, id?: string) {
   const root = join(config.state_dir, "omp-runs");
   const entries = existsSync(root) ? readdirSync(root) : [];
@@ -4716,7 +4826,9 @@ export async function workflowStatus(config: Config, repo: string, id?: string) 
           const diagnosis = provider?.finish_reason ? `Provider finish reason: ${provider.finish_reason}.`
             : provider ? `Provider HTTP status: ${provider.http_status}.`
             : last?.usage?.output_tokens === plan.budget.output_tokens ? `Provider reported ${plan.budget.output_tokens} output tokens (the cap), but no finish reason was saved.` : "";
-          issue = { ...issue, message: `${issue.message} Correction stopped: ${plan.blocked}. ${diagnosis}`.trim() };
+          const budget = plan.blocked === "correction_calls_exhausted"
+            ? `Correction used ${plan.turns.length} of ${plan.budget.calls} allowed calls; no further correction calls are available. Preserve the original response and review evidence for human inspection.` : "";
+          issue = { ...issue, message: `${issue.message} Correction stopped: ${plan.blocked}. ${diagnosis} ${budget}`.trim() };
           if (mayRepair && !plan.retry && last?.result?.code === "transport_failed" && plan.turns.length < plan.budget.calls) {
             const outputTokens = plan.blocked === "correction_rate_limited" ? plan.budget.output_tokens : 2048;
             try {
@@ -4753,9 +4865,11 @@ export async function workflowStatus(config: Config, repo: string, id?: string) 
         remedy: rejection.remedy === "preview" ? "inspect the response recovery preview" : rejection.remedy === "resume" ? "resume the queued correction" : rejection.remedy === "retry-preview" ? "inspect the bounded transport retry preview" : "no automatic response correction is currently available" },
       remedies: [...(feedback.some(p => p.status === "rejected" && p.remedy === "resume") ? ["resume queued response corrections"] : []), ...(eligible.length ? ["feature repair response_recovery preview"] : []), ...(retryCandidates.length ? ["feature repair response_recovery retry preview"] : [])],
     } : undefined;
+    const verification = record.phase === "done" && record.spec.supervision?.enabled
+      ? await findingVerification(config, record).catch(error => ({ status: "unavailable", reason: cleanError(error) })) : undefined;
     const answerStatus = prompt && status && { ...status, remedies: ["resume"], blocked: {
       condition: "a person must decide", object: prompt.id, remedy: "Show waiting.question and choices, then resume with answers keyed by waiting.id" } };
-    return { ...runs[0], ...(correctionStatus ? {status: correctionStatus, attention: attentionSignal({run_id:id, updated:runs[0].updated, ...correctionStatus})} : {}), ...(feedback.length ? {submission_feedback: feedback} : {}), ...(summary.length || eligible.length ? { response_corrections: { plans: summary, preview_candidates: eligible, retry_candidates: retryCandidates, metrics: correctionMetrics(summary) } } : {}), ...(prompt && answerStatus ? { waiting: prompt, status: answerStatus,
+    return { ...runs[0], ...(state ? { checkpoint_supersessions: checkpointSupersessions(state) } : {}), ...(verification ? { finding_verification: verification } : {}), ...(correctionStatus ? {status: correctionStatus, attention: attentionSignal({run_id:id, updated:runs[0].updated, ...correctionStatus})} : {}), ...(feedback.length ? {submission_feedback: feedback} : {}), ...(summary.length || eligible.length ? { response_corrections: { plans: summary, preview_candidates: eligible, retry_candidates: retryCandidates, metrics: correctionMetrics(summary) } } : {}), ...(prompt && answerStatus ? { waiting: prompt, status: answerStatus,
       attention: attentionSignal({run_id:id, updated:runs[0].updated, ...answerStatus}) } : {}), spec: record.spec, graph: record.graph?.graph, results: record.graph?.results,
       output_set: record.graph?.graph.output !== undefined,
       ...(record.graph && !record.graph.graph.output && record.graph.waiting?.kind === "batch"

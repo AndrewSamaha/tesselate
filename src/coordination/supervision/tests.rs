@@ -1031,6 +1031,12 @@ fn reconcile_refuses_an_unreceipted_launch_before_its_deadline() {
         format!("{error}").contains("inside its deadline"),
         "{error}"
     );
+    let message = error.to_string();
+    assert!(message.contains(&attempt.id.to_string()), "{message}");
+    assert!(message.contains(&attempt.label), "{message}");
+    assert!(message.contains(&attempt.deadline_at.to_string()), "{message}");
+    assert!(message.contains("do not launch a replacement"), "{message}");
+    assert!(message.contains("retry reconciliation"), "{message}");
     assert_eq!(f.state().attempts[0].outcome, AttemptOutcome::Running);
 }
 
