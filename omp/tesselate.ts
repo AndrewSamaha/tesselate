@@ -2154,22 +2154,24 @@ type CorrectionBudget = { calls: number; input_tokens: number; output_tokens: nu
 type CorrectionUsage = { input_tokens: number | null; cached_tokens: number | null; output_tokens: number | null; cost_usd: number | null };
 type DispositionPatch = { ref: number; reason: string };
 type CorrectionResult = { code: "patch"; patch: DispositionPatch } | { code: "clarify_verdict"; passed: false } | { code: "invalid_patch" | "insufficient_evidence" | "transport_failed" | "transport_unavailable" | "input_budget_exceeded" | "expired" };
-type CorrectionTurn = { ordinal: number; request_hash: string; receipt_hash?: string; result?: CorrectionResult; usage?: CorrectionUsage; reserved_at: string; received_at?: string };
+type CorrectionProviderOutcome = { http_status: number; finish_reason: string | null };
+type CorrectionRetry = { cause: string; ordinal: number; output_tokens: number; prior_deadline?: string; prior_receipt_hash: string; reason: string; requested_by: string; authorized_at: string };
+type CorrectionTurn = { ordinal: number; request_hash: string; receipt_hash?: string; result?: CorrectionResult; usage?: CorrectionUsage; reserved_at: string; received_at?: string; provider?: CorrectionProviderOutcome };
 type ReviewCorrection = { attempt_id: string; task_id: string; round_id: string; reviewer: string; response_hash: string; log_hash: string; model?: string;
   commit_refs: Array<{repository_id: string; commit_id: string}>; scoped_dispositions: Array<{finding_id: string; disposition: string}>;
   diagnostic: "missing_array" | "missing_assessment" | "pass_with_unverified"; path: string; missing_ref?: number; unverified_count?: number; budget: CorrectionBudget; review_hash?: string;
-  turns: CorrectionTurn[]; blocked?: string; deadline?: string; queued_at: string };
+  turns: CorrectionTurn[]; blocked?: string; deadline?: string; queued_at: string; retry?: CorrectionRetry };
 type CorrectionPreview = { hash: string; plans: ReviewCorrection[] };
-type CorrectionRequest = { mode: "preview" | "apply"; attempt_ids: string[]; preview_hash?: string };
+type CorrectionRequest = { mode: "preview" | "apply"; attempt_ids: string[]; preview_hash?: string; retry?: { output_tokens: number } };
 
 export type SubmissionIssue = { code: string; path?: string; message: string };
 export type SubmissionFeedback = { contract: "submission-feedback/v1"; role: string; attempt_id: string; assignment: string } & (
   { status: "accepted"; receipt_id: string } |
-  { status: "rejected"; issue: SubmissionIssue; remedy?: "preview" | "resume" }
+  { status: "rejected"; issue: SubmissionIssue; remedy?: "preview" | "retry-preview" | "resume" }
 );
 
 function submissionFeedback(role: string, attempt_id: string, assignment: string, outcome:
-  { status: "accepted"; receipt_id: string } | { status: "rejected"; issue: SubmissionIssue; remedy?: "preview" | "resume" }): SubmissionFeedback {
+  { status: "accepted"; receipt_id: string } | { status: "rejected"; issue: SubmissionIssue; remedy?: "preview" | "retry-preview" | "resume" }): SubmissionFeedback {
   return { contract: "submission-feedback/v1", role, attempt_id, assignment, ...outcome };
 }
 
@@ -2296,20 +2298,28 @@ function correctionPacket(plan: ReviewCorrection, assignment: string, review: Re
   const prior_diagnostic = plan.turns.at(-1)?.result?.code === "invalid_patch" ? (clarify
     ? 'Only {"passed":false} or {"insufficient_evidence":true} is permitted; all unverified checks remain.'
     : "The patch must use the exact ref and verbatim supporting excerpt, with no other fields.") : undefined;
-  const user = JSON.stringify({ feedback, original_summary: review.summary, prior_diagnostic,
+  const retry = plan.retry?.ordinal === plan.turns.length + 1 ? plan.retry : undefined;
+  const transport_feedback = retry?.cause.includes("truncation") || retry?.cause === "output_truncated"
+    ? "The previous attempt returned no usable answer at its output limit. Return the requested JSON directly and keep the answer brief." : undefined;
+  const user = JSON.stringify({ feedback, original_summary: review.summary, prior_diagnostic, transport_feedback,
     ...(clarify ? { original_verdict: review.passed, unverified: review.unverified } : { ref: plan.missing_ref, recorded_disposition: disposition }) });
   const packet = { model: transport.providerModel, messages: [{ role: "system", content: system }, { role: "user", content: user }],
-    max_tokens: plan.budget.output_tokens, n: 1, stream: false };
+    max_tokens: retry?.output_tokens ?? plan.budget.output_tokens, n: 1, stream: false };
   const text = JSON.stringify(packet);
   return { text, fits: Buffer.byteLength(text) + 256 <= plan.budget.input_tokens };
 }
 
-export async function invokeCorrection(transport: NonNullable<ReturnType<typeof correctionTransport>>, packet: string, milliseconds: number, diagnostic: ReviewCorrection["diagnostic"] = "missing_assessment"): Promise<{ result: CorrectionResult; usage?: CorrectionUsage }> {
+export async function invokeCorrection(transport: NonNullable<ReturnType<typeof correctionTransport>>, packet: string, milliseconds: number, diagnostic: ReviewCorrection["diagnostic"] = "missing_assessment"): Promise<{ result: CorrectionResult; usage?: CorrectionUsage; provider?: CorrectionProviderOutcome }> {
+  let provider: CorrectionProviderOutcome | undefined;
   if (milliseconds <= 0) return { result: { code: "expired" } };
   try {
     const response = await fetch(transport.url, { method: "POST", headers: { "content-type": "application/json", ...(transport.key ? { authorization: `Bearer ${transport.key}` } : {}) },
       body: packet, signal: AbortSignal.timeout(milliseconds), redirect: "error" });
-    if (!response.ok || !response.body) return { result: { code: "transport_failed" } };
+    provider = { http_status: response.status, finish_reason: null };
+    if (!response.ok || !response.body) {
+      await response.body?.cancel().catch(() => undefined);
+      return { result: { code: "transport_failed" }, provider };
+    }
     const reader = response.body.getReader();
     const pieces: Uint8Array[] = [];
     let bytes = 0;
@@ -2317,7 +2327,7 @@ export async function invokeCorrection(transport: NonNullable<ReturnType<typeof 
       const chunk = await reader.read();
       if (chunk.done) break;
       bytes += chunk.value.byteLength;
-      if (bytes > 24 * 1024) { await reader.cancel(); return { result: { code: "transport_failed" } }; }
+      if (bytes > 24 * 1024) { await reader.cancel(); return { result: { code: "transport_failed" }, provider }; }
       pieces.push(chunk.value);
     }
     const reply = parseUniqueJson(Buffer.concat(pieces).toString("utf8")) as { model?: string; choices?: Array<{ finish_reason?: string; message?: { content?: string; tool_calls?: unknown; function_call?: unknown } }>;
@@ -2326,22 +2336,24 @@ export async function invokeCorrection(transport: NonNullable<ReturnType<typeof 
     const usage = reply.usage && { input_tokens: integer(reply.usage.prompt_tokens), cached_tokens: integer(reply.usage.prompt_tokens_details?.cached_tokens),
       output_tokens: integer(reply.usage.completion_tokens), cost_usd: typeof reply.usage.cost === "number" && Number.isFinite(reply.usage.cost) && reply.usage.cost >= 0 ? reply.usage.cost : null };
     const choice = reply.choices?.length === 1 ? reply.choices[0] : undefined;
-    if (reply.model !== transport.providerModel || !choice || choice.finish_reason !== "stop" || choice.message?.tool_calls || choice.message?.function_call || typeof choice.message?.content !== "string") {
-      return { result: { code: "transport_failed" }, usage };
+    if (reply.model !== transport.providerModel || !choice || choice.message?.tool_calls != null || choice.message?.function_call != null) {
+      return { result: { code: "transport_failed" }, usage, provider };
     }
+    if (typeof choice.finish_reason === "string" && /^[a-zA-Z0-9_-]{1,64}$/.test(choice.finish_reason)) provider.finish_reason = choice.finish_reason;
+    if (choice.finish_reason !== "stop" || typeof choice.message?.content !== "string") return { result: { code: "transport_failed" }, usage, provider };
     try {
       const patch = parseUniqueJson(choice.message.content) as Partial<DispositionPatch> & { insufficient_evidence?: boolean; passed?: boolean };
-      if (patch && Object.keys(patch).join() === "insufficient_evidence" && patch.insufficient_evidence === true) return { result: { code: "insufficient_evidence" }, usage };
+      if (patch && Object.keys(patch).join() === "insufficient_evidence" && patch.insufficient_evidence === true) return { result: { code: "insufficient_evidence" }, usage, provider };
       if (diagnostic === "pass_with_unverified") {
-        if (patch && Object.keys(patch).join() === "passed" && patch.passed === false) return { result: { code: "clarify_verdict", passed: false }, usage };
-        return { result: { code: "invalid_patch" }, usage };
+        if (patch && Object.keys(patch).join() === "passed" && patch.passed === false) return { result: { code: "clarify_verdict", passed: false }, usage, provider };
+        return { result: { code: "invalid_patch" }, usage, provider };
       }
       if (!patch || Object.keys(patch).sort().join() !== "reason,ref" || !Number.isSafeInteger(patch.ref) || patch.ref! < 1 || typeof patch.reason !== "string" || Buffer.byteLength(patch.reason) > 2000) {
-        return { result: { code: "invalid_patch" }, usage };
+        return { result: { code: "invalid_patch" }, usage, provider };
       }
-      return { result: { code: "patch", patch: { ref: patch.ref!, reason: patch.reason } }, usage };
-    } catch { return { result: { code: "invalid_patch" }, usage }; }
-  } catch { return { result: { code: "transport_failed" } }; }
+      return { result: { code: "patch", patch: { ref: patch.ref!, reason: patch.reason } }, usage, provider };
+    } catch { return { result: { code: "invalid_patch" }, usage, provider }; }
+  } catch { return { result: { code: "transport_failed" }, provider }; }
 }
 
 function publicCorrection(plan: ReviewCorrection, transportAvailable = Boolean(correctionTransport(plan.model))) {
@@ -2351,7 +2363,8 @@ function publicCorrection(plan: ReviewCorrection, transportAvailable = Boolean(c
     ...(!plan.review_hash && requiresTransport && !transportAvailable ? { transport_blocker: "correction_transport_unavailable" } : {}),
     state: plan.review_hash ? "validated" : plan.blocked ? "blocked" : plan.turns.at(-1) && !plan.turns.at(-1)?.result ? "reserved" : "pending",
     blocked: plan.blocked, remaining_calls: plan.review_hash || plan.blocked ? 0 : Math.max(0, plan.budget.calls - plan.turns.length), deadline: plan.deadline,
-    turns: plan.turns.map(({ ordinal, result, usage, reserved_at, received_at }) => ({ ordinal, result: result?.code, usage, reserved_at, received_at })) };
+    retry: plan.retry,
+    turns: plan.turns.map(({ ordinal, result, usage, reserved_at, received_at, provider }) => ({ ordinal, result: result?.code, usage, reserved_at, received_at, provider })) };
 }
 
 function correctionMetrics(plans: ReturnType<typeof publicCorrection>[]) {
@@ -2373,15 +2386,26 @@ async function prepareCorrections(config: Config, record: RunRecord, ids: string
   return supervisionCommand(config, record, command, `response-prepare:${hashText(canonical(command))}`, historical ? driverCredential(config) : undefined);
 }
 
+function retryCorrection(config: Config, record: RunRecord, id: string, reason: string, outputTokens: number, previewHash?: string) {
+  const command = { kind: "retry_review_correction", attempt_id: id, reason, output_tokens: outputTokens, preview_hash: previewHash };
+  return supervisionCommand(config, record, command, `response-retry:${hashText(canonical(command))}`, driverCredential(config));
+}
+
 async function historicResponseRepair(config: Config, record: RunRecord, reason: string, repair: CorrectionRequest) {
   if (!repair || !["apply", "preview"].includes(repair.mode) || !Array.isArray(repair.attempt_ids) || !repair.attempt_ids.every(isRunId)
-      || Object.keys(repair).some(k => !["mode", "attempt_ids", "preview_hash"].includes(k)) || (repair.mode === "apply" ? !/^[0-9a-f]{64}$/.test(repair.preview_hash ?? "") : repair.preview_hash !== undefined)) {
+      || Object.keys(repair).some(k => !["mode", "attempt_ids", "preview_hash", "retry"].includes(k)) || (repair.mode === "apply" ? !/^[0-9a-f]{64}$/.test(repair.preview_hash ?? "") : repair.preview_hash !== undefined)) {
     throw new Error("Supply response_recovery with mode, full attempt UUIDs and a fresh preview_hash for apply.");
   }
   if (record.pending_input || record.graph?.waiting || Object.values(record.workers).some(w => w.pid && !w.attempt?.transport_receipt && running(w))) {
     throw new Error("Response recovery cannot overlap active work or a pending workflow choice.");
   }
-  const state = await prepareCorrections(config, record, repair.attempt_ids, reason, true, repair.preview_hash);
+  const retry = repair.retry;
+  if (retry !== undefined && (!retry || Object.keys(retry).join() !== "output_tokens" || !Number.isInteger(retry.output_tokens) || repair.attempt_ids.length !== 1)) {
+    throw new Error("A transport retry requires one attempt and retry: {output_tokens: <integer>}.");
+  }
+  const state = retry
+    ? await retryCorrection(config, record, repair.attempt_ids[0], reason, retry.output_tokens, repair.preview_hash)
+    : await prepareCorrections(config, record, repair.attempt_ids, reason, true, repair.preview_hash);
   if (repair.mode === "preview") {
     const preview = state.review_correction_preview!;
     return { status: "preview", run_id: record.run_id, preview_hash: preview.hash, attempts: preview.plans.map(p => publicCorrection(p)), resumed: false };
@@ -2423,7 +2447,7 @@ async function correctReview(config: Config, record: RunRecord, worker: Worker, 
       const requestHash = hashText(packet.text);
       const release = await executionPool(record).enter();
       try {
-        const reserved = await supervisionCommand(config, record, { kind: "reserve_review_correction", attempt_id: attempt.id, ordinal, request_hash: requestHash }, `response-reserve:${attempt.id}:${ordinal}`);
+        const reserved = await supervisionCommand(config, record, { kind: "reserve_review_correction", attempt_id: attempt.id, ordinal, request_hash: requestHash }, `response-reserve:${attempt.id}:${ordinal}:${randomUUID()}`);
         plan = reserved.review_corrections!.find(p => p.attempt_id === attempt.id)!;
         const result = await invokeCorrection(transport, packet.text, Math.max(0, Date.parse(plan.deadline!) - Date.now()), plan.diagnostic);
         const tmp = `${path}.${randomUUID()}.tmp`;
@@ -4562,6 +4586,7 @@ export async function workflowStatus(config: Config, repo: string, id?: string) 
     }
     const summary = corrections.map(plan => ({ ...publicCorrection(plan), ...(verdicts.has(`${plan.round_id}:${plan.reviewer}`) ? { state: "admitted" } : {}) }));
     const eligible = [];
+    const retryCandidates = [];
     const feedback: SubmissionFeedback[] = [];
     for (const lane of lanes) {
       for (const [index, actor] of lane.reviewer_actor_ids.entries()) {
@@ -4577,11 +4602,30 @@ export async function workflowStatus(config: Config, repo: string, id?: string) 
         if (lane.phase !== "review" || attempt.result?.outcome !== "invalid_output") continue;
         const plan = corrections.find(p => p.attempt_id === attempt.id);
         let issue = plan ? reviewCorrectionIssue(plan) : submissionIssue(attempt.review_diagnostic ?? "The reviewer response was not accepted.");
-        let remedy: "preview" | "resume" | undefined;
+        let remedy: "preview" | "retry-preview" | "resume" | undefined;
+        if (plan?.blocked) {
+          const last = plan.turns.at(-1);
+          const provider = last?.provider;
+          const diagnosis = provider?.finish_reason ? `Provider finish reason: ${provider.finish_reason}.`
+            : provider ? `Provider HTTP status: ${provider.http_status}.`
+            : last?.usage?.output_tokens === plan.budget.output_tokens ? `Provider reported ${plan.budget.output_tokens} output tokens (the cap), but no finish reason was saved.` : "";
+          issue = { ...issue, message: `${issue.message} Correction stopped: ${plan.blocked}. ${diagnosis}`.trim() };
+          if (mayRepair && !plan.retry && last?.result?.code === "transport_failed" && plan.turns.length < plan.budget.calls) {
+            const outputTokens = plan.blocked === "correction_rate_limited" ? plan.budget.output_tokens : 2048;
+            try {
+              const checked = await retryCorrection(config, record, attempt.id, "Read-only transport retry eligibility check", outputTokens);
+              const candidate = checked.review_correction_preview?.plans[0]?.retry;
+              if (candidate) {
+                remedy = "retry-preview";
+                retryCandidates.push({ attempt_id: attempt.id, label, cause: candidate.cause, ordinal: candidate.ordinal, output_tokens: outputTokens, remedy: "feature repair response_recovery retry preview" });
+              }
+            } catch {}
+          }
+        }
         if (mayRepair && plan && !plan.blocked) {
           const last = plan.turns.at(-1);
           const receiptReady = last && !last.result && existsSync(join(config.state_dir, "omp-runs", id, `response-correction-${attempt.id}-${last.ordinal}.json`));
-          if (plan.review_hash || receiptReady || ((!last || last.result) && correctionTransport(plan.model))) remedy = "resume";
+          if (plan.review_hash || receiptReady || ((!last || last.result) && plan.turns.length < plan.budget.calls && (!plan.deadline || Date.parse(plan.deadline) > Date.now()) && correctionTransport(plan.model))) remedy = "resume";
         } else if (mayRepair && !plan && (repairableReviewIssue(issue.code) || ["invalid_review_schema", "submission_rejected"].includes(issue.code))) {
           try {
             const checked = await prepareCorrections(config, record, [attempt.id], "Read-only submission feedback eligibility check", true);
@@ -4599,12 +4643,12 @@ export async function workflowStatus(config: Config, repo: string, id?: string) 
     const rejection = feedback.find(entry => entry.status === "rejected");
     const correctionStatus = status && !prompt && status.state === "stopped" && rejection?.status === "rejected" ? {
       ...status, blocked: { condition: "a worker submission was not accepted", object: `${rejection.assignment}: ${rejection.issue.message}`,
-        remedy: rejection.remedy === "preview" ? "inspect the response recovery preview" : rejection.remedy === "resume" ? "resume the queued correction" : "no automatic response correction is currently available" },
-      remedies: [...(feedback.some(p => p.status === "rejected" && p.remedy === "resume") ? ["resume queued response corrections"] : []), ...(eligible.length ? ["feature repair response_recovery preview"] : [])],
+        remedy: rejection.remedy === "preview" ? "inspect the response recovery preview" : rejection.remedy === "resume" ? "resume the queued correction" : rejection.remedy === "retry-preview" ? "inspect the bounded transport retry preview" : "no automatic response correction is currently available" },
+      remedies: [...(feedback.some(p => p.status === "rejected" && p.remedy === "resume") ? ["resume queued response corrections"] : []), ...(eligible.length ? ["feature repair response_recovery preview"] : []), ...(retryCandidates.length ? ["feature repair response_recovery retry preview"] : [])],
     } : undefined;
     const answerStatus = prompt && status && { ...status, remedies: ["resume"], blocked: {
       condition: "a person must decide", object: prompt.id, remedy: "Show waiting.question and choices, then resume with answers keyed by waiting.id" } };
-    return { ...runs[0], ...(correctionStatus ? {status: correctionStatus, attention: attentionSignal({run_id:id, updated:runs[0].updated, ...correctionStatus})} : {}), ...(feedback.length ? {submission_feedback: feedback} : {}), ...(summary.length || eligible.length ? { response_corrections: { plans: summary, preview_candidates: eligible, metrics: correctionMetrics(summary) } } : {}), ...(prompt && answerStatus ? { waiting: prompt, status: answerStatus,
+    return { ...runs[0], ...(correctionStatus ? {status: correctionStatus, attention: attentionSignal({run_id:id, updated:runs[0].updated, ...correctionStatus})} : {}), ...(feedback.length ? {submission_feedback: feedback} : {}), ...(summary.length || eligible.length ? { response_corrections: { plans: summary, preview_candidates: eligible, retry_candidates: retryCandidates, metrics: correctionMetrics(summary) } } : {}), ...(prompt && answerStatus ? { waiting: prompt, status: answerStatus,
       attention: attentionSignal({run_id:id, updated:runs[0].updated, ...answerStatus}) } : {}), spec: record.spec, graph: record.graph?.graph, results: record.graph?.results,
       output_set: record.graph?.graph.output !== undefined,
       ...(record.graph && !record.graph.graph.output && record.graph.waiting?.kind === "batch"

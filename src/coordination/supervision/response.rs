@@ -6,6 +6,7 @@ const SCOPE_PREFIX: &str =
 const SCOPE_SUFFIX: &str = ". This is a scoped re-review of the unchanged submission at ";
 const REVIEW_LIMIT: usize = 64 * 1024;
 const VERDICT_CONFLICT: &str = "pass_with_unverified";
+const MAX_RETRY_OUTPUT_TOKENS: u32 = 2048;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -47,6 +48,13 @@ pub enum CorrectionResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
+pub struct CorrectionProviderOutcome {
+    pub http_status: u16,
+    pub finish_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct CorrectionTurn {
     pub ordinal: u32,
     pub reserved_at: DateTime<Utc>,
@@ -55,6 +63,20 @@ pub struct CorrectionTurn {
     pub result: Option<CorrectionResult>,
     pub usage: Option<ModelUsage>,
     pub received_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<CorrectionProviderOutcome>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CorrectionRetry {
+    pub cause: String,
+    pub ordinal: u32,
+    pub output_tokens: u32,
+    pub prior_deadline: Option<DateTime<Utc>>,
+    pub prior_receipt_hash: String,
+    pub reason: String,
+    pub requested_by: ActorId,
+    pub authorized_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -84,6 +106,8 @@ pub struct ReviewCorrection {
     pub review_hash: Option<String>,
     pub turns: Vec<CorrectionTurn>,
     pub blocked: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<CorrectionRetry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -718,6 +742,7 @@ pub(super) fn prepare(
             deadline: None,
             turns: vec![],
             blocked: None,
+            retry: None,
         });
     }
     let hash = digest(&(run.id, &plans))?;
@@ -737,13 +762,144 @@ pub(super) fn validate_source(
         .iter()
         .find(|plan| plan.attempt_id == id)
         .ok_or(CoreError::NotFound)?;
+    check_source(&source, plan, state.current().revision)
+}
+
+fn check_source(source: &Source, plan: &ReviewCorrection, revision: u32) -> CoreResult<()> {
     if source.response_hash != plan.response_hash
+        || source.log_hash != plan.log_hash
+        || source.prompt_hash != plan.prompt_hash
+        || source.reviewer != plan.reviewer
+        || source.model != plan.model
         || digest(&source.round)? != plan.scope_hash
-        || state.current().revision != plan.spec_revision
+        || revision != plan.spec_revision
     {
         return Err(invalid("response correction scope changed"));
     }
     Ok(())
+}
+
+fn transport_cause(provider: Option<&CorrectionProviderOutcome>) -> Option<&'static str> {
+    match provider {
+        Some(p) if p.http_status == 200 && p.finish_reason.as_deref() == Some("length") => {
+            Some("output_truncated")
+        }
+        Some(p) if p.http_status == 429 && p.finish_reason.is_none() => Some("rate_limited"),
+        _ => None,
+    }
+}
+
+fn retry_cause(plan: &ReviewCorrection, turn: &CorrectionTurn) -> Option<&'static str> {
+    if turn.result != Some(CorrectionResult::TransportFailed) {
+        return None;
+    }
+    transport_cause(turn.provider.as_ref()).or_else(|| {
+        (turn.provider.is_none()
+            && turn.usage.as_ref().and_then(|u| u.output_tokens) == Some(plan.budget.output_tokens))
+        .then_some("suspected_output_truncation")
+    })
+}
+
+pub(super) fn preview_retry(
+    db: &Database,
+    run: &Run,
+    state: &SupervisionState,
+    actor: ActorId,
+    id: Uuid,
+    reason: &str,
+    output_tokens: u32,
+    guards: &mut Vec<StatePrecondition>,
+) -> CoreResult<CorrectionPreview> {
+    bounded(reason, 500, "response retry reason")?;
+    if state.attempts.iter().any(|a| {
+        matches!(
+            a.outcome,
+            AttemptOutcome::Reserved | AttemptOutcome::Running | AttemptOutcome::Unknown
+        )
+    }) || state
+        .checkpoints
+        .iter()
+        .any(|c| c.status == CheckpointStatus::NeedsHuman)
+        || state
+            .review_corrections
+            .iter()
+            .any(|p| p.turns.last().is_some_and(|t| t.result.is_none()))
+    {
+        return Err(invalid(
+            "response retry cannot overlap live, ambiguous or human-blocked work",
+        ));
+    }
+    let mut plan = state
+        .review_corrections
+        .iter()
+        .find(|p| p.attempt_id == id)
+        .cloned()
+        .ok_or(CoreError::NotFound)?;
+    let previous = plan
+        .turns
+        .last()
+        .ok_or_else(|| invalid("response retry requires a finished correction call"))?;
+    if plan.retry.is_some()
+        || plan.review_hash.is_some()
+        || plan.model.is_none()
+        || plan.blocked.is_none()
+        || plan.turns.len() as u32 >= plan.budget.calls
+        || previous.ordinal != plan.turns.len() as u32
+    {
+        return Err(invalid("response correction cannot use another call"));
+    }
+    let cause = retry_cause(&plan, previous)
+        .ok_or_else(|| invalid("the saved correction has no retryable transport diagnosis"))?;
+    if !(plan.budget.output_tokens..=MAX_RETRY_OUTPUT_TOKENS).contains(&output_tokens)
+        || (cause == "rate_limited" && output_tokens != plan.budget.output_tokens)
+        || (cause == "suspected_output_truncation" && output_tokens == plan.budget.output_tokens)
+    {
+        return Err(invalid(
+            "retry output cap must stay within policy; suspected truncation requires a higher cap, rate limits keep the original cap",
+        ));
+    }
+    let source = original_response(db, run, state, id, guards)?;
+    check_source(&source, &plan, state.current().revision)?;
+    let path = source.log_path.with_file_name(format!(
+        "response-correction-{id}-{}.json",
+        previous.ordinal
+    ));
+    let bytes = retained_file(&path, 16 * 1024)?;
+    let prior_receipt_hash = fingerprint(&bytes);
+    if previous.receipt_hash.as_deref() != Some(&prior_receipt_hash) {
+        return Err(invalid("saved correction receipt changed"));
+    }
+    let receipt: CorrectionReceipt =
+        serde_json::from_slice(&bytes).map_err(|_| invalid("invalid correction receipt shape"))?;
+    if receipt.attempt_id != id
+        || receipt.ordinal != previous.ordinal
+        || receipt.request_hash != previous.request_hash
+        || Some(&receipt.result) != previous.result.as_ref()
+        || receipt.usage != previous.usage
+        || receipt.provider != previous.provider
+        || Some(receipt.received_at) != previous.received_at
+    {
+        return Err(invalid(
+            "saved correction receipt does not match its recorded turn",
+        ));
+    }
+    plan.retry = Some(CorrectionRetry {
+        cause: cause.into(),
+        ordinal: previous.ordinal + 1,
+        output_tokens,
+        prior_deadline: plan.deadline,
+        prior_receipt_hash,
+        reason: reason.into(),
+        requested_by: actor,
+        authorized_at: DateTime::UNIX_EPOCH,
+    });
+    plan.blocked = None;
+    plan.deadline = None;
+    let hash = digest(&(run.id, run.effective_deadline(), &plan))?;
+    Ok(CorrectionPreview {
+        hash,
+        plans: vec![plan],
+    })
 }
 
 pub(super) fn reserve(
@@ -779,6 +935,7 @@ pub(super) fn reserve(
         result: None,
         usage: None,
         received_at: None,
+        provider: None,
     });
     Ok(())
 }
@@ -792,6 +949,8 @@ struct CorrectionReceipt {
     result: CorrectionResult,
     usage: Option<ModelUsage>,
     received_at: DateTime<Utc>,
+    #[serde(default)]
+    provider: Option<CorrectionProviderOutcome>,
 }
 
 pub(super) fn finish(
@@ -810,12 +969,7 @@ pub(super) fn finish(
         .iter_mut()
         .find(|plan| plan.attempt_id == id)
         .ok_or(CoreError::NotFound)?;
-    if source.response_hash != plan.response_hash
-        || digest(&source.round)? != plan.scope_hash
-        || plan.spec_revision != revision
-    {
-        return Err(invalid("response correction scope changed"));
-    }
+    check_source(&source, plan, revision)?;
     let turn = plan
         .turns
         .last_mut()
@@ -835,14 +989,28 @@ pub(super) fn finish(
         || receipt.request_hash != turn.request_hash
         || receipt.received_at < turn.reserved_at
         || receipt.received_at > Utc::now() + chrono::Duration::seconds(5)
+        || receipt.provider.as_ref().is_some_and(|p| {
+            !(100..=599).contains(&p.http_status)
+                || p.finish_reason.as_ref().is_some_and(|r| {
+                    r.is_empty()
+                        || r.len() > 64
+                        || !r
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                })
+        })
     {
         return Err(invalid("correction receipt does not match its reservation"));
     }
     let usage = receipt.usage;
+    let output_cap = plan
+        .retry
+        .as_ref()
+        .filter(|retry| retry.ordinal == ordinal)
+        .map_or(plan.budget.output_tokens, |retry| retry.output_tokens);
     let over_budget = usage.as_ref().is_some_and(|u| {
         u.input_tokens.is_some_and(|n| n > plan.budget.input_tokens)
-            || u.output_tokens
-                .is_some_and(|n| n > plan.budget.output_tokens)
+            || u.output_tokens.is_some_and(|n| n > output_cap)
     });
     let result = if over_budget || plan.deadline.is_none_or(|d| receipt.received_at > d) {
         CorrectionResult::Expired
@@ -892,7 +1060,14 @@ pub(super) fn finish(
         CorrectionResult::InvalidPatch if ordinal < plan.budget.calls => None,
         CorrectionResult::InvalidPatch => Some("correction_calls_exhausted".into()),
         CorrectionResult::InsufficientEvidence => Some("insufficient_evidence".into()),
-        CorrectionResult::TransportFailed => Some("correction_transport_failed".into()),
+        CorrectionResult::TransportFailed => Some(
+            match transport_cause(receipt.provider.as_ref()) {
+                Some("output_truncated") => "correction_output_truncated",
+                Some("rate_limited") => "correction_rate_limited",
+                _ => "correction_transport_failed",
+            }
+            .into(),
+        ),
         CorrectionResult::TransportUnavailable => Some("correction_transport_unavailable".into()),
         CorrectionResult::InputBudgetExceeded => Some("correction_input_budget_exceeded".into()),
         CorrectionResult::Expired => Some("correction_time_or_token_budget_exhausted".into()),
@@ -901,6 +1076,7 @@ pub(super) fn finish(
     turn.receipt_hash = Some(receipt_hash.into());
     turn.usage = usage;
     turn.received_at = Some(receipt.received_at);
+    turn.provider = receipt.provider;
     Ok(())
 }
 

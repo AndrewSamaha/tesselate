@@ -414,6 +414,7 @@ pub struct CommandRequest {
 pub enum Command {
     DriverRepair { repair: DriverRepair },
     PrepareReviewCorrections { attempt_ids: Vec<Uuid>, reason: String, budget: CorrectionBudget, historical: bool, preview_hash: Option<String> },
+    RetryReviewCorrection { attempt_id: Uuid, reason: String, output_tokens: u32, preview_hash: Option<String> },
     ReserveReviewCorrection { attempt_id: Uuid, ordinal: u32, request_hash: String },
     FinishReviewCorrection { attempt_id: Uuid, ordinal: u32, receipt_hash: String },
     GrantAuthority { grant: GrantRequest },
@@ -847,7 +848,7 @@ pub fn execute(
             | Command::PreviewAlternative { .. }
             | Command::PreviewRecovery { .. }
     );
-    let repairing = matches!(request.command, Command::PrepareReviewCorrections { historical: true, .. } | Command::DriverRepair { .. } | Command::GrantAuthority { .. } | Command::RevokeGrant { .. } | Command::ExtendPolicy { .. } | Command::SetReviewQuorum { .. });
+    let repairing = matches!(request.command, Command::PrepareReviewCorrections { historical: true, .. } | Command::RetryReviewCorrection { .. } | Command::DriverRepair { .. } | Command::GrantAuthority { .. } | Command::RevokeGrant { .. } | Command::ExtendPolicy { .. } | Command::SetReviewQuorum { .. });
     if (!repairing && !resolving && !(presenting && ctx.role() == Role::Driver) && ctx.role() != Role::Supervisor)
         || (resolving && ctx.role() != Role::Driver)
     {
@@ -1107,6 +1108,18 @@ pub fn execute(
                     plan.queued_at = Utc::now();
                     plan
                 }));
+            } else {
+                state.review_correction_preview = Some(preview);
+                return Ok(Mutation { value: state, event_id: mutation_event, replayed: false });
+            }
+        }
+        Command::RetryReviewCorrection { attempt_id, reason, output_tokens, preview_hash } => {
+            let mut preview = response::preview_retry(db, &run, &state, ctx.actor_id(), *attempt_id, reason, *output_tokens, &mut guards)?;
+            if let Some(hash) = preview_hash {
+                if hash != &preview.hash { return Err(invalid("response retry preview changed; inspect it again")); }
+                let mut replacement = preview.plans.remove(0);
+                replacement.retry.as_mut().unwrap().authorized_at = Utc::now();
+                *state.review_corrections.iter_mut().find(|p| p.attempt_id == *attempt_id).ok_or(CoreError::NotFound)? = replacement;
             } else {
                 state.review_correction_preview = Some(preview);
                 return Ok(Mutation { value: state, event_id: mutation_event, replayed: false });
@@ -2003,6 +2016,7 @@ pub fn execute(
     let milestone = match &request.command {
         Command::DriverRepair { .. } => Some("driver-workflow-repaired"),
         Command::PrepareReviewCorrections { .. } => Some("review-correction-queued"),
+        Command::RetryReviewCorrection { .. } => Some("review-correction-retry-authorized"),
         Command::ReserveReviewCorrection { .. } => Some("review-correction-reserved"),
         Command::FinishReviewCorrection { .. } => Some("review-correction-received"),
         Command::GrantAuthority { .. } => Some("driver-authority-granted"),

@@ -210,8 +210,8 @@ correction for one reviewer survives failure or restart of the other.
 
 For new eligible answers run the loop automatically. For historical failures
 require explicit attached-Driver selection and reason. Extend `feature status`
-with per-attempt errors, proposed remedy, remaining budget and activity. Extend
-`feature repair` supports the following operations:
+with per-attempt errors, proposed remedy, remaining budget and activity. `feature repair`
+supports the following operations:
 
 - `response_recovery: {mode: "preview", attempt_ids: [...]}` with `run_id` and
   `reason`: read-only eligibility, exact scope, expected transformations, calls,
@@ -220,6 +220,11 @@ with per-attempt errors, proposed remedy, remaining budget and activity. Extend
   with the same `run_id` and `reason`: verify the preview under the driver lock,
   reject drift, atomically queue only selected eligible repairs, and return an
   audited receipt. Replays return the same receipt. Do not launch workers here.
+- For a stopped transport failure already in the correction ledger, use the
+  same `response_recovery` operation with exactly one attempt and a
+  `retry: {output_tokens: <integer>}` field. Status lists verified options in
+  `response_corrections.retry_candidates`. Preview separately, then apply with
+  the same parameters and `preview_hash`. Neither command calls the model.
 - `feature resume` processes queued corrections before worker replacement. It
   must not retry a blocked reviewer implicitly. Preserve detached execution,
   existing approval boundaries and exact-commit validation. Document these
@@ -331,15 +336,38 @@ Foundation round 6 was recovered successfully. A later Movers review on
 The third response (`c5516613-75ab-4011-bd11-d9c15d275e8b`) reported a pass
 alongside three unverified checks. No verdict was admitted for that attempt.
 
-With the updated coordinator and bridge, check detailed status on the same
-run. `submission_feedback` should report `pass_with_unverified` at `/passed`.
-If the stopped state, SHA, round and two existing receipts still match, run the
-same preview/apply procedure as above with **only the Movers attempt ID** and a
-reason naming the verdict conflict. Configure the original model
-`fw-deepseek-flash-1214` if needed. A valid clarification admits an incomplete
-review with all three checks intact, not a pass. The other reviewers' findings
-still need to be addressed. No manual verdict edits, no replay of Foundation
-approval and no new review round for clarification.
+The first clarification call failed after reporting 512 output tokens (its
+configured cap). The older receipt has no finish reason. With the updated
+coordinator and bridge, detail status should show `pass_with_unverified` at
+`/passed`, and a retry candidate with `suspected_output_truncation`, ordinal 2.
+Verify the run is still stopped, the candidate and attempt match, there are two
+admitted peer verdicts, the Driver is attached, and the run has not expired.
+If the state has advanced, do not replay this procedure.
+
+From Bitwars, with `T`, `STATE` and `RUN` set as in the status example:
+
+```sh
+movers_retry_request() {
+  jq -nc --arg run "$RUN" --arg mode "$1" --arg hash "${2:-}" '
+    {run_id:$run,reason:"Authorize the remaining Movers clarification call after apparent truncation",
+     response_recovery:{mode:$mode,attempt_ids:["c5516613-75ab-4011-bd11-d9c15d275e8b"],
+                        retry:{output_tokens:2048}}}
+    | if $mode == "apply" then .response_recovery.preview_hash = $hash else . end'
+}
+movers_retry_request preview | "$T" --state-dir "$STATE" feature repair --request -
+```
+
+Inspect the preview: one remaining call on the exact Movers candidate, a
+2,048-token cap limited to ordinal 2, and the original receipt and review
+scope unchanged. With approval, pass its exact digest to
+`movers_retry_request apply "$PREVIEW_HASH"` and use the same repair command.
+Then configure the route for the original model `fw-deepseek-flash-1214` and
+resume with only the run ID (no old answers or generic retry flag). Verify the
+new verdict receipt: a valid clarification admits an incomplete review with
+all three checks intact, not a pass. The two peer verdicts and their findings
+still stand. No manual verdict edits, no replay of Foundation approval, and
+no new review round for clarification. If the last call fails or becomes
+ambiguous, report the blocker; do not resend or replace the reviewer.
 
 ## Release tests
 
@@ -360,6 +388,7 @@ answers and a stopped pre-upgrade run. No live run is a test fixture.
 | Crash before launch, after receipt, after validation or after submission; simultaneous apply | Reconcile exactly once or block on ambiguity; no duplicate spend, vote or round. |
 | Historical round-6 pair through readiness | Two admitted reviews, original failures intact, no new coder or full reviewer, unchanged round and submission, correct artifacts and counters. |
 | Movers-style contradictory verdict | Only an explicit incomplete confirmation is admitted. Preserve all three unknowns and both peer receipts, including across a restart; a pass with findings has no repair offer. |
+| Provider length, HTTP 429, and older exact-cap receipt | Preserve the original failure, distinguish confirmed and suspected causes, allow only the remaining call, and replay its saved receipt without a duplicate call. An unrelated transport failure gets no offer. |
 | Ordinary review, substantive rejection and other roles | Existing policy, correction limits, validation and approval boundaries remain intact. |
 
 Run the automatic and historical integration fixtures with:
@@ -368,7 +397,7 @@ Run the automatic and historical integration fixtures with:
 cargo build
 node --experimental-strip-types --input-type=module -e '
   import {runReasoningSmoke} from "./omp/tesselate.test.ts";
-  for (const mode of ["response-recovery", "response-auto", "response-bound", "verdict-feedback", "verdict-unrepairable"]) {
+  for (const mode of ["response-recovery", "response-auto", "response-bound", "verdict-feedback", "verdict-unrepairable", "verdict-truncated", "verdict-legacy-cap", "verdict-rate-limited", "verdict-unknown-transport"]) {
     await runReasoningSmoke(process.cwd()+"/target/debug/tesselate",2,false,false,false,mode);
   }'
 ```

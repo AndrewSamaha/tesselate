@@ -60,6 +60,13 @@ stopped; do not substitute a model or restart the investigation. Consult
 can be replayed. A reservation without a receipt is ambiguous and must not be
 resent. Round, attempt and approval limits are unchanged.
 
+If status lists `response_corrections.retry_candidates` for a finished
+transport failure, use the same preview/apply flow with one attempt and
+`retry: {output_tokens: ...}`. Use the candidate's cap and disclose whether
+truncation was confirmed or suspected. Apply only with authorization, then
+resume separately. This spends the last correction call, not another review.
+A generic resume cannot clear a terminal transport failure.
+
 ## Driver credentials
 
 Driver sessions last 72 hours from issuance or successful renewal; other roles

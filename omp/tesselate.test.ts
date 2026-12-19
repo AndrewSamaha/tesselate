@@ -979,16 +979,17 @@ export async function runWorkflowSmoke(binary: string): Promise<void> {
   }
 }
 
-export async function runReasoningSmoke(binary: string, capacity = 2, missingAck = false, detached = false, escalate = false, transition?: "verdict-feedback" | "verdict-unrepairable" | "scoped-recheck" | "response-recovery" | "response-auto" | "response-bound" | "delegated-policy" | "phase" | "adopt" | "timeout" | "final-only" | "retrieval" | "retrieval-notes" | "retrieval-repeat" | "correction-dispatch" | "crash-correction-dispatch" | "soft" | "crash-ack" | "crash-apply" | "crash-review" | "crash-reserve" | "crash-final-ack" | "crash-disposition" | "crash-validation" | "crash-complete" | "clarification" | "adopt-decline" | "adopt-verification" | "global-stop" | "crash-reservation-commit" | "crash-terminal-projection" | "new-regression" | "cross-round" | "two-corrections" | "alternative" | "crash-validation-live" | "crash-terminal-failure" | "review-policy" | "alternative-groups" | "crash-validation-reservation" | "launcher-recovery" | "public-status" | "fixture-repair" | "fixture-ambiguity" | "happy-path" | "stock-guidance" | "stock-cancel" | "stock-squad" | "stock-mismatched-ack" | "stock-unknown" | "checkpoint-recovery" | "shared-regression" | "shared-regression-crash" | "shared-regression-partial" | "shared-regression-legacy" | "driver-repair" | "readiness-reassessment" | "default-worker-deadline" | "resume-reconciliation" | "resume-pending-checkpoints" | "resume-auto-recovery" | "resume-malformed-recovery" | "resume-malformed-bound"): Promise<void> {
+export async function runReasoningSmoke(binary: string, capacity = 2, missingAck = false, detached = false, escalate = false, transition?: "verdict-feedback" | "verdict-unrepairable" | "verdict-truncated" | "verdict-legacy-cap" | "verdict-rate-limited" | "verdict-unknown-transport" | "scoped-recheck" | "response-recovery" | "response-auto" | "response-bound" | "delegated-policy" | "phase" | "adopt" | "timeout" | "final-only" | "retrieval" | "retrieval-notes" | "retrieval-repeat" | "correction-dispatch" | "crash-correction-dispatch" | "soft" | "crash-ack" | "crash-apply" | "crash-review" | "crash-reserve" | "crash-final-ack" | "crash-disposition" | "crash-validation" | "crash-complete" | "clarification" | "adopt-decline" | "adopt-verification" | "global-stop" | "crash-reservation-commit" | "crash-terminal-projection" | "new-regression" | "cross-round" | "two-corrections" | "alternative" | "crash-validation-live" | "crash-terminal-failure" | "review-policy" | "alternative-groups" | "crash-validation-reservation" | "launcher-recovery" | "public-status" | "fixture-repair" | "fixture-ambiguity" | "happy-path" | "stock-guidance" | "stock-cancel" | "stock-squad" | "stock-mismatched-ack" | "stock-unknown" | "checkpoint-recovery" | "shared-regression" | "shared-regression-crash" | "shared-regression-partial" | "shared-regression-legacy" | "driver-repair" | "readiness-reassessment" | "default-worker-deadline" | "resume-reconciliation" | "resume-pending-checkpoints" | "resume-auto-recovery" | "resume-malformed-recovery" | "resume-malformed-bound"): Promise<void> {
   binary = resolve(binary);
   const root = realpathSync(mkdtempSync(join(tmpdir(), "tesselate-reasoning-")));
   const repo = join(root, "sample"), state_dir = join(root, "state"), bin = join(root, "bin");
-  const verdictFeedback = transition === "verdict-feedback" || transition === "verdict-unrepairable";
+  const verdictFeedback = Boolean(transition?.startsWith("verdict-"));
+  const transportFailure = transition === "verdict-truncated" || transition === "verdict-legacy-cap" || transition === "verdict-rate-limited" || transition === "verdict-unknown-transport";
   const reviewerMinimum = transition === "review-policy" || verdictFeedback ? 3 : 2;
   const sharedRegression = ["shared-regression","shared-regression-crash","shared-regression-partial","shared-regression-legacy","driver-repair","checkpoint-recovery"].includes(transition!);
   const defaultWorkerDeadline = transition === "default-worker-deadline";
   const responseRecovery = ["response-recovery", "response-auto", "response-bound"].includes(transition!);
-  const env = { FIXTURE_VERDICT_FEEDBACK: verdictFeedback ? transition! : "", FIXTURE_RESPONSE_CORRECTION: responseRecovery ? "1" : "0", FIXTURE_DELEGATED_POLICY:transition==="delegated-policy"?"1":"0", FIXTURE_RECOVERY_ALWAYS_MALFORMED:transition==="resume-malformed-bound"?"1":"0", FIXTURE_RECOVERY_MALFORMED:["resume-malformed-recovery","resume-malformed-bound"].includes(transition!)?"1":"0", FIXTURE_LOOSE_RECOVERY:["resume-auto-recovery","resume-malformed-recovery","resume-malformed-bound"].includes(transition!)?"1":"0", FIXTURE_RESUME_RECONCILIATION:["resume-reconciliation","resume-pending-checkpoints","resume-auto-recovery","resume-malformed-recovery","resume-malformed-bound"].includes(transition!)?"1":"0", FIXTURE_SHARED_REGRESSION:sharedRegression?"1":"0", FIXTURE_PARTIAL_RECONCILIATION:transition==="shared-regression-partial"?"1":"0", FIXTURE_CANCEL:transition==="stock-cancel"?"1":"0", FIXTURE_BAD_ACK:transition==="stock-mismatched-ack"?"1":"0", FIXTURE_HAPPY_PATH: ["delegated-policy","happy-path","readiness-reassessment","default-worker-deadline"].includes(transition!) ? "1" : "0", FIXTURE_FIXTURE_REPAIR: ["fixture-repair","fixture-ambiguity"].includes(transition!) ? "1" : "0", FIXTURE_FIXTURE_AMBIGUITY: transition === "fixture-ambiguity" ? "1" : "0", FIXTURE_MULTI_GROUP: (sharedRegression || ["alternative-groups","correction-dispatch","crash-correction-dispatch"].includes(transition!)) ? "1" : "0", FIXTURE_CORRECTION_DISPATCH: ["correction-dispatch","crash-correction-dispatch"].includes(transition!) ? "1" : "0", TESSELATE_WORKER:"0", PATH: `${bin}:${process.env.PATH}`, TESSELATE_WORKSPACE_ROOT: root, FIXTURE_STATE: state_dir, FIXTURE_CUSTOM_WORKFLOW: "1", FIXTURE_SUPERVISION: "1", FIXTURE_SUPERVISION_CORRECTION: ["delegated-policy","happy-path","readiness-reassessment","default-worker-deadline"].includes(transition!) ? "0" : "1", FIXTURE_MISSING_ACK: missingAck ? "1" : "0", FIXTURE_VALIDATION_STALL:transition==="crash-validation-live"?"1":"0", FIXTURE_RETRY_REVIEW:transition==="crash-terminal-failure"?"1":"0", FIXTURE_NEW_REGRESSION:(sharedRegression || ["new-regression","cross-round","two-corrections"].includes(transition!))?"1":"0", FIXTURE_MULTI_DEFECT:["cross-round","two-corrections"].includes(transition!)?"1":"0", FIXTURE_HOLD_A:transition==="two-corrections"?"1":"0", FIXTURE_CLARIFICATION:transition==="clarification"?"1":"0", FIXTURE_SOFT:transition==="soft"?"1":"0", FIXTURE_REASONING_RETRIEVAL:["retrieval","retrieval-notes","retrieval-repeat"].includes(transition!)?"1":"0", FIXTURE_RETRIEVAL_NOTES:transition==="retrieval-notes"?"1":"0", FIXTURE_RETRIEVAL_REPEAT:transition==="retrieval-repeat"?"1":"0", FIXTURE_FINAL_ONLY:transition==="final-only"?"1":"0", FIXTURE_TIMEOUT:["timeout","delegated-policy"].includes(transition!)?"1":"0", FIXTURE_ESCALATE: escalate ? "1" : "0", ...(detached ? { FREEHAND_HOME: join(root, "freehand-home") } : {}) };
+  const env = { FIXTURE_VERDICT_FEEDBACK: verdictFeedback ? transition === "verdict-unrepairable" ? transition : "verdict-feedback" : "", FIXTURE_RESPONSE_CORRECTION: responseRecovery ? "1" : "0", FIXTURE_DELEGATED_POLICY:transition==="delegated-policy"?"1":"0", FIXTURE_RECOVERY_ALWAYS_MALFORMED:transition==="resume-malformed-bound"?"1":"0", FIXTURE_RECOVERY_MALFORMED:["resume-malformed-recovery","resume-malformed-bound"].includes(transition!)?"1":"0", FIXTURE_LOOSE_RECOVERY:["resume-auto-recovery","resume-malformed-recovery","resume-malformed-bound"].includes(transition!)?"1":"0", FIXTURE_RESUME_RECONCILIATION:["resume-reconciliation","resume-pending-checkpoints","resume-auto-recovery","resume-malformed-recovery","resume-malformed-bound"].includes(transition!)?"1":"0", FIXTURE_SHARED_REGRESSION:sharedRegression?"1":"0", FIXTURE_PARTIAL_RECONCILIATION:transition==="shared-regression-partial"?"1":"0", FIXTURE_CANCEL:transition==="stock-cancel"?"1":"0", FIXTURE_BAD_ACK:transition==="stock-mismatched-ack"?"1":"0", FIXTURE_HAPPY_PATH: ["delegated-policy","happy-path","readiness-reassessment","default-worker-deadline"].includes(transition!) ? "1" : "0", FIXTURE_FIXTURE_REPAIR: ["fixture-repair","fixture-ambiguity"].includes(transition!) ? "1" : "0", FIXTURE_FIXTURE_AMBIGUITY: transition === "fixture-ambiguity" ? "1" : "0", FIXTURE_MULTI_GROUP: (sharedRegression || ["alternative-groups","correction-dispatch","crash-correction-dispatch"].includes(transition!)) ? "1" : "0", FIXTURE_CORRECTION_DISPATCH: ["correction-dispatch","crash-correction-dispatch"].includes(transition!) ? "1" : "0", TESSELATE_WORKER:"0", PATH: `${bin}:${process.env.PATH}`, TESSELATE_WORKSPACE_ROOT: root, FIXTURE_STATE: state_dir, FIXTURE_CUSTOM_WORKFLOW: "1", FIXTURE_SUPERVISION: "1", FIXTURE_SUPERVISION_CORRECTION: ["delegated-policy","happy-path","readiness-reassessment","default-worker-deadline"].includes(transition!) ? "0" : "1", FIXTURE_MISSING_ACK: missingAck ? "1" : "0", FIXTURE_VALIDATION_STALL:transition==="crash-validation-live"?"1":"0", FIXTURE_RETRY_REVIEW:transition==="crash-terminal-failure"?"1":"0", FIXTURE_NEW_REGRESSION:(sharedRegression || ["new-regression","cross-round","two-corrections"].includes(transition!))?"1":"0", FIXTURE_MULTI_DEFECT:["cross-round","two-corrections"].includes(transition!)?"1":"0", FIXTURE_HOLD_A:transition==="two-corrections"?"1":"0", FIXTURE_CLARIFICATION:transition==="clarification"?"1":"0", FIXTURE_SOFT:transition==="soft"?"1":"0", FIXTURE_REASONING_RETRIEVAL:["retrieval","retrieval-notes","retrieval-repeat"].includes(transition!)?"1":"0", FIXTURE_RETRIEVAL_NOTES:transition==="retrieval-notes"?"1":"0", FIXTURE_RETRIEVAL_REPEAT:transition==="retrieval-repeat"?"1":"0", FIXTURE_FINAL_ONLY:transition==="final-only"?"1":"0", FIXTURE_TIMEOUT:["timeout","delegated-policy"].includes(transition!)?"1":"0", FIXTURE_ESCALATE: escalate ? "1" : "0", ...(detached ? { FREEHAND_HOME: join(root, "freehand-home") } : {}) };
   const previous = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
   Object.assign(process.env, env);
   try {
@@ -1056,7 +1057,7 @@ process.stdout.write(JSON.stringify({type:'result',status:'done',summary,model:'
 `,{mode:0o755});
     }
     if (verdictFeedback) {
-      const repairable = transition === "verdict-feedback";
+      const repairable = transition !== "verdict-unrepairable";
       ext.setFaultInjectorForTests(point => { if (point === "before-automatic-response-correction") throw new Error("Fixture stopped before feedback dispatch"); });
       await assert.rejects(ext.startFeature(config, repo, spec, ui, undefined, {graph}), repairable ? /Fixture stopped before feedback dispatch/ : /pass_with_findings/);
       const id = readdirSync(join(state_dir,"omp-runs")).find(ext.isRunId)!;
@@ -1098,20 +1099,85 @@ process.stdout.write(JSON.stringify({type:'result',status:'done',summary,model:'
         for await (const chunk of req) chunks.push(chunk);
         const body = JSON.parse(Buffer.concat(chunks).toString());
         calls.push(body);
+        if (calls.length === 1 && transportFailure) {
+          if (transition === "verdict-rate-limited") { res.writeHead(429).end(); return; }
+          res.writeHead(200,{"content-type":"application/json"}).end(JSON.stringify({
+            model: transition === "verdict-unknown-transport" ? "wrong-model" : body.model,
+            choices: [{ finish_reason:"length", message:{content:null} }], usage: {completion_tokens:body.max_tokens},
+          }));
+          return;
+        }
         const patch = calls.length === 1 ? { passed: true } : { passed: false };
-        res.writeHead(200,{"content-type":"application/json"}).end(JSON.stringify({ model:body.model,choices:[{ finish_reason:"stop",message:{content:JSON.stringify(patch)} }] }));
+        res.writeHead(200,{"content-type":"application/json"}).end(JSON.stringify({ model:body.model,
+          choices:[{ finish_reason:"stop",message:{content:JSON.stringify(patch)} }],
+          usage: { completion_tokens: transportFailure && transition !== "verdict-rate-limited" ? 600 : 20 },
+        }));
       });
       await new Promise<void>(resolve=>server.listen(0,"127.0.0.1",resolve));
       try {
         process.env.TESSELATE_CORRECTION_MODEL="fixture-review-model";
         process.env.TESSELATE_CORRECTION_URL=`http://127.0.0.1:${server.address().port}/v1/chat/completions`;
+        const firstReceipt = join(state_dir, "omp-runs", id, `response-correction-${rejected.attempt_id}-1.json`);
+        let previousTurn: unknown;
+        if (transportFailure) {
+          ext.setFaultInjectorForTests(point => {
+            if (point === "after-response-correction-receipt" && transition === "verdict-legacy-cap") {
+              const { provider, ...historicalReceipt } = JSON.parse(readFileSync(firstReceipt, "utf8"));
+              assert.equal(provider.finish_reason, "length");
+              writeFileSync(firstReceipt, JSON.stringify(historicalReceipt));
+            }
+          });
+          const blocker = transition === "verdict-truncated" ? "correction_output_truncated"
+            : transition === "verdict-rate-limited" ? "correction_rate_limited" : "correction_transport_failed";
+          await assert.rejects(ext.resumeRecord(config,load(),ui), new RegExp(blocker));
+          assert.equal(calls.length, 1);
+          assert.equal(reviews().length, 2);
+          const stopped = await ext.workflowStatus(config,repo,id);
+          assert.match(stopped.status.blocked.object, new RegExp(blocker));
+          previousTurn = call("supervision.snapshot",{run_id:id}).review_corrections[0].turns[0];
+          const candidate = stopped.response_corrections.retry_candidates[0];
+          if (transition === "verdict-unknown-transport") {
+            assert.equal(candidate, undefined);
+            await assert.rejects(ext.driverRepair(config,load(),{reason,response_recovery:{mode:"preview",attempt_ids,retry:{output_tokens:1024}}}), /no retryable transport diagnosis/);
+            assert.equal(calls.length, 1);
+            return;
+          }
+          assert.equal(candidate.cause, transition === "verdict-legacy-cap" ? "suspected_output_truncation"
+            : transition === "verdict-rate-limited" ? "rate_limited" : "output_truncated");
+          assert.equal(candidate.ordinal, 2);
+          const provider = stopped.response_corrections.plans[0].turns[0].provider;
+          if (transition === "verdict-truncated") assert.deepEqual(provider, {http_status:200,finish_reason:"length"});
+          if (transition === "verdict-rate-limited") assert.deepEqual(provider, {http_status:429,finish_reason:null});
+          if (transition === "verdict-legacy-cap") assert.equal(provider, undefined);
+          const retry = {output_tokens: transition === "verdict-rate-limited" ? 512 : 1024};
+          if (transition !== "verdict-truncated") {
+            await assert.rejects(ext.driverRepair(config,load(),{reason,response_recovery:{mode:"preview",attempt_ids,retry:{output_tokens:transition === "verdict-rate-limited" ? 1024 : 512}}}), /retry output cap/);
+          }
+          const readOnly = await ext.driverRepair(config,load(),{reason,response_recovery:{mode:"preview",attempt_ids,retry}});
+          const apply = {mode:"apply",attempt_ids,retry,preview_hash:readOnly.preview_hash};
+          assert.equal(readOnly.attempts[0].retry.cause, candidate.cause);
+          assert.equal(readOnly.attempts[0].remaining_calls, 1);
+          await assert.rejects(ext.driverRepair(config,load(),{reason:reason+" changed",response_recovery:apply}), /preview changed/);
+          const originalReceipt = readFileSync(firstReceipt, "utf8");
+          writeFileSync(firstReceipt, originalReceipt+"\n");
+          await assert.rejects(ext.driverRepair(config,load(),{reason,response_recovery:apply}), /receipt changed/);
+          writeFileSync(firstReceipt, originalReceipt);
+          const queued = await ext.driverRepair(config,load(),{reason,response_recovery:apply});
+          assert.equal(queued.attempts[0].retry.output_tokens, retry.output_tokens);
+          assert.equal(calls.length, 1, "preview and apply never dispatch a call");
+          assert.equal(readFileSync(firstReceipt, "utf8"), originalReceipt);
+        }
         ext.setFaultInjectorForTests(point=>{if(point==="after-response-correction-receipt" && calls.length === 2) throw new Error("Crash with clarification receipt");});
         await assert.rejects(ext.resumeRecord(config,load(),ui), /Crash with clarification receipt/);
         assert.equal(reviews().length, 2);
         ext.setFaultInjectorForTests(point => { if (point === "after-round-verdicts") throw new ext.AwaitingInput("Stop before review decision"); });
         await assert.rejects(ext.resumeRecord(config,load(),ui), /Stop before review decision/);
         assert.equal(calls.length,2,"replaying the saved clarification does not call the reviewer again");
-        assert.equal(calls[0].tools,undefined);
+        assert.ok(calls.every(body => body.tools === undefined));
+        if (transportFailure) {
+          assert.equal(calls[1].max_tokens, transition === "verdict-rate-limited" ? 512 : 1024);
+          assert.equal(calls[1].model, calls[0].model);
+        }
         const packet = JSON.parse(calls[0].messages[1].content);
         assert.equal(packet.feedback.contract,"submission-feedback/v1");
         assert.equal(packet.feedback.issue.code,"pass_with_unverified");
@@ -1126,7 +1192,12 @@ process.stdout.write(JSON.stringify({type:'result',status:'done',summary,model:'
         assert.equal(task().attempts,before.attempts);
         assert.equal(call("reviews.rounds.list",{task_id:lane.task_id,page}).items.length,1);
         const state=call("supervision.snapshot",{run_id:id});
-        assert.deepEqual(state.review_corrections[0].turns.map(turn => turn.result.code),["invalid_patch","clarify_verdict"]);
+        assert.deepEqual(state.review_corrections[0].turns.map(turn => turn.result.code),[transportFailure ? "transport_failed" : "invalid_patch","clarify_verdict"]);
+        if (transportFailure) {
+          assert.deepEqual(state.review_corrections[0].turns[0], previousTurn);
+          assert.equal(state.review_corrections[0].retry.ordinal, 2);
+          await assert.rejects(ext.driverRepair(config,load(),{reason,response_recovery:{mode:"preview",attempt_ids,retry:{output_tokens:1024}}}), /cannot use another call/);
+        }
         assert.equal(state.attempts.find(item => item.id === rejected.attempt_id).outcome,"failed");
         assert.equal((await ext.workflowStatus(config,repo,id)).submission_feedback.filter(item => item.status === "accepted").length,3);
       } finally {
