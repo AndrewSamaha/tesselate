@@ -64,6 +64,8 @@ pub struct ExecutionAttempt {
     pub started_at: DateTime<Utc>,
     pub deadline_at: DateTime<Utc>,
     pub outcome: AttemptOutcome,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub launch_fenced: bool,
     pub receipt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_authorized: Option<bool>,
@@ -746,6 +748,7 @@ pub(super) fn apply(
             bounded(&attempt.role, 100, "worker role")?;
             if let Some(prior) = state.attempts.iter().find(|a| a.id == attempt.id) {
                 if prior.label == attempt.label
+                    && prior.launch_fenced == attempt.launch_fenced
                     && prior.started_at == attempt.started_at
                     && prior.deadline_at == attempt.deadline_at
                 {
@@ -803,6 +806,21 @@ pub(super) fn apply(
             }
             state.attempts.push(attempt.clone());
         }
+        Command::BeginAttemptLaunch { attempt_id } => {
+            let attempt = state.attempts.iter().find(|a| a.id == *attempt_id).ok_or(CoreError::NotFound)?;
+            if !attempt.launch_fenced || attempt.outcome != AttemptOutcome::Reserved || attempt.deadline_at <= Utc::now() {
+                return Err(invalid("launch fence requires an open fenced reservation before its deadline"));
+            }
+            let needs_delivery = matches!(attempt.role.as_str(), "coder" | "reviewer");
+            dispatch_state_guard(state, attempt.task_id, needs_delivery)?;
+            if needs_delivery && !state.deliveries.iter().any(|d| {
+                d.attempt_id == *attempt_id && d.stock && !d.blocked && d.spec_revision == state.current().revision
+                    && Some(d.task_id) == attempt.task_id && d.prompt.is_some()
+            }) {
+                return Err(invalid("launch fence requires the current bound worker prompt"));
+            }
+            state.attempts.iter_mut().find(|a| a.id == *attempt_id).expect("attempt checked above").outcome = AttemptOutcome::Running;
+        }
         Command::FinishAttempt {
             attempt_id,
             outcome,
@@ -835,19 +853,13 @@ pub(super) fn apply(
                 }
                 return Err(invalid("terminal attempt outcome is immutable"));
             }
+            if a.launch_fenced && a.outcome == AttemptOutcome::Reserved && *outcome == AttemptOutcome::Succeeded {
+                return Err(invalid("successful output requires crossing the launch fence"));
+            }
             a.outcome = *outcome;
             a.receipt = Some(receipt.clone());
-            // A granted extra round is spent only when its coder actually
-            // succeeds, so an operational failure can be replaced without
-            // inventing another human decision.
-            if *outcome == AttemptOutcome::Succeeded && a.role == "coder" {
-                if let Some(task) = a.task_id {
-                    if let Some(grant) = state.attempt_budget_grants.iter_mut().find(|grant| {
-                        grant.task_id == task && grant.consumed_at.is_none()
-                    }) {
-                        grant.consumed_at = Some(Utc::now());
-                    }
-                }
+            if *outcome == AttemptOutcome::Succeeded {
+                consume_coder_attempt_grant(state, *attempt_id);
             }
         }
         Command::ReconcileAttempt { attempt_id } => {
@@ -862,19 +874,22 @@ pub(super) fn apply(
             ) {
                 return Ok(());
             }
-            // A reservation is also legal input to a dispatch that has not happened yet:
-            // the owner reserves, then binds a prompt, then launches. Closing such a
-            // reservation because it has no delivery yet would kill live work, so an
-            // attempt inside its deadline is only settled from a receipt.
-            if a.deadline_at > Utc::now() && a.receipt.is_none() {
+            if let Some(receipt) = driver::projected_terminal_success(db, run, state, a, guards)? {
+                bounded(&receipt, 2000, "attempt receipt")?;
+                let a = state.attempts.iter_mut().find(|a| a.id == *attempt_id).expect("attempt checked above");
+                a.outcome = AttemptOutcome::Succeeded;
+                a.receipt = Some(receipt);
+                consume_coder_attempt_grant(state, *attempt_id);
+                return Ok(());
+            }
+            let observed_launch = state.deliveries.iter().any(|d| d.attempt_id == *attempt_id && d.has_launch_evidence());
+            let fenced_prelaunch = a.launch_fenced && a.outcome == AttemptOutcome::Reserved && !observed_launch;
+            if a.deadline_at > Utc::now() && a.receipt.is_none() && !fenced_prelaunch {
                 return Err(invalid(
                     "reconciliation-blocked: the attempt is inside its deadline and has no receipt",
                 ));
             }
-            let launched = state
-                .deliveries
-                .iter()
-                .any(|d| d.attempt_id == *attempt_id && d.has_launch_evidence());
+            let may_have_launched = observed_launch || (a.launch_fenced && !fenced_prelaunch);
             let recorded = a
                 .receipt
                 .as_deref()
@@ -930,7 +945,7 @@ pub(super) fn apply(
                         ),
                     )
                 }
-                None if a.receipt.is_none() && !launched => (
+                None if a.receipt.is_none() && !may_have_launched => (
                     AttemptOutcome::Failed,
                     format!("reconciled: no process was launched; reservation from {} closed", a.started_at),
                 ),
@@ -1007,6 +1022,9 @@ pub(super) fn apply(
                     });
                 }
                 Command::ObserveLaunch { log_hash, .. } => {
+                    if attempt.launch_fenced && attempt.outcome != AttemptOutcome::Running {
+                        return Err(invalid("launch evidence requires crossing the launch fence"));
+                    }
                     if !valid_hash(log_hash) {
                         return Err(invalid("invalid launch log hash"));
                     }
@@ -1270,6 +1288,14 @@ pub(super) fn resolve_findings(
     }
     state.resolutions.push(resolution.clone());
     Ok(())
+}
+
+fn consume_coder_attempt_grant(state: &mut SupervisionState, attempt_id: Uuid) {
+    if let Some(task) = state.attempts.iter().find(|a| a.id == attempt_id && a.role == "coder").and_then(|a| a.task_id) {
+        if let Some(grant) = state.attempt_budget_grants.iter_mut().find(|grant| grant.task_id == task && grant.consumed_at.is_none()) {
+            grant.consumed_at = Some(Utc::now());
+        }
+    }
 }
 
 /// Applied budgets survive consumption or expiry of the grant that authorized them.

@@ -20,7 +20,7 @@ export type Spec = { goal: string; acceptance_criteria: string; constraints: str
   accept_provisioning?: boolean; publish_branch?: string; independent_work?:boolean; predecessor_run_id?:string; supervision?: { enabled: true; phase?: "planning" | "implementation"; max_checkpoint_seconds?: number; max_review_seconds?: number; max_worker_seconds?: number; review_soft_seconds?:number; retrieval_limits?:{max_count:number;max_bytes:number;max_seconds:number} } };
 type Workflow = { candidates: 1 | 2; reviewers_per_candidate: number; comparison_reviewers?: 1; winner_approval?: "human" };
 type AttemptResult = { outcome: "interrupted" | "timed_out" | "unknown" | "succeeded" | "invalid_output" | "exit_failure" | "launch_failure" | "no_final_result"; exit_code?: number; failure_code?: "usage_limit_reached" };
-type AttemptSettlement = { label: string; outcome: string; receipt?: string | null };
+type AttemptSettlement = { id: string; label: string; outcome: string; receipt?: string | null };
 type WorkerAttempt = { review_diagnostic?: string; prompt_hash?: string; retry_authorized?: boolean; prompt_path?: string; id: string; model?: string; result?: AttemptResult; manifest_hash?: string; acknowledged?: boolean; finished_at?:string; deadline_at?: string; receipt?: string; transport_receipt?:RunnerReceipt };
 type Worker = { capacity_wait_ms?: number; role: "planner" | "UX designer" | "plan selector" | "design reconciler" | "coder" | "reviewer" | "comparison reviewer" | "advisory" | "decision" | "supervisor"; job_role?: string; cwd: string; credential_file?: string; log: string; session_dir: string; pid?: number; finished?: boolean; assignment?: string; started_at?: string; session_id?: string; attempt?: WorkerAttempt };
 type Heartbeat = { version: 1; run_id: string; agent: string; role: string; assignment: string; status: string; state: "working" | "waiting" | "finished" | "failed" | "stopped"; pid?: number; started_at: string; updated_at: string; working: boolean; error?: string };
@@ -38,7 +38,7 @@ type SelectedPlan = PlanChoice & { proposal: PlanProposal; ux?: UXBrief };
 type Limits = { max_task_retries: number; max_review_rounds: number; max_concurrent_assignments?: number; max_duration_hours?: number };
 type DriverAttachment = { actor_id: string; session_id: string; attached_at: string; detached_at: string | null };
 type RunSummary = { started_at?: string; deadline_extensions?: Array<{hours:number}>; review_seconds?:number; worker_seconds?:number; driver?: DriverAttachment; id: string; status: string; goal: string; limits?: Limits;
-  comparison?: { workflow: Workflow; candidates: [string, string]; winner?: Winner | null } };
+  outcome?: { reason: string } | null; comparison?: { workflow: Workflow; candidates: [string, string]; winner?: Winner | null } };
 type RepairResult = { run: RunSummary; task: TaskState };
 type TaskState = { result?: string; id: string; status: string; attempts?: number; owner?:string; submitted_commits?:Array<{repository_id:string;commit_id:string}> };
 type ReviewState = Review & { recheck_of?: string; id:string; task_id?:string; candidate?:{repository_id:string;commit_id:string}; task_author?:string; required_reviewers?:number; round_id: string; reviewer: string; findings: Array<Review["findings"][number] & { id: string }> };
@@ -57,7 +57,7 @@ type TaskLane = {
   phase: "planning" | "coding" | "review" | "revision" | "integrating" | "comparing" | "failed" | "done";
   review_rejection?: string;
   round: number; last_head?: string; commit_refs?: Array<{ repository_id: string; commit_id: string }>;
-  coder_summary?: string; correction_brief?: string; current_finding_ids?: string[]; resolved_finding_ids?: string[];
+  coder_summary?: string; correction_brief_pin?: CorrectionBriefPin; amendment_reconciliation?: {revision:number;round:number}; current_finding_ids?: string[]; resolved_finding_ids?: string[];
   recheck?: Recheck; round_id?: string; previous_finding_ids: string[]; failure?: string;
 };
 type Candidate = TaskLane & ValidationState & { slot: CandidateSlot };
@@ -881,7 +881,7 @@ type SupervisionSnapshot = {
   milestones?:Array<{id:string;sequence:number;kind:string;at:string}>;
   resolutions?:Array<{action_id:string;finding_ids?:string[]}>;
   previews?: Array<{ id: string; hash: string; evidence_version:string; adoption?:boolean; applied_revision?: number; answer?: { approve: boolean }; specification: SupervisionSnapshot["revisions"][number]["content"]; context: unknown; retained: unknown }> ;
-  attempts?: Array<{id: string; label: string; started_at: string; deadline_at: string; outcome: string; recovery?:Worker}>;
+  attempts?: Array<{id: string; label: string; started_at: string; deadline_at: string; outcome: string; receipt?: string | null; recovery?:Worker}>;
   actions?: Array<{id:string;checkpoint_id:string; candidate?:{repository_id:string;commit_id:string}; task_id?: string; spec_revision: number; decision: SupervisorProposal}>;
   deliveries: Array<{ prompt?: {hash:string;launch_log_hash?:string}; startup_acknowledged: boolean; attempt_id: string; manifest_hash: string; instruction_ids: string[]; acknowledged: boolean; blocked: boolean }>;
 };
@@ -1516,7 +1516,7 @@ async function projectSpecification(config: Config, record: RunRecord, state: Su
         const rounds = await listed<RoundState>(config, config.supervisor_credential_file, "reviews.rounds.list", {task_id:lane.task_id});
         lane.round = Math.max(lane.round, ...rounds.map(r => r.round + 1));
         lane.phase = "revision"; lane.commit_refs = undefined; lane.round_id = undefined;
-        lane.correction_brief = "Reconcile the preserved candidate with the full current specification. Preserve behavior outside the approved amendment; add regression evidence and obtain fresh independent reviews.";
+        lane.amendment_reconciliation = { revision: revision.revision, round: lane.round };
         delete record.graph.results[node];
       }
     }
@@ -1657,17 +1657,20 @@ async function recordAttemptResult(config: Config, record: RunRecord, label: str
 // An open ledger entry is settled from its own evidence: a terminal receipt, or
 // the fact that no process was launched. The coordinator decides; the caller only
 // names the attempt.
+function isPrelaunchSettlement(attempt: AttemptSettlement): boolean {
+  return attempt.outcome === "failed" && Boolean(attempt.receipt?.startsWith("reconciled: no process was launched;"));
+}
 async function reconcileOpenAttempts(config: Config, record: RunRecord): Promise<AttemptSettlement[]> {
   if (!record.spec.supervision?.enabled) return [];
   const snapshot = await supervisionSnapshot(config, record);
   const open = (snapshot?.attempts ?? []).filter(a => ["reserved", "running", "unknown"].includes(a.outcome));
   const blocked: string[] = [];
-  const settled: AttemptSettlement[] = [];
+  const settled: AttemptSettlement[] = (snapshot?.attempts ?? []).filter(isPrelaunchSettlement);
   for (const attempt of open) {
     try {
       const state = await supervisionCommand(config, record, { kind: "reconcile_attempt", attempt_id: attempt.id }, `reconcile:${attempt.id}`);
       const recorded = state.attempts.find(a => a.id === attempt.id);
-      if (recorded) settled.push({ label: attempt.label, outcome: recorded.outcome, receipt: recorded.receipt });
+      if (recorded) settled.push({ id: recorded.id, label: attempt.label, outcome: recorded.outcome, receipt: recorded.receipt });
     }
     catch (error) { blocked.push(`${attempt.label} (${attempt.role}): ${cleanError(error)}`); }
   }
@@ -1691,6 +1694,16 @@ export function effectiveRunDeadline(run?: Pick<RunSummary, "started_at" | "limi
   if (!run?.started_at) return Infinity;
   const hours = (run.limits?.max_duration_hours ?? 1) + (run.deadline_extensions ?? []).reduce((sum, extension) => sum + extension.hours, 0);
   return Date.parse(run.started_at) + hours * 3600_000;
+}
+
+function effectiveDeadlineAt(run?: RunSummary): string | undefined {
+  const deadline = effectiveRunDeadline(run);
+  return Number.isFinite(deadline) && Math.abs(deadline) <= 8.64e15 ? new Date(deadline).toISOString() : undefined;
+}
+
+export function deadlineExtensionNeeded(run?: RunSummary, now = Date.now()): boolean {
+  return run?.status === "active" && effectiveRunDeadline(run) <= now
+    || run?.status === "stopped" && run.outcome?.reason === "run duration limit reached";
 }
 
 export function attemptDeadline(startedAt: string, seconds: number, runDeadline = Infinity, checkpointDeadline = Infinity): string {
@@ -1756,7 +1769,7 @@ async function launchWorker(record: RunRecord, config: Config, label: string, ro
     if (settings) {
       try {
         await supervisionCommand(config, record, {kind:"reserve_attempt", attempt:{id:worker.attempt!.id, label, role, started_at:worker.started_at,
-          deadline_at:worker.attempt!.deadline_at, task_id:(role==="coder" || role==="reviewer")?(record.graph?.lanes[laneForWorker(record,label)] ?? record.comparison?.lanes.find(l=>l.task_id===laneForWorker(record,label)) ?? record).task_id:null, recovery:worker, outcome:"reserved", receipt:null}}, `reserve:${worker.attempt!.id}`);
+          deadline_at:worker.attempt!.deadline_at, launch_fenced:true, task_id:(role==="coder" || role==="reviewer")?(record.graph?.lanes[laneForWorker(record,label)] ?? record.comparison?.lanes.find(l=>l.task_id===laneForWorker(record,label)) ?? record).task_id:null, recovery:worker, outcome:"reserved", receipt:null}}, `reserve:${worker.attempt!.id}`);
       } catch (error) {
         // A rejected reservation never owned a process, so the record must not keep a
         // pending attempt: it would block every later repair as an ambiguous worker.
@@ -1807,6 +1820,7 @@ async function launchWorker(record: RunRecord, config: Config, label: string, ro
     if (!freehand) args.push(prompt);
     const fd = openSync(worker.log, "wx", 0o600);
     let stderr = fd;
+    let launchCommitted = !record.spec.supervision?.enabled;
     try {
       if (freehand) stderr = openSync(`${worker.log}.stderr`, "wx", 0o600);
       const runnerPath = join(config.state_dir, "omp-runs", record.run_id, `runner-${worker.attempt.id}.cjs`);
@@ -1818,6 +1832,11 @@ async function launchWorker(record: RunRecord, config: Config, label: string, ro
         prompt_hash:worker.attempt.prompt_hash,id:worker.attempt.id,manifest:worker.attempt.manifest_hash,
         deadline:worker.attempt.deadline_at,receipt,log:worker.log}), {mode:0o600, flag:"wx"});
       save(record, config);
+      if (record.spec.supervision?.enabled) {
+        await supervisionCommand(config, record, { kind: "begin_attempt_launch", attempt_id: id }, `launch-fence:${id}:${randomUUID()}`);
+        launchCommitted = true;
+      }
+      faultInjector?.(`after-attempt-launch-commit:${role}`);
       const child = spawn(process.execPath, [runnerPath, requestPath], {cwd, env:ensureWorkerEnv(), detached:true, stdio:["ignore",fd,stderr]});
       const { promise, resolve } = Promise.withResolvers<WorkerExit>();
       child.once("error", error => resolve({ error }));
@@ -1829,7 +1848,7 @@ async function launchWorker(record: RunRecord, config: Config, label: string, ro
       liveWorkers.set(child.pid, promise);
       worker.pid = child.pid;
     } catch (error) {
-      await finishAttempt(config, record, label, worker, { outcome: "launch_failure" });
+      if (launchCommitted) await finishAttempt(config, record, label, worker, { outcome: "launch_failure" });
       throw error;
     } finally {
       if (stderr !== fd) closeSync(stderr);
@@ -2731,6 +2750,45 @@ export function unresolvedCorrections(state:Pick<SupervisionSnapshot,"actions"|"
   return (state.actions ?? []).filter(a=>a.task_id===lane.task_id && a.spec_revision===state.revisions.at(-1)!.revision && a.decision.decision.action==="correct")
     .flatMap(action=>(action.decision.finding_groups as CorrectionGroup[]).filter(group=>!group.finding_ids.every(id=>resolved.has(id))&&!state.resolutions?.some(r=>r.action_id===action.id && (!r.finding_ids?.length || group.finding_ids.every(id=>r.finding_ids!.includes(id))))).map(group=>({action,group})));
 }
+type CorrectionBriefPin = { revision: number; round: number; candidate: string | null; checkpoint_id: string; digest: string };
+
+export function approvedCorrectionBrief(state: SupervisionSnapshot,
+  lane: Pick<TaskLane, "task_id" | "round" | "phase" | "resolved_finding_ids" | "amendment_reconciliation">,
+  dispatch: SupervisorProposal, repositoryId: string, candidate: string | null): string | undefined {
+  const revision = state.revisions.at(-1)?.revision;
+  const checkpoint = state.checkpoints.find(item => item.id === dispatch.checkpoint_id);
+  const expectedCandidate = candidate ? { repository_id: repositoryId, commit_id: candidate } : null;
+  if (!revision || !checkpoint || checkpoint.task_id !== lane.task_id || checkpoint.status !== "applied" ||
+      checkpoint.spec_revision !== revision || dispatch.spec_revision !== revision ||
+      canonical(checkpoint.proposal) !== canonical(dispatch) || canonical(checkpoint.candidate ?? null) !== canonical(expectedCandidate) ||
+      canonical(dispatch.candidate) !== canonical(expectedCandidate)) {
+    throw new Error(`Cannot dispatch task ${lane.task_id} round ${lane.round}: checkpoint ${dispatch.checkpoint_id} does not match the approved revision and candidate. Inspect the recorded checkpoint before resuming.`);
+  }
+  const groups = lane.phase === "revision" ? unresolvedCorrections(state, lane) : [];
+  const corrections = groups.map(({ action, group }) => {
+    const origin = state.checkpoints.find(item => item.id === action.checkpoint_id);
+    if (origin?.status !== "applied" || origin.task_id !== lane.task_id || origin.spec_revision !== revision ||
+        action.candidate?.repository_id !== repositoryId || canonical(origin.candidate) !== canonical(action.candidate) ||
+        canonical(origin.proposal) !== canonical(action.decision)) {
+      throw new Error(`Cannot dispatch task ${lane.task_id} round ${lane.round}: correction ${action.id} has no matching applied checkpoint. Inspect its recorded approval before resuming.`);
+    }
+    return { action_id: action.id, correction: action.decision.decision, finding_groups: [group] };
+  });
+  const clarification = dispatch.decision.action === "correct" && !groups.some(({ action }) => action.checkpoint_id === dispatch.checkpoint_id)
+    ? { correction: dispatch.decision, finding_groups: dispatch.finding_groups } : undefined;
+  const amendment = lane.amendment_reconciliation?.revision === revision && lane.amendment_reconciliation.round === lane.round
+    ? "Reconcile the preserved candidate with the full current specification. Preserve behavior outside the approved amendment; add regression evidence and obtain fresh independent reviews." : undefined;
+  if (corrections.length) return JSON.stringify({ corrections, dispatch_clarification: clarification, amendment });
+  if (clarification) return JSON.stringify({ ...clarification, amendment });
+  return amendment;
+}
+
+export function verifyCorrectionBriefPin(prior: CorrectionBriefPin | undefined, next: CorrectionBriefPin, taskId: string): void {
+  if (prior?.revision === next.revision && prior.round === next.round && canonical(prior) !== canonical(next)) {
+    throw new Error(`Cannot dispatch task ${taskId} round ${next.round}: the approved correction brief changed after it was pinned. Inspect checkpoint ${prior.checkpoint_id}; no replacement coder was launched.`);
+  }
+}
+
 export function reviewerReconciliation(state:Pick<SupervisionSnapshot,"actions"|"revisions"|"resolutions"|"regression_plans">,lane:Pick<TaskLane,"task_id"|"resolved_finding_ids">) {
   // action_id is an instruction identifier, never a finding ID. Leaving it in
   // reviewer evidence invited the model to reconcile against it by mistake.
@@ -3028,7 +3086,6 @@ export function restoreRecheck(lane: TaskLane, round: RoundState) {
   lane.commit_refs = round.commit_refs;
   lane.previous_finding_ids = round.previous_finding_ids ?? [];
   lane.recheck = round.recheck;
-  lane.correction_brief = undefined;
   lane.current_finding_ids = [];
 }
 
@@ -3127,9 +3184,23 @@ async function superviseLane(config: Config, record: RunRecord, lane: TaskLane,
           continue;
         }
       }
+      const label = laneKey(lane, `coder-round-${lane.round}`);
+      let correctionBrief: string | undefined;
+      let authoritative: SupervisionSnapshot | undefined;
       if (record.spec.supervision?.enabled) {
-        const dispatch=await supervisorCheckpoint(config,record,`dispatch:${lane.task_id}:${lane.round}`,"before-implementation",lane);
-        if(dispatch.decision.action==="correct") lane.correction_brief=JSON.stringify({correction:dispatch.decision,finding_groups:dispatch.finding_groups});
+        const dispatch = await supervisorCheckpoint(config, record, `dispatch:${lane.task_id}:${lane.round}`, "before-implementation", lane);
+        authoritative = (await supervisionSnapshot(config, record))!;
+        const captured = Boolean(lane.commit_refs?.length && record.workers[label]?.attempt?.result?.outcome === "succeeded");
+        const candidate = captured ? dispatch.candidate?.commit_id ?? null : lane.last_head ?? null;
+        correctionBrief = approvedCorrectionBrief(authoritative, lane, dispatch, record.repository_id, candidate);
+        const pin = { revision: dispatch.spec_revision, round: lane.round, candidate, checkpoint_id: dispatch.checkpoint_id,
+          digest: hashText(correctionBrief ?? "") };
+        verifyCorrectionBriefPin(lane.correction_brief_pin, pin, lane.task_id);
+        if (canonical(lane.correction_brief_pin) !== canonical(pin)) {
+          lane.correction_brief_pin = pin;
+          save(record, config);
+          if (revision) faultInjector?.("after-correction-brief-pin");
+        }
       }
       if (task.status === "revision_required") {
         if (limits && ((task.attempts ?? 0) > limits.max_task_retries || lane.round > limits.max_review_rounds)) {
@@ -3143,17 +3214,9 @@ async function superviseLane(config: Config, record: RunRecord, lane: TaskLane,
       if (task.status !== "coding") await mutate(config, record, "tasks.claim", { task_id: lane.task_id }, laneKey(lane, `claim:${lane.round}`), lane.coder_credential_file);
       await call(config, lane.coder_credential_file, "assignments.lease.renew", { task_id: lane.task_id }, randomUUID());
       leased.add(lane);
-      const label = laneKey(lane, `coder-round-${lane.round}`);
       if (revision && !record.workers[label]) {
         const workspace = await mutate<WorkspaceState>(config, record, "workspaces.request", { task_id: lane.task_id, repository_id: record.repository_id, base_commit: lane.last_head }, laneKey(lane, `workspace:${lane.round}`));
         lane.workspace_id = workspace.id; lane.workspace_dir = workspace.path; save(record, config);
-      }
-      if (revision && record.spec.supervision?.enabled) {
-        const authoritative = (await supervisionSnapshot(config, record))!;
-        const corrections=unresolvedCorrections(authoritative,lane);
-        const direction=authoritative.actions?.filter(a=>a.task_id===lane.task_id && a.decision.decision.action==="correct" && !a.decision.finding_groups.length).at(-1);
-        if(corrections.length) lane.correction_brief=JSON.stringify({corrections:corrections.map(({action,group})=>({action_id:action.id,correction:action.decision.decision,finding_groups:[group]}))});
-        else if(direction) lane.correction_brief=JSON.stringify({correction:direction.decision.decision});
       }
       const priorFindings = revision ? (await listed<ReviewState>(config, config.supervisor_credential_file, "reviews.list", { task_id: lane.task_id }))
         .flatMap(r => r.findings).filter(f => (lane.current_finding_ids ?? lane.previous_finding_ids).includes(f.id))
@@ -3165,13 +3228,13 @@ async function superviseLane(config: Config, record: RunRecord, lane: TaskLane,
       const collaboration = profile?.combine?.length
         ? "Inspect the named contribution commits in this worktree. Do not inspect other worktrees or merge unrelated commits."
         : "Work independently; do not inspect other worktrees or other agents' work. Do not merge.";
-      const openActions = (await supervisionSnapshot(config, record))?.actions
+      const openActions = authoritative?.actions
         ?.filter(action => action.task_id === lane.task_id && action.decision.decision.action === "correct")
         .map(action => action.id) ?? [];
       const regressionActionHint = openActions.length
         ? `If you do include action_id, it must be one of: ${openActions.join(", ")}.`
         : "No correction action is open on this task, so do not emit a TESSELATE_REGRESSION footer.";
-      const prompt = `Implement Tesselate task ${lane.task_id}, round ${lane.round}. Goal: ${record.spec.goal}\nAcceptance criteria: ${record.spec.acceptance_criteria}\nConstraints: ${record.spec.constraints}${plan}${graphBrief}\n${lane.correction_brief?`Controller-approved current correction/clarification for this attempt (not evidence of completion): ${lane.correction_brief}\n`:""}${revision ? `Address these reviewer findings with new commits:\n${lane.correction_brief ?? priorFindings}` : ""}\n${workerCommands(config, "coder")} ${collaboration} Do not push or start shared app/server/Redis services in this task worktree. Do not copy secrets or assume they exist. Commit your changes on this task branch. Do not use Tesselate credentials or operations. For a correction requiring a new automated regression, commit a self-contained test in .tesselate-regressions/<name>.cjs (or .mjs/.js/.ts), without changing the approved full validation command. Include one footer per regression: TESSELATE_REGRESSION {"path":".tesselate-regressions/<name>.cjs","command":"node .tesselate-regressions/<name>.cjs"}. Omit action_id; Tesselate attributes the regression to the open correction itself. ${regressionActionHint} The controller runs this exact immutable test against both source SHAs. Use an uncaught node:assert check of behavior; build failures, generic process failures and an already-green baseline are not behavioral evidence. Do not depend on new implementation-only helpers. End with a concise plain-text summary; Tesselate captures the Git commits directly.`;
+      const prompt = `Implement Tesselate task ${lane.task_id}, round ${lane.round}. Goal: ${record.spec.goal}\nAcceptance criteria: ${record.spec.acceptance_criteria}\nConstraints: ${record.spec.constraints}${plan}${graphBrief}\n${correctionBrief ? `Controller-approved current correction/clarification for this attempt (not evidence of completion): ${correctionBrief}` : revision ? `Address these reviewer findings with new commits:\n${priorFindings}` : ""}\n${workerCommands(config, "coder")} ${collaboration} Do not push or start shared app/server/Redis services in this task worktree. Do not copy secrets or assume they exist. Commit your changes on this task branch. Do not use Tesselate credentials or operations. For a correction requiring a new automated regression, commit a self-contained test in .tesselate-regressions/<name>.cjs (or .mjs/.js/.ts), without changing the approved full validation command. Include one footer per regression: TESSELATE_REGRESSION {"path":".tesselate-regressions/<name>.cjs","command":"node .tesselate-regressions/<name>.cjs"}. Omit action_id; Tesselate attributes the regression to the open correction itself. ${regressionActionHint} The controller runs this exact immutable test against both source SHAs. Use an uncaught node:assert check of behavior; build failures, generic process failures and an already-green baseline are not behavioral evidence. Do not depend on new implementation-only helpers. End with a concise plain-text summary; Tesselate captures the Git commits directly.`;
       const tools = workerTools(config, record, label, lane.coder_credential_file);
       const coderReport = await launch(record, config, label, "coder", lane.workspace_dir, lane.coder_credential_file, assignment,
         `${prompt}${workerToolPrompt(tools)}`, profile, undefined, tools);
@@ -3210,7 +3273,6 @@ async function superviseLane(config: Config, record: RunRecord, lane: TaskLane,
           : undefined;
         if (ids.length && proposal?.decision.action !== "correct") throw new Error("Blocking findings require correction or human resolution; no review gate was waived.");
         if (proposal?.decision.action === "correct") {
-          lane.correction_brief = JSON.stringify({ correction: proposal.decision, finding_groups: proposal.finding_groups });
           const state=(await supervisionSnapshot(config,record))!;
           const action=state.actions!.find(a=>a.checkpoint_id===proposal.checkpoint_id);
           if(ids.length && action) await regressionProbe(config,record,lane,lane.last_head!,"regression_before",ids,action.id);
@@ -3907,11 +3969,17 @@ export function runState(record: RunRecord): RunState {
 
 // One answer to what is running, what last completed, what is blocked, who can
 // unblock it and how. The condition and remedy are named, not implied.
-export function statusBlock(record: RunRecord, state: RunState, waiting: unknown, checkpoint?: SupervisionSnapshot["checkpoints"][number]) {
+export function statusBlock(record: RunRecord, state: RunState, waiting: unknown, checkpoint?: SupervisionSnapshot["checkpoints"][number],
+  deadlineRecovery?: { at?: string; driverReady: boolean }) {
   const active = Object.entries(record.workers).filter(([, worker]) => !worker.finished && worker.pid && running(worker)).map(([label]) => label);
   const last = (record.graph?.graph.nodes ?? []).filter(node => Object.hasOwn(record.graph!.results, node.id)).at(-1);
-  const blocked =
-    state === "needs-approval" ? { condition: "a person must decide", object: (waiting as { preview_id?: string; checkpoint_id?: string } | undefined)?.preview_id ?? checkpoint?.id ?? "pending question",
+  state = deadlineRecovery ? "stopped" : state;
+  const blocked = deadlineRecovery ? {
+    condition: "the run duration limit was reached", object: deadlineRecovery.at ?? record.run_id,
+    remedy: deadlineRecovery.driverReady
+      ? "Use feature extend with extend_run_hours alone and run-wide human authorization, then resume separately."
+      : "Attach an authorized Driver, then use feature extend with run-wide human authorization before resuming.",
+  } : state === "needs-approval" ? { condition: "a person must decide", object: (waiting as { preview_id?: string; checkpoint_id?: string } | undefined)?.preview_id ?? checkpoint?.id ?? "pending question",
       remedy: "resolve the recorded preview or answer the checkpoint" } :
     state === "needs-driver" ? { condition: "a driver decision is pending", object: (waiting as { node?: string } | undefined)?.node ?? "workflow",
       remedy: "continue the run with the eligible choices and a reason" } :
@@ -3923,8 +3991,8 @@ export function statusBlock(record: RunRecord, state: RunState, waiting: unknown
     state === "finished" ? { condition: null, object: null, remedy: record.publish?.status === "needs-approval" ? "approve the publish" : "none" } : null;
   return {
     state, running: active, last_completed: last ? { node: last.id, summary: record.graph!.results[last.id].summary } : null,
-    blocked, unblocked_by: state === "needs-approval" ? "person" : state === "needs-driver" ? "driver" : state === "idle" ? "no one" : state === "needs-retry" ? "driver" : state === "stopped" ? "person or driver" : null,
-    remedies: state === "idle" ? ["resume"] : state === "needs-approval" ? ["resolve", "amend"] : state === "needs-driver" ? ["continue"] : state === "needs-retry" ? ["resume with reason"] : [],
+    blocked, unblocked_by: deadlineRecovery ? "attached driver with human authorization" : state === "needs-approval" ? "person" : state === "needs-driver" ? "driver" : state === "idle" ? "no one" : state === "needs-retry" ? "driver" : state === "stopped" ? "person or driver" : null,
+    remedies: deadlineRecovery ? [deadlineRecovery.driverReady ? "feature extend" : "feature attach"] : state === "idle" ? ["resume"] : state === "needs-approval" ? ["resolve", "amend"] : state === "needs-driver" ? ["continue"] : state === "needs-retry" ? ["resume with reason"] : [],
   };
 }
 // A machine-readable attention signal, derived from the authoritative status rather
@@ -4187,10 +4255,10 @@ export async function resumeRecord(config: Config, record: RunRecord, ui: UIOps,
   // A reservation that never launched failed without producing work or a claim.
   // Reconciliation just closed it from evidence, so it is not a reason to ask a
   // person for a retry decision; the same assignment can start again.
-  const prelaunch = settled.filter(a => a.outcome === "failed" && a.receipt?.includes("no process was launched"));
-  if (prelaunch.length && record.error) {
-    delete record.workers[prelaunch[0].label];
-    record.error = undefined;
+  const prelaunch = settled.filter(isPrelaunchSettlement);
+  const removed = prelaunch.filter(a => record.workers[a.label]?.attempt?.id === a.id);
+  if (removed.length) {
+    for (const attempt of removed) delete record.workers[attempt.label];
     save(record, config);
   }
   const failedValidation = [record, ...Object.values(record.graph?.lanes ?? {}), ...(record.comparison?.lanes ?? [])]
@@ -4275,7 +4343,12 @@ export async function resumeFeature(config: Config, cwd: string, ui: UIOps, requ
     requireHarness(config, intent);
     return resumeRecord(config, await createRun(config, repo, intent.spec, workerModel), ui, workerModel);
   }
-  const runs = await resumableRuns(config, repo);
+  const available = await runsForRepo(config, repo);
+  const needsExtension = (item: typeof available[number]) => item.record.spec.supervision?.enabled && deadlineExtensionNeeded(item.run);
+  if (requestedId && available.some(item => item.run.id === requestedId && needsExtension(item))) {
+    throw new Error(`Run ${requestedId} reached its duration limit. An attached Driver must use feature extend with extend_run_hours and run-wide human authorization before resuming.`);
+  }
+  const runs = available.filter(item => (item.run.status === "active" || item.run.status === "completed") && !needsExtension(item));
   if (!runs.length) throw new Error(`No resumable Tesselate runs for ${repo}.`);
   let chosen: { run: RunSummary; record: RunRecord } | undefined;
   if (requestedId) {
@@ -4579,6 +4652,9 @@ export async function workflowStatus(config: Config, repo: string, id?: string) 
       record.supervisor_waiting = pending ? { checkpoint_id: pending.id, spec_revision: pending.spec_revision, evidence_version: pending.evidence_version, question: pending.proposal?.decision.question } : undefined;
     }
     const state = supervision.get(id);
+    const run = canonical.get(id);
+    const deadlineAt = effectiveDeadlineAt(run);
+    const deadlineBlocked = Boolean(record?.spec.supervision?.enabled && state?.revisions.length && deadlineExtensionNeeded(run));
     const recorded = record ? runState(record) : undefined;
     const pendingAlternative=state?.verification_alternatives?.at(-1);
     const pendingPreview=state?.previews?.at(-1);
@@ -4587,22 +4663,26 @@ export async function workflowStatus(config: Config, repo: string, id?: string) 
     const previewWaiting=recoveryWaiting ?? (pendingAlternative && !pendingAlternative.answer ? {kind:"verification-alternative",preview_id:pendingAlternative.request.id,preview_hash:pendingAlternative.hash,preview:pendingAlternative,choices:["approve","decline"]} : pendingPreview && !pendingPreview.answer && !pendingPreview.applied_revision ? {kind:"preview",preview_id:pendingPreview.id,preview_hash:pendingPreview.hash,preview:pendingPreview,choices:["approve","decline"]}:undefined);
     const effective = (previewWaiting ? "needs-approval" : recorded) as RunState | undefined;
     const reported = record && effective ? statusBlock(record, effective, previewWaiting ?? record.supervisor_waiting ?? record.pending_input ?? record.graph?.waiting,
-      state?.checkpoints.find(c => c.status === "needs-human")) : undefined;
+      state?.checkpoints.find(c => c.status === "needs-human"), deadlineBlocked ? {
+        at: deadlineAt, driverReady: Boolean(config.driver_credential_file && record.driver && !record.driver.detached_at),
+      } : undefined) : undefined;
     return record?.repository === repo ? [{ run_id: id, harness: record.harness ?? "omp", goal: record.spec.goal,
       ...(reported ? { status: reported, attention: attentionSignal({ run_id: id, updated: recordUpdated(config, id), ...reported }) } : {}),
-      phase: record.phase, state: previewWaiting?"needs-approval":runState(record), driver: record.driver, driver_attached: Boolean(record.driver && !record.driver.detached_at), waiting: previewWaiting ?? record.supervisor_waiting ?? record.pending_input ?? record.graph?.waiting, supervision: state ? { spec_revision: state.revisions.at(-1)?.revision, previews:state.previews, recovery_previews:state.recovery_previews, driver_repairs:state.driver_repairs, verification_alternatives:state.verification_alternatives, pending_questions:state.checkpoints.filter(c => c.status === "needs-human"), instruction_evidence:"prompt-bound / launch-observed / model-acknowledged; not runtime-certified", startup_acknowledgment:"optional legacy evidence only", attempts:state.attempts, milestones:state.milestones?.slice(-20), milestone_cursor:state.milestones?.at(-1)?.sequence, checkpoints: state.checkpoints.map(c => ({ id: c.id, reason: c.reason, status: c.status, attempts:c.attempts, attempt_limit:c.attempt_limit ?? 2, summary: c.proposal?.summary })), delivery_blocked: state.deliveries.filter(d => d.blocked).map(d => d.attempt_id), live_delivery: "unavailable", guidance_delivery:"next-invocation" } : undefined, error: record.error, branch: record.branch,
+      phase: record.phase, state: reported?.state ?? runState(record),
+      ...(deadlineAt ? { deadline: { effective_at: deadlineAt, needs_extension: deadlineBlocked } } : {}), driver: record.driver, driver_attached: Boolean(record.driver && !record.driver.detached_at), waiting: previewWaiting ?? record.supervisor_waiting ?? record.pending_input ?? record.graph?.waiting, supervision: state ? { spec_revision: state.revisions.at(-1)?.revision, previews:state.previews, recovery_previews:state.recovery_previews, driver_repairs:state.driver_repairs, verification_alternatives:state.verification_alternatives, pending_questions:state.checkpoints.filter(c => c.status === "needs-human"), instruction_evidence:"prompt-bound / launch-observed / model-acknowledged; not runtime-certified", startup_acknowledgment:"optional legacy evidence only", attempts:state.attempts, milestones:state.milestones?.slice(-20), milestone_cursor:state.milestones?.at(-1)?.sequence, checkpoints: state.checkpoints.map(c => ({ id: c.id, reason: c.reason, status: c.status, attempts:c.attempts, attempt_limit:c.attempt_limit ?? 2, summary: c.proposal?.summary })), delivery_blocked: state.deliveries.filter(d => d.blocked).map(d => d.attempt_id), live_delivery: "unavailable", guidance_delivery:"next-invocation" } : undefined, error: record.error, branch: record.branch,
       integration_dir: record.integration_dir, validation_log: record.validation_log, validation_passed: record.validation_passed,
       publish: record.publish, approvals: Object.keys(readApprovals(config, repo)), updated: recordUpdated(config, id) }] : [];
   }).sort((a, b) => b.updated - a.updated);
   if (id) {
     if (!runs.length) throw new Error(`Run ${id} was not found for ${repo}.`);
     const record = load(config, id)!;
-    const prompt = record.pending_input && runs[0].waiting && "kind" in runs[0].waiting && runs[0].waiting.kind === record.pending_input.kind
+    const deadlineBlocked = runs[0].deadline?.needs_extension ?? false;
+    const prompt = !deadlineBlocked && record.pending_input && runs[0].waiting && "kind" in runs[0].waiting && runs[0].waiting.kind === record.pending_input.kind
       ? await pendingPrompt(config, record, canonical.get(id)?.limits ?? record.limits) : undefined;
     const state = supervision.get(id);
     const corrections = state?.review_corrections ?? [];
     const status = runs[0].status;
-    const mayRepair = status?.state === "stopped" && !runs[0].waiting && !prompt && runs[0].driver_attached
+    const mayRepair = !deadlineBlocked && status?.state === "stopped" && !runs[0].waiting && !prompt && runs[0].driver_attached
       && !status.running.length && config.driver_credential_file && effectiveRunDeadline(canonical.get(id)) > Date.now();
     const lanes = usesReviewCorrection(record)
       ? [record, ...Object.values(record.graph?.lanes ?? {}), ...(record.comparison?.lanes ?? [])].filter(lane => lane.round_id)
@@ -4668,7 +4748,7 @@ export async function workflowStatus(config: Config, repo: string, id?: string) 
       }
     }
     const rejection = feedback.find(entry => entry.status === "rejected");
-    const correctionStatus = status && !prompt && status.state === "stopped" && rejection?.status === "rejected" ? {
+    const correctionStatus = !deadlineBlocked && status && !prompt && status.state === "stopped" && rejection?.status === "rejected" ? {
       ...status, blocked: { condition: "a worker submission was not accepted", object: `${rejection.assignment}: ${rejection.issue.message}`,
         remedy: rejection.remedy === "preview" ? "inspect the response recovery preview" : rejection.remedy === "resume" ? "resume the queued correction" : rejection.remedy === "retry-preview" ? "inspect the bounded transport retry preview" : "no automatic response correction is currently available" },
       remedies: [...(feedback.some(p => p.status === "rejected" && p.remedy === "resume") ? ["resume queued response corrections"] : []), ...(eligible.length ? ["feature repair response_recovery preview"] : []), ...(retryCandidates.length ? ["feature repair response_recovery retry preview"] : [])],

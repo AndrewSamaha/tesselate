@@ -138,7 +138,7 @@ impl Fixture {
                             deadline_at: now + chrono::Duration::seconds(30),
                             outcome: AttemptOutcome::Reserved,
                             receipt: None,
-                            retry_authorized: None,
+                            launch_fenced: false, retry_authorized: None,
                         },
                     },
                 )
@@ -770,7 +770,7 @@ fn two_hour_attempt_boundary_accepts_exact_budget_and_rejects_setup_extension() 
         deadline_at: started_at + chrono::Duration::hours(2),
         outcome: AttemptOutcome::Reserved,
         receipt: None,
-        retry_authorized: None,
+        launch_fenced: false, retry_authorized: None,
     };
     let version = f.state().version;
     for extra_ms in [1, 75] {
@@ -802,7 +802,7 @@ fn launch_evidence_moves_a_reservation_to_running() {
         deadline_at: now + chrono::Duration::minutes(30),
         outcome: AttemptOutcome::Reserved,
         receipt: None,
-        retry_authorized: None,
+        launch_fenced: false, retry_authorized: None,
     };
     f.command(Command::ReserveAttempt {
         attempt: attempt.clone(),
@@ -868,7 +868,7 @@ fn a_rejected_attempt_intake_leaves_nothing_behind() {
         deadline_at: now - chrono::Duration::seconds(1),
         outcome: AttemptOutcome::Reserved,
         receipt: None,
-        retry_authorized: None,
+        launch_fenced: false, retry_authorized: None,
     };
     let version = f.state().version;
     assert!(f
@@ -887,10 +887,45 @@ fn a_rejected_attempt_intake_leaves_nothing_behind() {
         deadline_at: now + chrono::Duration::minutes(30),
         outcome: AttemptOutcome::Reserved,
         receipt: None,
-        retry_authorized: None,
+        launch_fenced: false, retry_authorized: None,
     };
     f.command(Command::ReserveAttempt { attempt: valid });
     assert_eq!(f.state().attempts.len(), 1);
+}
+
+#[test]
+fn launch_fence_cannot_be_crossed_after_reconciliation_or_granted_twice() {
+    let f = Fixture::new();
+    f.initialize(Phase::Implementation);
+    let reserve = |label: &str| {
+        let now = Utc::now();
+        ExecutionAttempt {
+            id: Uuid::new_v4(), label: label.into(), role: "supervisor".into(), task_id: None,
+            recovery: None, started_at: now, deadline_at: now + chrono::Duration::minutes(2),
+            outcome: AttemptOutcome::Reserved, launch_fenced: true, receipt: None, retry_authorized: None,
+        }
+    };
+    let first = reserve("never-launched");
+    f.command(Command::ReserveAttempt { attempt: first.clone() });
+    let settled = f.command(Command::ReconcileAttempt { attempt_id: first.id });
+    assert_eq!(settled.attempts[0].outcome, AttemptOutcome::Failed);
+    assert!(settled.attempts[0].receipt.as_ref().unwrap().contains("no process was launched"));
+    assert!(f.command_as(&f.ctx, Command::BeginAttemptLaunch { attempt_id: first.id }).is_err());
+
+    let second = reserve("possibly-launched");
+    f.command(Command::ReserveAttempt { attempt: second.clone() });
+    let launched = f.command(Command::BeginAttemptLaunch { attempt_id: second.id });
+    assert_eq!(launched.attempts[1].outcome, AttemptOutcome::Running);
+    assert!(f.command_as(&f.ctx, Command::BeginAttemptLaunch { attempt_id: second.id }).is_err());
+    assert!(f.command_as(&f.ctx, Command::ReconcileAttempt { attempt_id: second.id }).is_err());
+    assert_eq!(f.state(), launched);
+
+    let mut aged = launched;
+    aged.attempts[1].deadline_at = Utc::now() - chrono::Duration::seconds(1);
+    recovery_store(&f, EntityKind::Supervision, f.run.0.to_string(), json!(aged));
+    let settled = f.command(Command::ReconcileAttempt { attempt_id: second.id });
+    assert_eq!(settled.attempts[1].outcome, AttemptOutcome::Interrupted);
+    assert!(!settled.attempts[1].receipt.as_ref().unwrap().contains("no process was launched"));
 }
 
 #[test]
@@ -910,7 +945,7 @@ fn reconcile_closes_a_pre_launch_reservation_after_its_deadline() {
         deadline_at: now + chrono::Duration::minutes(30),
         outcome: AttemptOutcome::Reserved,
         receipt: None,
-        retry_authorized: None,
+        launch_fenced: false, retry_authorized: None,
     };
     f.command(Command::ReserveAttempt {
         attempt: attempt.clone(),
@@ -953,7 +988,7 @@ fn reconcile_refuses_an_unreceipted_launch_before_its_deadline() {
         deadline_at: now + chrono::Duration::minutes(30),
         outcome: AttemptOutcome::Reserved,
         receipt: None,
-        retry_authorized: None,
+        launch_fenced: false, retry_authorized: None,
     };
     f.command(Command::ReserveAttempt {
         attempt: attempt.clone(),
@@ -1014,7 +1049,7 @@ fn reconcile_never_closes_a_reservation_that_may_still_be_dispatched() {
         deadline_at: now + chrono::Duration::minutes(30),
         outcome: AttemptOutcome::Reserved,
         receipt: None,
-        retry_authorized: None,
+        launch_fenced: false, retry_authorized: None,
     };
     f.command(Command::ReserveAttempt { attempt: attempt.clone() });
     // The owner reserves, then binds a prompt, then launches. A resume in between
@@ -1046,7 +1081,7 @@ fn reconcile_consumes_a_verified_terminal_receipt() {
         deadline_at: now + chrono::Duration::minutes(30),
         outcome: AttemptOutcome::Reserved,
         receipt: None,
-        retry_authorized: None,
+        launch_fenced: false, retry_authorized: None,
     };
     f.command(Command::ReserveAttempt {
         attempt: attempt.clone(),
@@ -1121,7 +1156,7 @@ fn reconcile_settles_a_runner_that_failed_to_spawn() {
         deadline_at: now + chrono::Duration::minutes(30),
         outcome: AttemptOutcome::Reserved,
         receipt: None,
-        retry_authorized: None,
+        launch_fenced: false, retry_authorized: None,
     };
     f.command(Command::ReserveAttempt { attempt: attempt.clone() });
     let path = std::env::temp_dir().join(format!("tesselate-spawn-{}.json", Uuid::new_v4()));
@@ -1154,7 +1189,7 @@ fn reconcile_refuses_a_receipt_for_another_attempt() {
         deadline_at: now + chrono::Duration::minutes(30),
         outcome: AttemptOutcome::Reserved,
         receipt: None,
-        retry_authorized: None,
+        launch_fenced: false, retry_authorized: None,
     };
     f.command(Command::ReserveAttempt {
         attempt: attempt.clone(),
@@ -1207,7 +1242,7 @@ fn absolute_deadlines_capacity_and_terminal_timeout_survive_replay() {
         deadline_at: now + chrono::Duration::seconds(10),
         outcome: AttemptOutcome::Reserved,
         receipt: None,
-        retry_authorized: None,
+        launch_fenced: false, retry_authorized: None,
     };
     f.command(Command::ReserveAttempt {
         attempt: attempt.clone(),
@@ -1532,7 +1567,7 @@ fn public_status_keeps_attempt_facts_but_hides_private_recovery_context() {
         deadline_at: now + chrono::Duration::seconds(30),
         outcome: AttemptOutcome::Reserved,
         receipt: None,
-        retry_authorized: None,
+        launch_fenced: false, retry_authorized: None,
     };
     let audit = audit_command(&Command::ReserveAttempt {
         attempt: attempt.clone(),
@@ -2064,7 +2099,7 @@ fn recovery_is_narrow_and_cannot_refill_budgets_or_skip_gates() {
             "findings" => state.checkpoints.last_mut().unwrap().packet["unresolved_groups"][0]["finding_ids"] = json!([FindingId::new()]),
             "stop" => state.checkpoints[0].proposal.as_mut().unwrap().decision = Action::Stop {},
             "unknown" => state.attempts.push(ExecutionAttempt { id: Uuid::new_v4(), label: "unknown".into(), role: "coder".into(), task_id: c.task_id,
-                recovery: None, started_at: Utc::now(), deadline_at: Utc::now() + chrono::Duration::seconds(30), outcome: AttemptOutcome::Unknown, receipt: None, retry_authorized: None }),
+                recovery: None, started_at: Utc::now(), deadline_at: Utc::now() + chrono::Duration::seconds(30), outcome: AttemptOutcome::Unknown, receipt: None, launch_fenced: false, retry_authorized: None }),
             "live_git" => recovery_store(&f, EntityKind::GitOperation, Uuid::new_v4().to_string(), json!({"checkpoint":"prepared"})),
             "live_validation" => { f.command(Command::RecordProjection { record: json!({"version":1,"run_id":f.run,"project_id":f.db.load::<Run>(EntityKind::Run,&f.run.0.to_string()).unwrap().unwrap().0.project_id,"validation_execution":{"outcome":"running"}}) }); },
             "resolved" => state.resolutions.push(FindingResolution { action_id: state.actions[0].id.clone(), finding_ids: vec![], candidate: c.candidate.clone().unwrap(), evidence_ids: vec![] }),
@@ -2275,7 +2310,7 @@ fn driver_repair(reason: &str) -> DriverRepair {
 fn reserved_attempt(deadline_at: DateTime<Utc>, receipt: Option<String>) -> ExecutionAttempt {
     ExecutionAttempt { id: Uuid::new_v4(), label: "supervisor-dead".into(), role: "supervisor".into(), task_id: None,
         recovery: None, started_at: deadline_at - chrono::Duration::minutes(2), deadline_at,
-        outcome: AttemptOutcome::Reserved, receipt, retry_authorized: None }
+        outcome: AttemptOutcome::Reserved, receipt, launch_fenced: false, retry_authorized: None }
 }
 
 #[test]
@@ -2484,7 +2519,7 @@ fn driver_repairs_do_not_answer_human_questions_or_overlap_unknown_attempts() {
     assert!(f.command_as(&f.driver,Command::DriverRepair {repair:DriverRepair {supersede_checkpoints:vec![c.id],..driver_repair("Cannot substitute for the person's answer")}}).is_err());
     assert_eq!(f.state(),before);
     let mut pending = before;
-    pending.attempts.push(ExecutionAttempt {id:Uuid::new_v4(),label:"unknown".into(),role:"coder".into(),task_id:None,recovery:None,
+    pending.attempts.push(ExecutionAttempt {id:Uuid::new_v4(),label:"unknown".into(),role:"coder".into(),task_id:None,recovery:None,launch_fenced:false,
         started_at:Utc::now(),deadline_at:Utc::now()+chrono::Duration::minutes(1),outcome:AttemptOutcome::Unknown,receipt:None,retry_authorized:None});
     recovery_store(&f,EntityKind::Supervision,f.run.0.to_string(),json!(pending));
     let error = f.command_as(&f.driver,Command::DriverRepair {repair:DriverRepair {retry_checkpoints:vec![c.id],..driver_repair("Cannot overlap unknown work")}}).unwrap_err();
@@ -2817,7 +2852,7 @@ fn expired_run_accepts_an_audited_extension_and_dispatches_without_resetting_his
             Command::ReserveAttempt { attempt: ExecutionAttempt {
                 id: Uuid::new_v4(), label: label.into(), role: "reviewer".into(), task_id: None,
                 recovery: None, started_at: now, deadline_at: now + chrono::Duration::seconds(30),
-                outcome: AttemptOutcome::Reserved, receipt: None, retry_authorized: None,
+                outcome: AttemptOutcome::Reserved, receipt: None, launch_fenced: false, retry_authorized: None,
             } }
         };
         let attempt = f.command(reserve("prior-reviewer")).attempts[0].id;
@@ -2983,13 +3018,13 @@ fn delegated_policy_reauthorizes_exactly_one_timed_out_attempt_without_faking_a_
     let now = Utc::now();
     let timed_out = ExecutionAttempt { id: Uuid::new_v4(), label: "workflow-x-reviewer-0-round-3".into(),
         role: "reviewer".into(), task_id: None, recovery: None, started_at: now - chrono::Duration::minutes(20),
-        deadline_at: now, outcome: AttemptOutcome::TimedOut, receipt: Some("timeout receipt".into()), retry_authorized: None };
+        deadline_at: now, outcome: AttemptOutcome::TimedOut, receipt: Some("timeout receipt".into()), launch_fenced: false, retry_authorized: None };
     let succeeded = ExecutionAttempt { id: Uuid::new_v4(), label: "workflow-x-reviewer-1-round-3".into(),
         role: "reviewer".into(), ..timed_out.clone() };
     let mut state = f.state();
     state.attempts.push(timed_out.clone());
     state.attempts.push(ExecutionAttempt { outcome: AttemptOutcome::Succeeded, receipt: Some("ok".into()),
-        retry_authorized: None, ..succeeded.clone() });
+        launch_fenced: false, retry_authorized: None, ..succeeded.clone() });
     recovery_store(&f, EntityKind::Supervision, f.run.0.to_string(), json!(state));
     let policy = DelegatedPolicy { grant_id: None, human_source: Some("Human authorized retrying timed-out reviews".into()),
         reason: Some("Reviewers ran out of time".into()), retry_timed_out: vec![timed_out.label.clone()],
@@ -3002,7 +3037,7 @@ fn delegated_policy_reauthorizes_exactly_one_timed_out_attempt_without_faking_a_
     assert_eq!(retried.retry_authorized, Some(true));
     let later = ExecutionAttempt { id: Uuid::new_v4(), label: "workflow-x-reviewer-0-round-4".into(),
         started_at: Utc::now(), deadline_at: Utc::now(), outcome: AttemptOutcome::Succeeded,
-        receipt: Some("synthetic".into()), retry_authorized: None, ..timed_out.clone() };
+        receipt: Some("synthetic".into()), launch_fenced: false, retry_authorized: None, ..timed_out.clone() };
     assert_ne!(later.label, retried.label);
     // A pass is never created by retrying; only a fresh reviewer submission can do that.
     assert!(state.actions.is_empty());
@@ -3111,7 +3146,7 @@ fn applied_review_budget_survives_expired_consumed_grant() {
     let start = Utc::now();
     let attempt = ExecutionAttempt { id: Uuid::new_v4(), label: "four-hour-review".into(), role: "reviewer".into(),
         task_id: None, recovery: None, started_at: start, deadline_at: start + chrono::Duration::hours(4),
-        outcome: AttemptOutcome::Reserved, receipt: None, retry_authorized: None };
+        outcome: AttemptOutcome::Reserved, receipt: None, launch_fenced: false, retry_authorized: None };
     f.command_as(&f.ctx, Command::ReserveAttempt { attempt: attempt.clone() }).unwrap();
     let coder = ExecutionAttempt { id: Uuid::new_v4(), label: "long-coder".into(), role: "coder".into(), ..attempt };
     assert!(f.command_as(&f.ctx, Command::ReserveAttempt { attempt: coder }).is_err());
@@ -3203,7 +3238,7 @@ fn coder_attempts_keep_the_two_hour_cap_even_when_worker_seconds_is_applied() {
     let now = Utc::now();
     let coder = ExecutionAttempt { id: Uuid::new_v4(), label: "long-coder".into(), role: "coder".into(),
         task_id: None, recovery: None, started_at: now, deadline_at: now + chrono::Duration::hours(4),
-        outcome: AttemptOutcome::Reserved, receipt: None, retry_authorized: None };
+        outcome: AttemptOutcome::Reserved, receipt: None, launch_fenced: false, retry_authorized: None };
     assert!(f.command_as(&f.ctx, Command::ReserveAttempt { attempt: coder }).is_err(),
         "worker_seconds never extends another role's two-hour hard cap");
 }

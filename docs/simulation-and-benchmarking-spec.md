@@ -175,6 +175,26 @@ non-duration stops. Neither fixture waits for a wall-clock deadline:
 cargo test --lib expired_
 ```
 
+The correction-brief restart fixture kills the controller after it pins the
+second round's brief and before any coder is launched. On resume, the saved
+digest must match the one brief the coder receives, even when `record.json`
+contains stale handoff text. Run it with `bun omp/run-tests.ts
+reasoning-crash-brief-pin`.
+
+Three reservation fixtures now cover controller exit before saving the launch
+projection, just after saving the reservation, and just after committing launch
+permission. The first two recover the assignment without duplicate work; the
+third stays blocked without a receipt. Run `reasoning-crash-reservation-commit`,
+`reasoning-crash-reserve`, and `reasoning-crash-launch-commit` with the same runner.
+
+The stale-installer reproduction builds in a disposable checkout, edits an
+embedded TypeScript asset while preserving its timestamp, and rebuilds. The old
+installer would install the earlier bytes. The fixed local installer refuses the
+mismatch without overwriting either existing harness installation; after a touch
+and rebuild, both install the current bytes. Run `python3
+scripts/test-stale-install.py` with cached Cargo dependencies. This is an offline
+integration check, separate from the fast default pair.
+
 Repeat this pattern for the next incident: one failing case, one focused fix,
 one before/after result. Prefer a fast unit test for a local rule and one
 integration case only when the fault spans components. Add a shared helper when

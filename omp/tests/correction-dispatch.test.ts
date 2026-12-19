@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { hasAppliedCorrectionForDispatch } from "../tesselate.ts";
+import { approvedCorrectionBrief, hasAppliedCorrectionForDispatch, verifyCorrectionBriefPin } from "../tesselate.ts";
 
 const fixture = JSON.parse(readFileSync(new URL("./fixtures/correction-dispatch.json", import.meta.url), "utf8"));
 const proposal = fixture.applied_correction;
@@ -79,3 +79,27 @@ blockedRetry.checkpoints.push({ ...blockedRetry.checkpoints[0], id: fixture.fail
   reason: "before-implementation", status: "failed", packet: fixture.failed_packet });
 assert.equal(reusable(blockedRetry), false, "the existing failed production checkpoint is not silently reclassified");
 console.log("PASS correction dispatch: captured failure, exact applied authority, scope checks, resolutions and blocked gates");
+
+const pendingLane = { ...lane, phase: "revision" as const, round: 2 };
+const dispatch = { ...proposal, checkpoint_id: "current-dispatch", decision: { action: "correct", goal: "Current clarification", required_checks: ["Confirm scope"] }, finding_groups: [] };
+const briefState = fresh();
+briefState.checkpoints.push({ ...briefState.checkpoints[0], id: dispatch.checkpoint_id, proposal: dispatch });
+const brief = (state = briefState, draft = dispatch, candidate = lane.last_head) =>
+  approvedCorrectionBrief(state, pendingLane, draft, fixture.repository_id, candidate);
+const rendered = JSON.parse(brief()!);
+assert.equal(rendered.dispatch_clarification.correction.goal, "Current clarification");
+assert.deepEqual(rendered.corrections.flatMap(item => item.finding_groups.flatMap(group => group.finding_ids)).sort(), [...ids].sort());
+assert.equal(brief(JSON.parse(JSON.stringify(briefState))), brief(), "restart renders the same approved text");
+assert.throws(() => brief(briefState, dispatch, "changed-candidate"), /does not match the approved revision and candidate/);
+const invalid = JSON.parse(JSON.stringify(briefState));
+invalid.checkpoints[0].status = "superseded";
+assert.throws(() => brief(invalid), /has no matching applied checkpoint/);
+const continueState = JSON.parse(JSON.stringify(briefState));
+const proceed = { ...dispatch, decision: { action: "continue" } };
+continueState.checkpoints[1].proposal = proceed;
+continueState.resolutions.push({ action_id: fixture.action_id, finding_ids: ids });
+continueState.actions.push({ ...continueState.actions[0], id: "stale-clarification", spec_revision: 0, decision: dispatch });
+assert.equal(brief(continueState, proceed), undefined, "resolved or older instructions cannot reappear");
+const pin = { revision: fixture.spec_revision, round: 2, candidate: lane.last_head, checkpoint_id: dispatch.checkpoint_id, digest: "same" };
+verifyCorrectionBriefPin(pin, { ...pin }, lane.task_id);
+assert.throws(() => verifyCorrectionBriefPin(pin, { ...pin, digest: "different" }, lane.task_id), /no replacement coder was launched/);

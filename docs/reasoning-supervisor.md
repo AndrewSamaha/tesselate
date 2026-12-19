@@ -82,6 +82,52 @@ SQLite; missing or stale `record.json` views are reconstructed on load. Driver
 and CLI snapshots do not expose those private worker credential references. Expected human gates remain waiting states
 when heartbeats expire.
 
+If the controller exits after saving a successful coder or reviewer result but
+before admitting it to the execution ledger, resume verifies the same attempt's
+terminal receipt, output digest, prompt delivery and acknowledgment before
+admitting it. This does not launch a replacement or admit a new review verdict.
+A missing or changed receipt does not count.
+
+New supervised worker reservations record that a separate coordinator command
+must commit the launch before the bridge starts a process. Resume may close a
+reservation before that step and continue the assignment within its existing
+budget. The closed attempt remains in history, and a delayed launch request for
+it is refused. After the launch is committed, a missing receipt is ambiguous
+and does not authorize a replacement. Older reservations without this marker
+keep the existing recovery rules.
+
+## Correction Briefs At Dispatch
+
+For supervised coding, the current dispatch checkpoint and applicable applied
+correction actions are the sources of the brief. A fresh clarification and
+remaining findings are rendered together. Resolved groups and clarifications
+from an older dispatch are not reused. The controller pins the digest of the
+rendered brief against the task's specification revision, round, candidate and
+checkpoint in SQLite before reserving the coder. On restart it reconstructs and
+checks that brief. A mismatch stops dispatch and identifies the checkpoint; it
+does not authorize a replacement coder. The regular prompt record still retains
+the actual launched prompt and the normal manifest checks still apply.
+
+Do not append text to a cached `record.json` brief or edit the controller
+projection. An edited cache is not an approval and may be discarded. Use the
+recorded approval and amendment flows for changes to the approved work.
+
+## Installing A Local Bridge
+
+The installers embed their bridge assets at compile time. For the binary in the
+checkout's default `target/debug` or `target/release`, installation compares the
+embedded files against that checkout before modifying the installed bridge or
+skill. A mismatch names the asset and refuses installation; touch that asset and
+run `cargo build` (or `cargo build --release`) before retrying. This catches an
+asset edit whose preserved timestamp prevented Cargo from rebuilding.
+
+A copied or packaged binary, a custom target directory, or a checkout no longer
+present at its original build path is not treated as a local checkout build. Its
+embedded assets remain self-contained and are not compared to arbitrary sources.
+For a custom target directory, rebuild and verify the installed assets explicitly.
+The offline reproduction uses disposable state and builds a fresh binary:
+`python3 scripts/test-stale-install.py`.
+
 ## Advisory Handoff And Bounded Retrieval
 
 Checkpoint packets include the scoped prerequisite summaries as worker evidence,
@@ -252,6 +298,10 @@ must put the deadline in the future. It can reactivate a run stopped because
 that deadline elapsed, but not one stopped for any other reason. It does
 not launch work, retry an attempt, resolve a checkpoint, or change previous
 review evidence. Resume the same run separately under the ordinary rules.
+`feature status` shows the effective deadline and the required next action. It
+keeps pending questions visible but does not advertise their resume remedies
+while the clock blocks progress. A direct `feature resume` on the expired run
+explains the extension requirement before trying to dispatch work.
 
 ### Resume Reconciliation
 
