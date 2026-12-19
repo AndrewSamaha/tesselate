@@ -1185,6 +1185,8 @@ fn save_supervision(db: &Database, run: &Run, ctx: &SessionContext, grant: Optio
         previews: vec![],
         recovery_previews: vec![],
         driver_repairs: vec![],
+        review_corrections: vec![],
+        review_correction_preview: None,
         authorization_grants: vec![],
         review_quorum: None,
         attempts_per_label: None,

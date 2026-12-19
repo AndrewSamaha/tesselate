@@ -283,7 +283,7 @@ impl ReviewCoordinator {
                 "task is no longer accepting reviews for this round".into(),
             ));
         }
-        let (run, _) = self.load_run(task_record.task.run_id)?;
+        let (run, run_revision) = self.load_run(task_record.task.run_id)?;
         let reviewer = self
             .db
             .load::<Actor>(EntityKind::Actor, &ctx.actor_id().0.to_string())
@@ -324,18 +324,20 @@ impl ReviewCoordinator {
                 return Err(CoreError::Invalid("finding ID already exists".into()));
             }
         }
+        let correction = super::supervision::response::review_guard(&self.db, &run, &round, ctx.actor_id(), &request)?;
+        let review_id = ReviewId::new();
         let draft_event = event(
             ctx,
             run.project_id,
             run.id,
             Some(round.task_id),
             "review.submitted",
-            json!({"round_id":round.id,"passed":request.passed,"finding_count":request.findings.len()}),
+            json!({"round_id":round.id,"passed":request.passed,"finding_count":request.findings.len(),"review_id":review_id,"corrected_attempt_id":correction.as_ref().map(|(_, id)| id)}),
         );
         let review = Review {
             resolved_findings: request.resolved_findings.clone(),
             unverified: request.unverified.clone(),
-            id: ReviewId::new(),
+            id: review_id,
             round_id: round.id,
             task_id: round.task_id,
             reviewer: ctx.actor_id(),
@@ -384,7 +386,11 @@ impl ReviewCoordinator {
             id: round.task_id.0.to_string(),
             expected_revision: task_revision,
         }];
-        if let Some(guard) = super::supervision::submission_guard(&self.db, run.id, round.task_id, ctx.actor_id(), Some(&round.commit_refs))? { preconditions.push(guard); }
+        if let Some((guard, _)) = correction {
+            preconditions.extend([guard, StatePrecondition { kind: EntityKind::Run, id: run.id.0.to_string(), expected_revision: run_revision }]);
+        } else if let Some(guard) = super::supervision::submission_guard(&self.db, run.id, round.task_id, ctx.actor_id(), Some(&round.commit_refs))? {
+            preconditions.push(guard);
+        }
         if let Some(scope) = &round.recheck {
             if let Some((state, _)) = super::supervision::snapshot(&self.db, run.id)? {
                 if !state.revisions.is_empty() && !state.deliveries.iter().skip(scope.delivery_start).any(|d|

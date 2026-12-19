@@ -36,6 +36,27 @@ Append `templates`, `start`, `status`, `continue`, `repair`, or `resume`. Pass a
 - `prune`: `run_id` for a finished run. Removes its Git worktrees, including detached reviewer and planning checkouts, while keeping logs, artifacts, and the branch.
 - `templates`: optional `reference` returns editable graph JSON. Include that graph in `start` if you customize it.
 
+## Recover a rejected reviewer response
+
+When status lists `response_corrections.preview_candidates`, inspect the
+recorded attempts first. An attached Driver can issue `feature repair` with
+`run_id`, `reason` and `response_recovery: {mode: "preview", attempt_ids: [...]}`.
+A preview neither dispatches work nor admits a review. Verify the exact
+candidate, round, diagnoses and disposition scope; use the same selection and
+reason with `mode: "apply"` and the returned `preview_hash` to queue it. Resume
+without `retry: true`. Do not replay an old human selection. Corrections must
+come from the original reviewer evidence; never transcribe or approve a patch
+on the reviewer's behalf.
+
+An unambiguous missing empty array takes no model call. One missing scoped
+assessment may require an opt-in, tool-free transport for the original model.
+If status reports `correction_transport_unavailable`, configure a trusted
+OpenAI-compatible completion endpoint for that exact model or leave the run
+stopped; do not substitute a model or restart the investigation. Consult
+`docs/response-correction-spec.md` in Tesselate for settings. A saved receipt
+can be replayed. A reservation without a receipt is ambiguous and must not be
+resent. Round, attempt and approval limits are unchanged.
+
 ## Driver credentials
 
 Driver sessions last 72 hours from issuance or successful renewal; other roles

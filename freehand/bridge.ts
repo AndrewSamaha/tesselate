@@ -51,7 +51,7 @@ async function main(): Promise<void> {
   const allowed = {
     start: ["goal", "acceptance_criteria", "constraints", "base_branch", "validation_command", "graph", "template", "model",
       "accept_provisioning", "publish_branch", "supervision", "independent_work", "predecessor_run_id"],
-    repair:["run_id","reason","human_source","release_holds","supersede_checkpoints","retry_checkpoints","import_probes","retry_probes","supersede_attempts"],
+    repair:["run_id","reason","human_source","release_holds","supersede_checkpoints","retry_checkpoints","import_probes","retry_probes","supersede_attempts","response_recovery"],
     recover:["run_id","mode","checkpoint_id","assessment_seconds","preview_id","preview_hash"],
     question:["run_id","checkpoint_id","question","human_source"],
     amend:["alternative","batch","run_id","mode","specification","classification","preview_id","preview_hash"],

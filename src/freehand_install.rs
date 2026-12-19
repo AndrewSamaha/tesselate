@@ -257,7 +257,7 @@ pub(in crate::cli) fn run(
         cmd.arg(credential_path(credential)?);
     }
     // The parent holds the lock until the bridge exits. Status and template reads may run concurrently.
-    let guard = if driving {
+    let guard = if driving || matches!(action, GraphAction::Repair) {
         use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
         let lock = OpenOptions::new()
             .write(true)

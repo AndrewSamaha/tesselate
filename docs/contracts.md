@@ -16,6 +16,18 @@ Review rounds are persisted separately from reviewer results. `ListReviewRounds 
 
 For a scoped re-review, `reviews.request` takes `recheck_of` (the latest full round ID), the identical ordered `commit_refs`, and 1-100 named `previous_finding_ids` as the additional scope. The task must be `revision_required` after finding disposition, not a specification amendment. A full independent pass is required first. The coordinator retains the original scope, snapshots the requested dispositions under `round.recheck`, and records `review.recheck_requested`. The ordinary review cap applies; no coding assignment, retry grant, or change of submission occurs. A passing reviewer must explicitly assess every requested disposition via `resolved_findings`, including the rationale for accepted exceptions. This confirms a disposition, not a change from accepted to fixed. Old verdicts, omissions, unverified items, and supervised deliveries predating the recheck cannot pass it. Findings raised on the unchanged candidate still require a real revision. Completion and final validation remain mandatory.
 
+Supervised Freehand reviewer responses use `review-response/v1`. The response
+correction path preserves the original terminal outcome and uses the same
+`reviews.submit` gate. Native supervision verifies the retained attempt,
+manifest, request/response hashes, scope and exact resulting review. A missing
+empty `findings` on an otherwise valid pass can be normalized; one omitted
+scoped assessment needs an explicit verbatim evidence patch from the pinned
+model. `review.submitted` links a corrected verdict to its original attempt.
+`feature repair` supports attached-Driver preview/apply for historical invalid
+outputs and `feature resume` reconciles correction receipts before dispatching
+workers. See [bounded response correction](response-correction-spec.md) for
+transport, budgets and the recovery procedure.
+
 Freehand offers this choice when a passing full round omitted earlier findings from its scope. The prompt ID is computed from the current run, question and choices; `feature status` with the run ID exposes it as `waiting.id`. The operator must present the current question again if it changes. To exercise this path with isolated workers and a crash after the round is committed, build the binary and run:
 
 ```sh
