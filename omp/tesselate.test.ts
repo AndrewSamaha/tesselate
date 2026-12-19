@@ -2034,6 +2034,39 @@ else{const id=readdirSync(join(config.state_dir,"omp-runs")).find(ext.isRunId);a
         assert.equal(ext.workflowRecord(config,repo,id).phase, "done");
         return;
       }
+      if (transition === "crash-terminal-projection") {
+        const id = readdirSync(join(state_dir, "omp-runs")).find(ext.isRunId)!;
+        const projected = ext.workflowRecord(config, repo, id);
+        const worker = Object.values(projected.workers).find(w => w.role === "coder")!;
+        assert.equal(worker.attempt.result.outcome, "succeeded");
+        const ledger = () => snapshot(id).attempts.find(a => a.id === worker.attempt.id);
+        const launchPath = join(state_dir, "worker-launches.jsonl");
+        const launches = readFileSync(launchPath, "utf8");
+        const original = readFileSync(worker.log);
+        const before = ledger();
+        assert.equal(before.outcome, "running");
+        try {
+          writeFileSync(worker.log, Buffer.concat([original, Buffer.from("\nChanged output\n")]));
+          assert.throws(() => execFileSync("bun", [script, "resume"], { env: process.env, stdio: "pipe" }), /projected terminal result.*receipt, output or observed launch mismatch/);
+          assert.equal(readFileSync(launchPath, "utf8"), launches);
+          assert.deepEqual(ledger(), before);
+        } finally {
+          writeFileSync(worker.log, original);
+        }
+        execFileSync("bun", [script, "resume"], { env: process.env });
+        assert.equal(ext.workflowRecord(config, repo, id).phase, "done");
+        const admitted = ledger();
+        assert.equal(admitted.outcome, "succeeded");
+        assert.equal(admitted.deadline_at, before.deadline_at);
+        assert.equal(JSON.parse(admitted.receipt).transport.id, worker.attempt.id);
+        const after = readFileSync(launchPath, "utf8");
+        const coders = after.trim().split("\n").map(line => JSON.parse(line)).filter(entry => entry.role === "coder");
+        assert.equal(coders.length, 2, "only the original coder and normal review correction launch");
+        execFileSync("bun", [script, "resume"], { env: process.env });
+        assert.deepEqual(ledger(), admitted);
+        assert.equal(readFileSync(launchPath, "utf8"), after);
+        return;
+      }
       if(transition==="crash-ack") {
         const crashed=readdirSync(join(state_dir,"omp-runs")).find(ext.isRunId)!;
         unlinkSync(join(state_dir,"omp-runs",crashed,"record.json"));

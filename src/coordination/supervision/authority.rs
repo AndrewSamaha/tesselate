@@ -837,17 +837,8 @@ pub(super) fn apply(
             }
             a.outcome = *outcome;
             a.receipt = Some(receipt.clone());
-            // A granted extra round is spent only when its coder actually
-            // succeeds, so an operational failure can be replaced without
-            // inventing another human decision.
-            if *outcome == AttemptOutcome::Succeeded && a.role == "coder" {
-                if let Some(task) = a.task_id {
-                    if let Some(grant) = state.attempt_budget_grants.iter_mut().find(|grant| {
-                        grant.task_id == task && grant.consumed_at.is_none()
-                    }) {
-                        grant.consumed_at = Some(Utc::now());
-                    }
-                }
+            if *outcome == AttemptOutcome::Succeeded {
+                consume_coder_attempt_grant(state, *attempt_id);
             }
         }
         Command::ReconcileAttempt { attempt_id } => {
@@ -860,6 +851,14 @@ pub(super) fn apply(
                 a.outcome,
                 AttemptOutcome::Reserved | AttemptOutcome::Running | AttemptOutcome::Unknown
             ) {
+                return Ok(());
+            }
+            if let Some(receipt) = driver::projected_terminal_success(db, run, state, a, guards)? {
+                bounded(&receipt, 2000, "attempt receipt")?;
+                let a = state.attempts.iter_mut().find(|a| a.id == *attempt_id).expect("attempt checked above");
+                a.outcome = AttemptOutcome::Succeeded;
+                a.receipt = Some(receipt);
+                consume_coder_attempt_grant(state, *attempt_id);
                 return Ok(());
             }
             // A reservation is also legal input to a dispatch that has not happened yet:
@@ -1270,6 +1269,14 @@ pub(super) fn resolve_findings(
     }
     state.resolutions.push(resolution.clone());
     Ok(())
+}
+
+fn consume_coder_attempt_grant(state: &mut SupervisionState, attempt_id: Uuid) {
+    if let Some(task) = state.attempts.iter().find(|a| a.id == attempt_id && a.role == "coder").and_then(|a| a.task_id) {
+        if let Some(grant) = state.attempt_budget_grants.iter_mut().find(|grant| grant.task_id == task && grant.consumed_at.is_none()) {
+            grant.consumed_at = Some(Utc::now());
+        }
+    }
 }
 
 /// Applied budgets survive consumption or expiry of the grant that authorized them.

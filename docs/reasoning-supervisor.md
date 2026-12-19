@@ -82,6 +82,13 @@ SQLite; missing or stale `record.json` views are reconstructed on load. Driver
 and CLI snapshots do not expose those private worker credential references. Expected human gates remain waiting states
 when heartbeats expire.
 
+If the controller exits after saving a successful coder or reviewer result but
+before admitting it to the execution ledger, resume verifies the same attempt's
+terminal receipt, output digest, prompt delivery and acknowledgment before
+admitting it. This does not launch a replacement or admit a new review verdict.
+A missing or changed receipt does not count. A bare reservation without proof
+of a launch or a terminal result remains a separate recovery case.
+
 ## Correction Briefs At Dispatch
 
 For supervised coding, the current dispatch checkpoint and applicable applied

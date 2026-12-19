@@ -536,6 +536,81 @@ pub(super) fn receipt(path: &Path) -> CoreResult<Value> {
     read_json(path)
 }
 
+pub(super) fn projected_terminal_success(
+    db: &Database,
+    run: &Run,
+    state: &SupervisionState,
+    attempt: &ExecutionAttempt,
+    guards: &mut Vec<StatePrecondition>,
+) -> CoreResult<Option<String>> {
+    if !matches!(attempt.role.as_str(), "coder" | "reviewer")
+        || !matches!(attempt.outcome, AttemptOutcome::Reserved | AttemptOutcome::Running)
+    {
+        return Ok(None);
+    }
+    let Some((projection, revision)) = db
+        .load::<ControllerRecord>(EntityKind::ControllerRecord, &run.id.0.to_string())
+        .map_err(storage)?
+    else {
+        return Ok(None);
+    };
+    let Some(worker) = projection.record["workers"].get(&attempt.label) else {
+        return Ok(None);
+    };
+    let observed = &worker["attempt"];
+    if observed["id"] != json!(attempt.id) || observed["result"]["outcome"] != "succeeded" {
+        return Ok(None);
+    }
+    let verified = || -> CoreResult<String> {
+        let log = Path::new(text(worker, "log")?);
+        let retained = attempt.recovery.as_ref().ok_or_else(|| invalid("missing reservation context"))?;
+        if worker["role"] != json!(attempt.role)
+            || retained["log"] != worker["log"]
+            || worker["finished"] != true
+            || observed["acknowledged"] != true
+            || time(worker, "started_at")? != attempt.started_at
+            || time(observed, "deadline_at")? != attempt.deadline_at
+            || !log.is_absolute()
+            || log.parent().and_then(Path::file_name).and_then(|name| name.to_str()) != Some(&run.id.0.to_string())
+            || !log.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with(&format!("{}-", attempt.label)) && name.ends_with(".log"))
+        {
+            return Err(invalid("worker identity, scope or acknowledgment mismatch"));
+        }
+        let path = text(observed, "receipt")?;
+        if path != format!("{}.receipt.json", log.display()) {
+            return Err(invalid("receipt path does not match the reserved worker log"));
+        }
+        let receipt = read_json(Path::new(path))?;
+        let hash = log_hash(log)?;
+        let finished_at = time(&receipt, "finished_at")?;
+        let delivery = state.deliveries.iter().find(|d| d.attempt_id == attempt.id
+            && d.stock && d.acknowledged && !d.blocked && Some(d.task_id) == attempt.task_id
+            && d.spec_revision == state.current().revision && matches!((d.role, attempt.role.as_str()), (Role::Coder, "coder") | (Role::Reviewer, "reviewer"))
+            && observed["manifest_hash"] == json!(d.manifest_hash));
+        if receipt != observed["transport_receipt"] || receipt["id"] != observed["id"]
+            || receipt["launched"] != true || receipt["code"] != 0 || !receipt["signal"].is_null()
+            || !receipt["error"].is_null() || receipt["timed_out"] != false || receipt["cancelled"] != false
+            || receipt["log_hash"] != json!(hash)
+            || finished_at != time(observed, "finished_at")?
+            || finished_at < attempt.started_at || finished_at > attempt.deadline_at || finished_at > Utc::now()
+            || !delivery.and_then(|d| d.prompt.as_ref()).is_some_and(|p| {
+                receipt["prompt_hash"] == json!(p.hash) && observed["prompt_hash"] == json!(p.hash)
+                    && p.launch_log_hash.as_deref() == Some(&hash)
+            })
+        {
+            return Err(invalid("receipt, output or observed launch mismatch"));
+        }
+        serde_json::to_string(&json!({"result":observed["result"],"path":path,"transport":receipt})).map_err(serialization)
+    };
+    let receipt = verified().map_err(|error| invalid(format!("reconciliation-blocked: projected terminal result for {}: {error}", attempt.label)))?;
+    guards.push(StatePrecondition {
+        kind: EntityKind::ControllerRecord,
+        id: run.id.0.to_string(),
+        expected_revision: revision,
+    });
+    Ok(Some(receipt))
+}
+
 pub(super) fn apply(
     db: &Database,
     ctx: &SessionContext,
