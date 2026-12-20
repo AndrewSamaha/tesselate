@@ -805,7 +805,7 @@ type CaseObservation = {
 };
 
 type RecoveryObservation = {
-  point: "before_scoped_review" | "after_first_transport_failure" | "before_receipt_replay" | "final";
+  point: "before_scoped_review" | "after_first_transport_failure" | "before_receipt_replay" | "before_second_resume" | "final";
   recovery_outcome?: "stopped" | "admitted";
   transport_blocker?: string;
   first_output_tokens?: number;
@@ -1154,6 +1154,9 @@ process.stdout.write(JSON.stringify({type:'result',status:'done',summary,model:'
           incomplete_unverified: incomplete.unverified?.length ?? 0,
           review_rounds: call("reviews.rounds.list",{task_id:lane.task_id,page}).items.length,
           coding_attempts: before.attempts,
+          coder_launches: evidence.coderLaunches(evidence.readLaunches(state_dir)).length,
+          full_reviewer_launches: evidence.reviewerLaunches(evidence.readLaunches(state_dir)).length,
+          correction_calls_reserved: (state.review_corrections ?? []).flatMap((plan: { turns?: unknown[] }) => plan.turns ?? []).length,
           mock_provider_calls: calls.length,
           rejected_attempt_outcome: state.attempts.find(item => item.id === rejected.attempt_id).outcome,
         });
@@ -1305,6 +1308,11 @@ process.stdout.write(JSON.stringify({type:'result',status:'done',summary,model:'
               admitted_verdicts: reviews().length,
               peer_verdicts_preserved: originalVerdicts.every(verdict => JSON.stringify(reviews().find(item => item.id === verdict.id)) === JSON.stringify(verdict)),
               review_rounds: call("reviews.rounds.list",{task_id,page}).items.length,
+              coding_attempts: task().attempts,
+              coder_launches: evidence.coderLaunches(evidence.readLaunches(state_dir)).length,
+              full_reviewer_launches: evidence.reviewerLaunches(evidence.readLaunches(state_dir)).length,
+              correction_calls_reserved: (call("supervision.snapshot",{run_id:id}).review_corrections ?? []).flatMap((plan: { turns?: unknown[] }) => plan.turns ?? []).length,
+              mock_provider_calls: calls.length,
               current_round_verdicts: currentRoundVerdicts.length,
               current_round_passes: currentRoundVerdicts.filter(review => review.passed).length,
             });
@@ -1748,6 +1756,7 @@ catch(error){if(String(error).includes("Readiness requires the recorded"))proces
         validation_sha: validation?.sha ?? null,
         reviewed_sha: rounds.at(-1)!.commit_refs.at(-1).commit_id,
         review_rounds: rounds.length,
+        admitted_verdicts: reviews.length,
         initial_reviews: initialReviews.length,
         initial_rejections: initialReviews.filter(review => !review.passed && review.findings.length > 0).length,
         final_reviews: finalReviews.length,
@@ -1757,6 +1766,10 @@ catch(error){if(String(error).includes("Readiness requires the recorded"))proces
         after_exit_code: regressionAfter?.exit_code ?? null,
         before_sha: regressionBefore?.candidate.commit_id ?? null,
         after_sha: regressionAfter?.candidate.commit_id ?? null,
+        coding_attempts: reviewEvidence.task.attempts,
+        coder_launches: evidence.coderLaunches(reviewEvidence.launches).length,
+        full_reviewer_launches: evidence.reviewerLaunches(reviewEvidence.launches).length,
+        correction_calls_reserved: (state.review_corrections ?? []).flatMap((plan: { turns?: unknown[] }) => plan.turns ?? []).length,
         assertion_failure: regressionBefore?.assertion_failure ?? null,
         oracle_status: checked.status,
         oracle_signal: checked.signal,
@@ -1780,9 +1793,11 @@ catch(error){if(String(error).includes("Readiness requires the recorded"))proces
       const state = snapshot(id);
       assert.equal(state.regression_plans.length, 1);
       const plan = state.regression_plans[0];
-      const evidence = state.evidence.filter(item => item.regression_plan === plan.id);
-      const before = evidence.find(item => item.purpose === "regression_before");
-      const after = evidence.find(item => item.purpose === "regression_after");
+      const probes = state.evidence.filter((item: { regression_plan: string }) => item.regression_plan === plan.id);
+      const before = probes.find((item: { purpose: string }) => item.purpose === "regression_before");
+      const after = probes.find((item: { purpose: string }) => item.purpose === "regression_after");
+      const lane = Object.values(record.graph.lanes)[0] as { task_id: string };
+      const probeReview = evidence.readReviewEvidence(state_dir, (op: string, params: unknown) => JSON.parse(cli("--credential-file", credential_file, "call", `tesselate.v1.${op}`, "--params", JSON.stringify(params))), id, lane.task_id);
       assert.equal(before?.exit_code, regressionCase === "probe-always-passes" ? 0 : 1);
       assert.equal(after?.exit_code, 0);
       const resolutions = state.resolutions.filter(item => item.action_id === plan.action_id);
@@ -1815,6 +1830,12 @@ catch(error){if(String(error).includes("Readiness requires the recorded"))proces
         before_exit_code: before?.exit_code ?? null,
         after_exit_code: after?.exit_code ?? null,
         assertion_failure: before?.assertion_failure === true,
+        coding_attempts: probeReview.task.attempts,
+        coder_launches: evidence.coderLaunches(probeReview.launches).length,
+        full_reviewer_launches: evidence.reviewerLaunches(probeReview.launches).length,
+        review_rounds: probeReview.rounds.length,
+        admitted_verdicts: probeReview.verdicts.length,
+        correction_calls_reserved: (probeReview.ledger.review_corrections ?? []).flatMap((plan: { turns?: unknown[] }) => plan.turns ?? []).length,
         resolutions: resolutions.length,
         inconclusive: record.phase !== "done" && resolutions.length === 0,
         build_error: regressionCase === "probe-build-failure" ? /SyntaxError/.test(readFileSync(before.log, "utf8")) : false,
@@ -2174,6 +2195,18 @@ await ext.startFeature(config,repo,spec,ui,undefined,{graph});`);
       if (reviewCrash) {
         const problems = evidence.reviewRecoveryProblems(beforeResume, { rounds: 2, reviewersPerRound: 2, reviewerLaunches: 4, coderLaunches: 2 });
         assert.deepEqual(problems, [], `crash recovery evidence: ${problems.join("; ")}`);
+        if (observeRecovery) observeRecovery({
+          point: "before_second_resume",
+          workflow_state: record.phase,
+          coding_attempts: beforeResume.task.attempts,
+          coder_launches: evidence.coderLaunches(beforeResume.launches).length,
+          full_reviewer_launches: evidence.reviewerLaunches(beforeResume.launches).length,
+          review_rounds: beforeResume.rounds.length,
+          admitted_verdicts: beforeResume.verdicts.length,
+          correction_calls_reserved: (beforeResume.ledger.review_corrections ?? []).flatMap((plan: { turns?: unknown[] }) => plan.turns ?? []).length,
+          mock_provider_calls: null,
+          conflicting_reviewer_verdicts: null,
+        });
       }
       execFileSync("bun",[script,options,"resume"],{env:process.env});
       const afterResume = evidence.readReviewEvidence(state_dir, nativeCall, id, lane.task_id);
@@ -2197,6 +2230,8 @@ await ext.startFeature(config,repo,spec,ui,undefined,{graph});`);
           full_reviewer_launches: evidence.reviewerLaunches(afterResume.launches).length,
           review_rounds: afterResume.rounds.length,
           admitted_verdicts: afterResume.verdicts.length,
+          coding_attempts: afterResume.task.attempts,
+          correction_calls_reserved: (state.review_corrections ?? []).flatMap((plan: { turns?: unknown[] }) => plan.turns ?? []).length,
           succeeded_reviewer_attempts: succeededReviewers.length,
           duplicate_reviewer_votes: duplicateVotes,
           verdicts_preserved: JSON.stringify(beforeResume.verdicts) === JSON.stringify(afterResume.verdicts),

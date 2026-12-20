@@ -7,6 +7,9 @@ import { tmpdir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { buildCaseRecord, parseReportLines, receiptReplayDelta, reportSummary, sanitizeFailure } from './recovery-report.mjs';
+
+class UsageError extends Error {}
 
 const moversCase = 'verdict-legacy-cap';
 const caseTimeoutMs = 90_000;
@@ -267,8 +270,10 @@ const usage = `Usage: node scripts/check-recovery.mjs
        node scripts/check-recovery.mjs <case> [--json]
        node scripts/check-recovery.mjs --extended [--json] [<group>]
        node scripts/check-recovery.mjs ${moversCase} [--json] [--target <checkout>] [--expect stopped|admitted]
+       node scripts/check-recovery.mjs --validate-report <report.jsonl>
 Cases: ${[...cases.keys()].join(', ')}
-Extended groups: ${groups.map(group => group.id).join(', ')}`;
+Extended groups: ${groups.map(group => group.id).join(', ')}
+Exit codes: 0 all selected cases passed; 1 a case or report failed; 2 invalid invocation or missing prerequisite.`;
 
 function killGroup(group) {
   try {
@@ -289,22 +294,29 @@ function stopDetachedWorkers(sandbox) {
   for (const group of groups) killGroup(group);
 }
 
-async function runCase(spec, signal, observations, { binary, modulesDir, expect, json }) {
+async function runCase(spec, signal, observations, { binary, modulesDir, expect, target }) {
   const name = spec.name;
   const sandbox = mkdtempSync(join(realpathSync(tmpdir()), 'tesselate-check-'));
   const path = (process.env.PATH ?? '').split(delimiter).filter(isAbsolute);
   const toolPath = [dirname(process.execPath), ...path, '/usr/bin', '/bin'].join(delimiter);
+  const redactions = { sandbox, checkout: root, target, tmpRoot: realpathSync(tmpdir()) };
   let passed = false;
   let child;
   let timer;
   let stopped;
   let asserted = false;
   let failureDetail;
-  const stop = reason => {
-    stopped ??= reason;
+  const caseFailure = (kind, message) => {
+    const detail = sanitizeFailure(message, redactions) || 'case failed without detail';
+    const error = new Error(detail);
+    error.recoveryFailure = { kind, detail };
+    return error;
+  };
+  const stop = (kind, message) => {
+    stopped ??= { kind, message };
     if (child?.pid) killGroup(child.pid);
   };
-  const interrupt = () => stop(`interrupted by ${signal.reason}`);
+  const interrupt = () => stop('interrupted', `interrupted by ${signal.reason}`);
   try {
     child = spawn(process.execPath, ['--experimental-strip-types', '--input-type=module', '--eval', fixture, binary, name, modulesDir, expect, String(spec.capacity ?? 2)], {
       cwd: root,
@@ -316,27 +328,30 @@ async function runCase(spec, signal, observations, { binary, modulesDir, expect,
       },
       stdio: ['ignore', 'pipe', 'inherit', 'ipc'],
     });
-    if (json) child.stdout.resume(); else child.stdout.pipe(process.stderr);
+    child.stdout.pipe(process.stderr);
     child.on('message', message => {
       if (message === 'fixture-assertions-passed') asserted = true;
       if (message?.observation) observations.push(message.observation);
       if (message?.error) failureDetail = message.error;
     });
-    timer = setTimeout(() => stop(`timed out after ${caseTimeoutMs / 1000}s`), caseTimeoutMs);
+    timer = setTimeout(() => stop('timeout', `timed out after ${caseTimeoutMs / 1000}s`), caseTimeoutMs);
     signal.addEventListener('abort', interrupt, { once: true });
     if (signal.aborted) interrupt();
     const [code, exitSignal] = await once(child, 'close');
-    if (stopped) throw new Error(stopped);
-    if (code !== 0) throw new Error(exitSignal ? `child terminated by ${exitSignal}` : `child exited ${code}${failureDetail ? `: ${failureDetail}` : ''}`);
-    if (!asserted) throw new Error('child exited before confirming fixture assertions');
+    if (stopped) throw caseFailure(stopped.kind, stopped.message);
+    if (code !== 0) {
+      const kind = exitSignal ? 'crash' : failureDetail ? 'fixture' : 'exit';
+      throw caseFailure(kind, exitSignal ? `child terminated by ${exitSignal}` : `child exited ${code}${failureDetail ? `: ${failureDetail}` : ''}`);
+    }
+    if (!asserted) throw caseFailure('harness', 'child exited before confirming fixture assertions');
     const final = observations.find(row => row.point === 'final');
-    if (!final) throw new Error('fixture finished without reporting a final observation');
+    if (!final) throw caseFailure('harness', 'fixture finished without reporting a final observation');
     const observed = final.recovery_outcome ?? final.workflow_state;
     const expectedOutcomes = Array.isArray(expect) ? expect : [expect];
     if (!expectedOutcomes.includes(observed)) {
-      throw new Error(`fixture did not reach expected outcome: ${expectedOutcomes.join(' or ')} (observed ${observed})`);
+      throw caseFailure('outcome', `fixture did not reach expected outcome: ${expectedOutcomes.join(' or ')} (observed ${observed})`);
     }
-    const replay = replayDelta(observations, final);
+    const replay = receiptReplayDelta(observations, final);
     const unmet = [];
     for (const [description, verify] of spec.checks) {
       let ok = false;
@@ -347,7 +362,7 @@ async function runCase(spec, signal, observations, { binary, modulesDir, expect,
       }
       if (!ok) unmet.push(description);
     }
-    if (unmet.length) throw new Error(`required observation not met: ${unmet.join('; ')}`);
+    if (unmet.length) throw caseFailure('observation', `required observation not met: ${unmet.join('; ')}`);
     passed = true;
   } finally {
     clearTimeout(timer);
@@ -383,15 +398,8 @@ function reportIdentity(target, binary) {
     binary_sha256: createHash('sha256').update(readFileSync(binary)).digest('hex'),
     workflow_modules_sha256: digest(['tesselate.ts', 'workflow.ts', 'roles.ts'].map(name => join(target, 'omp', name))),
     node_version: process.version,
+    runtime: { node: process.version, platform: process.platform, arch: process.arch },
   };
-}
-
-function replayDelta(observations, final) {
-  const baseline = observations.find(row => row.point === 'before_receipt_replay');
-  if (!baseline || !final) return null;
-  const counters = ['coder_launches', 'coding_attempts', 'full_reviewer_launches', 'review_rounds',
-    'admitted_verdicts', 'correction_calls_reserved', 'mock_provider_calls'];
-  return Object.fromEntries(counters.map(key => [key, baseline[key] == null || final[key] == null ? null : final[key] - baseline[key]]));
 }
 
 async function main(args) {
@@ -399,18 +407,36 @@ async function main(args) {
     console.log(usage);
     return;
   }
-  const { values, positionals, tokens } = parseArgs({ args, allowPositionals: true, tokens: true, options: {
-    json: { type: 'boolean' }, extended: { type: 'boolean' }, target: { type: 'string' }, expect: { type: 'string' },
-  } });
+  if (args[0] === '--validate-report') {
+    if (args.length !== 2) throw new UsageError(usage);
+    let text;
+    try {
+      text = readFileSync(args[1], 'utf8');
+    } catch (error) {
+      throw new UsageError(`Cannot read report ${JSON.stringify(args[1])}: ${error.message}`);
+    }
+    const records = parseReportLines(text, args[1]);
+    console.log(`VALID ${args[1]}: ${reportSummary(records)}`);
+    return;
+  }
+  let parsed;
+  try {
+    parsed = parseArgs({ args, allowPositionals: true, tokens: true, options: {
+      json: { type: 'boolean' }, extended: { type: 'boolean' }, target: { type: 'string' }, expect: { type: 'string' },
+    } });
+  } catch (error) {
+    throw new UsageError(error.message);
+  }
+  const { values, positionals, tokens } = parsed;
   const options = tokens.filter(token => token.kind === 'option').map(token => token.name);
-  if (new Set(options).size !== options.length) throw new Error(usage);
-  if (positionals.length > 1) throw new Error(usage);
+  if (new Set(options).size !== options.length) throw new UsageError(usage);
+  if (positionals.length > 1) throw new UsageError(usage);
   const [name] = positionals;
   const compareMovers = name === moversCase && !values.extended;
   if (compareMovers) {
-    if (values.target === '' || (values.expect !== undefined && !['stopped', 'admitted'].includes(values.expect))) throw new Error(usage);
+    if (values.target === '' || (values.expect !== undefined && !['stopped', 'admitted'].includes(values.expect))) throw new UsageError(usage);
   } else if (values.target !== undefined || values.expect !== undefined) {
-    throw new Error(usage);
+    throw new UsageError(usage);
   }
   let selection;
   if (compareMovers) {
@@ -420,53 +446,68 @@ async function main(args) {
       selection = extendedSelection;
     } else {
       const group = groups.find(candidate => candidate.id === name);
-      if (!group) throw new Error(`Unknown extended group ${JSON.stringify(name)}. Groups: ${groups.map(candidate => candidate.id).join(', ')}`);
+      if (!group) throw new UsageError(`Unknown extended group ${JSON.stringify(name)}. Groups: ${groups.map(candidate => candidate.id).join(', ')}`);
       selection = group.cases;
     }
   } else if (name !== undefined) {
-    if (!cases.has(name)) throw new Error(`Unknown case ${JSON.stringify(name)}. Cases: ${[...cases.keys()].join(', ')}`);
+    if (!cases.has(name)) throw new UsageError(`Unknown case ${JSON.stringify(name)}. Cases: ${[...cases.keys()].join(', ')}`);
     selection = [name];
   } else {
     selection = defaultSelection;
   }
-  if (!selection.length) throw new Error(`Empty selection. ${usage}`);
-  const target = values.target ? realpathSync(values.target) : root;
+  if (!selection.length) throw new UsageError(`Empty selection. ${usage}`);
+  let target;
+  try {
+    target = values.target ? realpathSync(values.target) : root;
+  } catch (error) {
+    throw new UsageError(`Cannot use target ${JSON.stringify(values.target)}: ${error.message}`);
+  }
   const binary = join(target, 'target/debug/tesselate');
   const modulesDir = join(target, 'omp');
   try {
     if (!statSync(binary).isFile()) throw new Error('not a file');
     accessSync(binary, constants.X_OK);
   } catch {
-    throw new Error(`Missing executable ${binary}. Run \`cargo build --locked --offline\` in the target checkout first.`);
+    throw new UsageError(`Missing executable ${binary}. Run \`cargo build --locked --offline\` in the target checkout first.`);
   }
-  for (const file of ['tesselate.ts', 'workflow.ts', 'roles.ts']) accessSync(join(modulesDir, file), constants.R_OK);
+  try {
+    for (const file of ['tesselate.ts', 'workflow.ts', 'roles.ts']) accessSync(join(modulesDir, file), constants.R_OK);
+  } catch (error) {
+    throw new UsageError(`Missing workflow module in ${modulesDir}: ${error.message}`);
+  }
   const json = Boolean(values.json);
   const identity = json ? reportIdentity(target, binary) : undefined;
   const controller = new AbortController();
   const interrupt = signal => controller.abort(signal);
   process.on('SIGINT', interrupt);
   process.on('SIGTERM', interrupt);
+  const started = performance.now();
   try {
     let failures = 0;
+    let attempted = 0;
     for (const name of selection) {
       if (controller.signal.aborted) break;
+      attempted++;
       const spec = { name, checks: [], ...(cases.get(name) ?? {}) };
       const start = performance.now();
       const observations = [];
       const expect = compareMovers ? values.expect ?? 'admitted' : spec.expect;
       let failure = null;
       try {
-        await runCase(spec, controller.signal, observations, { binary, modulesDir, expect, json });
+        await runCase(spec, controller.signal, observations, { binary, modulesDir, expect, target });
       } catch (error) {
         failures++;
-        failure = error.message;
+        failure = error.recoveryFailure ?? {
+          kind: 'harness',
+          detail: sanitizeFailure(error.message, { checkout: root, target, tmpRoot: realpathSync(tmpdir()) }) || 'case failed without detail',
+        };
       }
       const elapsed = Math.round(performance.now() - start);
       const final = observations.find(row => row.point === 'final');
-      const replay = replayDelta(observations, final);
+      const replay = receiptReplayDelta(observations, final);
       const observed = final?.recovery_outcome ?? final?.workflow_state ?? null;
       if (failure !== null) {
-        console.error(`FAIL ${name} ${elapsed} ms: ${failure}`);
+        console.error(`FAIL ${name} ${elapsed} ms: ${failure.detail}`);
         const rerunArgs = compareMovers ? args : [name, ...(json ? ['--json'] : [])];
         const command = [join(root, 'scripts/check-recovery.mjs'), ...rerunArgs];
         const quoted = command.map(arg => `'${arg.replaceAll("'", "'\\''")}'`).join(' ');
@@ -484,20 +525,31 @@ async function main(args) {
         console.log(`PASS ${name}${group ? ` [${group}]` : ''} ${elapsed} ms (${observed}): ${evidence}`);
       }
       if (json) {
-        console.log(JSON.stringify({ schema_version: 1, case: name, group: cases.get(name)?.group ?? null,
-          ...identity, passed: failure === null, elapsed_ms: elapsed, expected_outcome: expect, observed_outcome: observed,
-          required_observations: spec.checks?.map(([description]) => description) ?? [], observations,
-          receipt_replay_delta: replay, error: failure }));
+        console.log(JSON.stringify(buildCaseRecord({
+          caseName: name,
+          group: cases.get(name)?.group ?? null,
+          identity,
+          passed: failure === null,
+          elapsedMs: elapsed,
+          expectedOutcome: expect,
+          observations,
+          requiredObservations: spec.checks?.map(([description]) => description) ?? [],
+          failure,
+          redactions: { checkout: root, target, tmpRoot: realpathSync(tmpdir()) },
+        })));
       }
     }
-    if (failures || controller.signal.aborted) process.exitCode = 1;
+    if (!json) console.log(`SUMMARY ${attempted - failures} passed, ${failures} failed, ${attempted} attempted in ${Math.round(performance.now() - started)} ms`);
+    if (failures || controller.signal.aborted || attempted < selection.length) process.exitCode = 1;
   } finally {
     process.off('SIGINT', interrupt);
     process.off('SIGTERM', interrupt);
   }
 }
 
-await main(process.argv.slice(2)).catch(error => {
+try {
+  await main(process.argv.slice(2));
+} catch (error) {
   console.error(error.message);
-  process.exitCode = 1;
-});
+  process.exitCode = error instanceof UsageError ? 2 : 1;
+}
