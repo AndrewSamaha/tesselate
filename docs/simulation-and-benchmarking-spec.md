@@ -1,7 +1,8 @@
 # Tesselate simulation and benchmarking
 
-Status: the two-case quick check, JSON Lines report and opt-in Movers comparison
-are implemented. No new production CLI feature is required.
+Status: the two-case quick check, JSON Lines report, opt-in eight-outcome
+extended selection and opt-in Movers comparison are implemented. No new
+production CLI feature is required.
 
 ## Start with two tests, not a platform
 
@@ -10,15 +11,17 @@ should, and refuse the work we shouldn't?** Answer it with two existing real
 coordinator fixtures. Then measure the work it took. Add a simulation feature
 only when it helps reproduce a specific incident or compare a specific change.
 
-The first release is just a convenient, isolated way to run these two tests. It does
-not need a new project, scenario language, production CLI, mock framework,
-virtual clock, benchmark database or all eight original scenarios. Each step
-below is useful even if we stop there.
+The default remains a convenient, isolated way to run these two tests. The
+eight original outcomes are available as an opt-in extended selection below;
+they do not need a new project, scenario language, production CLI, mock
+framework, virtual clock or benchmark database.
 
 ### Quick check available now
 
-From the Tesselate checkout, with Rust dependencies cached, Git and a Node
-version supporting type stripping (tested with Node 26.11.1):
+From the Tesselate checkout, with Rust dependencies cached, Git, a Node version
+supporting type stripping (`--experimental-strip-types`, tested with Node
+24.10.0 and 26.11.1) and Bun (the fixtures launch controller scripts with it,
+tested with 1.5.0):
 
 ```sh
 cargo build --locked --offline
@@ -27,11 +30,11 @@ node scripts/check-recovery.mjs
 
 Use `cargo build --locked` instead if Cargo still needs to fetch dependencies.
 The runner reuses `target/debug/tesselate` without rebuilding. Rebuild after
-changing Rust. To run only one case, pass its name, for example
+changing Rust. To run only one registered case, pass its name, for example
 `node scripts/check-recovery.mjs verdict-unrepairable`. Each case has a 90-second
 watchdog. A failed case prints its rerun command and sets a nonzero exit code.
-A pass means the case's assertions completed, not necessarily that the workflow
-reached readiness.
+A pass means the fixture assertions and the case's required observations
+completed, not necessarily that the workflow reached readiness.
 
 One local
 serial run on `3332128` produced the following observations:
@@ -51,6 +54,87 @@ workers and a loopback provider where needed. They use test hooks to arrange
 failures. They do not test the installed Freehand launcher, real model behavior
 or arbitrary product correctness. Keep the separate [Freehand smoke test](../freehand/smoke.py)
 for the launcher and the [broader workflow suite](../omp/run-tests.ts) for coverage.
+
+### Extended eight-outcome selection
+
+`--extended` runs the eight outcomes below. No argument still runs only the
+quick pair. Each row maps to a stable group and every constituent case is
+reported separately, so one failing crash variant cannot hide behind a passing
+sibling.
+
+```sh
+node scripts/check-recovery.mjs --extended
+node scripts/check-recovery.mjs --extended crash-recovery
+node scripts/check-recovery.mjs --extended --json > recovery-extended.jsonl
+```
+
+| Group | Outcome | Cases | Required evidence |
+| --- | --- | --- | --- |
+| `successful-feature` | Successful supervised feature | `oracle-correct` | Two independent reviewer passes, passing validation and a passing independent oracle all name the delivered SHA; readiness is applied. |
+| `defect-and-revision` | Defect and revision | `oracle-defect-revision` | Initial rejections with the boundary finding, failing pre-fix and passing post-fix assertions, two fresh passes in a second round, correct final SHA and a passing oracle. |
+| `malformed-review` | Malformed review | `response-auto` | The original submission is recovered with one bounded provider call; replay adds no coder launch, coding attempt, reviewer launch, review round or provider call. |
+| `truncated-correction` | Truncated correction | `verdict-truncated` | The first receipt and both peer verdicts survive, one bounded retry is authorized, all three unverified checks remain, and the incomplete verdict never passes. |
+| `crash-recovery` | Coordinator crash | `crash-review`, `crash-disposition`, `crash-correction-dispatch` | The injected fault fires; each round has one coder launch and two reviewer launches, with exactly one persisted vote per reviewer per round; a second resume changes neither launches nor votes. |
+| `compile-failure` | Compile failure | `probe-build-failure`, `probe-assertion` | A real build error is inconclusive and resolves no finding even though the post-fix assertion passes; the assertion control does resolve its finding. |
+| `invalid-implementation` | Invalid implementation | `oracle-missed-defect`, `oracle-validation-blocks` | The first detects false readiness with a clean nonzero oracle exit rather than a crash; the second blocks validation before readiness and the oracle confirms correct blocking. |
+| `exhausted-budget` | Exhausted budget | `response-bound` | The stop identifies the affected attempt and `correction_calls_exhausted`, reports 2 of 2 calls spent and no remaining call, offers no remedy or retry candidate, and restarting spends nothing more. |
+
+The runner starts every case in its own child process with a disposable `HOME`,
+`TMPDIR` and XDG directories, system Git configuration disabled, a 90-second
+watchdog and process-group cleanup. The fixtures create their own temporary Git
+repositories, state, credentials and loopback providers. Installed bridges, live
+credentials and real projects are never used. Each case must emit a final
+structured observation; the runner checks the required fields above and fails on
+missing prerequisites, untriggered faults, crashes, timeouts, unexpected
+outcomes or a skipped assertion. `--json` keeps one JSON Lines record per
+attempted case and sends fixture diagnostics to stderr.
+
+A local complete run from this checkout, with the binary built from it:
+
+```text
+$ node scripts/check-recovery.mjs --extended
+PASS oracle-correct [successful-feature] 3897 ms (done): delivered ae54bd5, oracle pass
+PASS oracle-defect-revision [defect-and-revision] 8441 ms (done): first SHA rejected, final e758ccd passed at oracle
+PASS response-auto [malformed-review] 11299 ms (finished): 1 mock provider call(s); receipt replay added 0 calls, 0 coder launches and 0 full reviewer launches
+PASS verdict-truncated [truncated-correction] 5987 ms (idle): correction_output_truncated, 3 unverified checks retained, no pass
+PASS crash-review [crash-recovery] 10035 ms (done): fault fired, one dispatch and vote per reviewer per round, second resume inert
+PASS crash-disposition [crash-recovery] 7553 ms (done): fault fired, one dispatch and vote per reviewer per round, second resume inert
+PASS crash-correction-dispatch [crash-recovery] 8554 ms (done): fault fired, one dispatch and vote per reviewer per round, second resume inert
+PASS probe-build-failure [compile-failure] 7601 ms (coding): before exit 1, after exit 0, 0 resolutions
+PASS probe-assertion [compile-failure] 8484 ms (done): assertion control resolved 1 finding
+PASS oracle-missed-defect [invalid-implementation] 3833 ms (done): readiness true, oracle detected fail
+PASS oracle-validation-blocks [invalid-implementation] 3761 ms (integrating): validation failed, oracle correctly-blocked
+PASS response-bound [exhausted-budget] 10411 ms (stopped): attempt a98dd6dc, 2/2 calls spent, 0 remain
+```
+
+The non-terminal phases (`idle`, `coding`, `integrating`) are the expected
+observations in those fixtures, not readiness. This run is one sample, not a
+wall-time gate or a performance target.
+
+To rerun one constituent case or one group:
+
+```sh
+node scripts/check-recovery.mjs crash-review
+node scripts/check-recovery.mjs --extended crash-recovery
+```
+
+Unknown or empty selections exit nonzero:
+
+```text
+$ node scripts/check-recovery.mjs --extended ''
+Unknown extended group "". Groups: successful-feature, defect-and-revision, malformed-review, truncated-correction, crash-recovery, compile-failure, invalid-implementation, exhausted-budget
+```
+
+A failed case prints its reason and an absolute rerun command. This deliberately
+wrong expectation on the current binary is a failing invocation:
+
+```text
+$ node scripts/check-recovery.mjs verdict-legacy-cap --expect stopped
+FAIL verdict-legacy-cap 5104 ms: child exited 1: baseline must not offer a retry
+Rerun from the same directory: node '/path/to/tesselate/scripts/check-recovery.mjs' 'verdict-legacy-cap' '--expect' 'stopped'
+```
+
+The rerun command reproduces the failure from the same checkout.
 
 ## Small releases, each with a decision it enables
 
@@ -242,23 +326,13 @@ multiple real cases need the same behavior, not before.
   same host, alternate order, record sample counts and variability, and report
   build time separately. Do not infer model cost or production speed from mocks.
 
-## Coverage backlog, not a release gate
+## Extended selection, not a replacement for the broader suite
 
-The original eight outcomes remain useful. Adopt existing tests first. Add
-cases individually when they protect real changes. Run the affected case during
-development, the quick pair before pushing, and relevant extended cases before
-merging. Do not replace broader project tests with this pair.
-
-| Case | Required observation |
-| --- | --- |
-| 1. Successful supervised feature | Correct integrated candidate, independent passes, real validation on the delivered SHA and readiness. |
-| 2. Defect and revision | Real boundary bug, rejection, correction, fresh independent review and correct final behavior. |
-| 3. Malformed review | Recover the original response without another investigation, vote, coding attempt or review round. |
-| 4. Truncated correction | Preserve the first receipt, authorize only the remaining bounded call, keep unverified items and peer verdicts, and never turn uncertainty into a pass. |
-| 5. Coordinator crash | Interrupt after a durable receipt and restart; reconcile exactly once without a duplicate dispatch or vote. |
-| 6. Compile failure | A pre-fix check that cannot compile is inconclusive, not evidence of a behavioral regression. |
-| 7. Invalid implementation | A known-broken candidate must not reach readiness; the independent oracle catches any false acceptance even if reviewers miss it. |
-| 8. Exhausted budget | Stop with the correct object, reason, spent allowance and supported remedy; restarting cannot reset counters. |
+Run the affected group during development, the quick pair before pushing, and
+the relevant extended groups before merging coordinator, review, validation or
+recovery changes. Do not replace broader project tests with this selection.
+Add a case only when it protects a real change or reproduces a specific
+incident; prefer a fast unit test for a local rule.
 
 ### Independent correctness oracle
 
@@ -294,11 +368,10 @@ includes the boundary case, the same defect is blocked before readiness. This
 is a controlled demonstration of the limits of mock reviewers and incomplete
 validation, not proof that Tesselate can identify all semantic defects.
 
-Look first at `happy-path`, `response-auto`, `response-bound`, `response-recovery`,
-`verdict-legacy-cap` and `verdict-truncated` in the existing fixtures. Check
-what each actually proves before marking an outcome covered. The original
-two-minute target is a possible budget for a future extended suite, not a
-requirement for the first release.
+The extended cases reuse the existing `happy-path`, `response-auto`,
+`response-bound`, `response-recovery`, `verdict-legacy-cap` and
+`verdict-truncated` fixtures. Check what each actually proves before adding an
+assertion; a process exit alone is not coverage.
 
 ## Shared response mutations
 
