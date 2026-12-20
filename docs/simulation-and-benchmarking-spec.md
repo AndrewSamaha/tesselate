@@ -118,6 +118,53 @@ node scripts/check-recovery.mjs crash-review
 node scripts/check-recovery.mjs --extended crash-recovery
 ```
 
+### Run any selection against a prebuilt target
+
+`--target <checkout>` accepts the default pair, every individual case, every
+extended group, the full extended selection and the Movers case:
+
+```sh
+node scripts/check-recovery.mjs --target "$candidate"
+node scripts/check-recovery.mjs crash-review --target "$candidate"
+node scripts/check-recovery.mjs --extended crash-recovery --target "$candidate"
+node scripts/check-recovery.mjs --extended --target "$candidate" --json > candidate.jsonl
+```
+
+The target must contain `target/debug/tesselate` and `omp/tesselate.ts`,
+`omp/workflow.ts` and `omp/roles.ts`. The runner never builds, switches branches
+or edits a checkout. It loads the selected executable and those three modules;
+spawned controllers and resumes import the same copied target modules. Worker
+scripts, mutation helpers, case definitions and independent oracles stay fixed
+in the invoking harness. The target's tests are never imported and installed
+bridges are never used.
+
+Prepare disposable, prebuilt checkouts before measuring:
+
+```sh
+git worktree add --detach "$baseline" <rev-a>
+git worktree add --detach "$candidate" <rev-b>
+(cd "$baseline" && cargo build --locked --offline)
+(cd "$candidate" && cargo build --locked --offline)
+```
+
+A missing executable, missing module, unloadable module, or missing hook used by
+the selected case exits `2` before any case runs. There is no fallback to the
+invoking checkout, even when it has the same file, and no such failure can be
+reported as a correct workflow refusal.
+
+`--json` separates target identity from fixture identity:
+
+| Field | Source |
+| --- | --- |
+| `revision` | Target checkout `HEAD`. |
+| `binary_sha256` | Target `target/debug/tesselate`. |
+| `workflow_modules_sha256` | Target `omp/tesselate.ts`, `workflow.ts` and `roles.ts`. |
+| `fixture_sha256`, `fixture_files_sha256` | Invoking harness test module, helpers and oracle inputs. |
+
+Running the same case against two targets therefore changes the target fields,
+not the fixture digests. A failure to load one target module is a prerequisite
+failure and writes no case record.
+
 Unknown or empty selections exit nonzero:
 
 ```text
@@ -374,7 +421,8 @@ replay are the evidence of bounded recovery. A faster early stop is not a speedu
 `verdict-legacy-cap` as an opt-in case. It uses the original receipt shape
 (at the cap, no finish reason). Keep the harness fixed while testing both
 versions. `--target` selects the binary and all three workflow modules from one
-prebuilt checkout; it does not build or switch branches. `--expect` declares
+prebuilt checkout; it works with every selection described above and does not
+build or switch branches. `--expect` is specific to this case and declares
 which outcome counts as a test pass. The default for this case is `admitted`.
 
 From the simulation branch, using two disposable, prebuilt worktrees at the

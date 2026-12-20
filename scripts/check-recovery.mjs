@@ -5,7 +5,7 @@ import { accessSync, constants, mkdtempSync, readFileSync, readdirSync, realpath
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { buildCaseRecord, parseReportLines, receiptReplayDelta, reportSummary, sanitizeFailure } from './recovery-report.mjs';
 
@@ -20,7 +20,7 @@ import {runReasoningSmoke} from './omp/tesselate.test.ts';
 const [binary, name, modulesDir, expect, capacity] = process.argv.slice(1);
 try {
   await runReasoningSmoke(binary, Number(capacity), false, false, false, name,
-    observation => process.send({ observation }), name === 'verdict-legacy-cap' ? { modulesDir, expect } : undefined);
+    observation => process.send({ observation }), { modulesDir, expect });
   process.send('fixture-assertions-passed');
 } catch (error) {
   process.send({ error: String(error.message ?? error).split('\\n')[0] });
@@ -266,9 +266,10 @@ if (new Set(groups.map(group => group.id)).size !== groups.length) throw new Err
 if (new Set(groups.flatMap(group => group.cases)).size !== extendedSelection.length) throw new Error('Duplicate extended case name.');
 
 const usage = `Usage: node scripts/check-recovery.mjs
-       node scripts/check-recovery.mjs [--json] ${defaultSelection.join(' | ')}
-       node scripts/check-recovery.mjs <case> [--json]
-       node scripts/check-recovery.mjs --extended [--json] [<group>]
+       node scripts/check-recovery.mjs [--json] [--target <checkout>]
+       node scripts/check-recovery.mjs [--json] ${defaultSelection.join(' | ')} [--target <checkout>]
+       node scripts/check-recovery.mjs <case> [--json] [--target <checkout>]
+       node scripts/check-recovery.mjs --extended [--json] [<group>] [--target <checkout>]
        node scripts/check-recovery.mjs ${moversCase} [--json] [--target <checkout>] [--expect stopped|admitted]
        node scripts/check-recovery.mjs --validate-report <report.jsonl>
 Cases: ${[...cases.keys()].join(', ')}
@@ -318,7 +319,7 @@ async function runCase(spec, signal, observations, { binary, modulesDir, expect,
   };
   const interrupt = () => stop('interrupted', `interrupted by ${signal.reason}`);
   try {
-    child = spawn(process.execPath, ['--experimental-strip-types', '--input-type=module', '--eval', fixture, binary, name, modulesDir, expect, String(spec.capacity ?? 2)], {
+    child = spawn(process.execPath, ['--experimental-strip-types', '--input-type=module', '--eval', fixture, binary, name, modulesDir, Array.isArray(expect) ? expect[0] : expect, String(spec.capacity ?? 2)], {
       cwd: root,
       detached: true,
       env: {
@@ -378,6 +379,34 @@ async function runCase(spec, signal, observations, { binary, modulesDir, expect,
   }
 }
 
+const commonHooks = ['startFeature', 'workflowRecord', 'isRunId'];
+const responseHooks = [...commonHooks, 'setFaultInjectorForTests', 'attachDriver', 'extendPolicy',
+  'resumeRecord', 'workflowStatus', 'promptId', 'driverRepair', 'AwaitingInput'];
+const crashHooks = [...commonHooks, 'setFaultInjectorForTests', 'resumeFeature', 'workflowStatus'];
+const hooksForCase = name => name === moversCase || ['response-auto', 'verdict-unrepairable', 'verdict-truncated', 'response-bound'].includes(name)
+  ? responseHooks
+  : name.startsWith('crash-') ? crashHooks : commonHooks;
+
+function checkTargetModules(modulesDir, required) {
+  const probe = `
+const required = ${JSON.stringify(required)};
+let extension;
+try { extension = await import(process.argv[1]); }
+catch (error) { console.error(String(error?.message ?? error).split('\\n')[0]); process.exit(3); }
+const missing = required.filter(name => typeof extension[name] !== 'function');
+if (missing.length) { console.error(\`missing workflow hooks: \${missing.join(', ')}\`); process.exit(4); }
+`;
+  const result = spawnSync(process.execPath,
+    ['--experimental-strip-types', '--input-type=module', '--eval', probe, pathToFileURL(join(modulesDir, 'tesselate.ts')).href],
+    { cwd: root, encoding: 'utf8', timeout: 15_000 });
+  if (result.error) throw new UsageError(`Cannot load target workflow modules in ${modulesDir}: ${result.error.message}`);
+  if (result.status !== 0) {
+    const detail = `${result.stderr ?? ''}${result.stdout ?? ''}`.trim().split('\n').find(Boolean)
+      ?? `module probe exited ${result.status}`;
+    throw new UsageError(`Target workflow modules in ${modulesDir} are incompatible with this harness: ${detail}`);
+  }
+}
+
 function reportIdentity(target, binary) {
   const digest = names => {
     const hash = createHash('sha256');
@@ -432,10 +461,9 @@ async function main(args) {
   if (new Set(options).size !== options.length) throw new UsageError(usage);
   if (positionals.length > 1) throw new UsageError(usage);
   const [name] = positionals;
+  if (values.target === '') throw new UsageError(usage);
   const compareMovers = name === moversCase && !values.extended;
-  if (compareMovers) {
-    if (values.target === '' || (values.expect !== undefined && !['stopped', 'admitted'].includes(values.expect))) throw new UsageError(usage);
-  } else if (values.target !== undefined || values.expect !== undefined) {
+  if (values.expect !== undefined && (!compareMovers || !['stopped', 'admitted'].includes(values.expect))) {
     throw new UsageError(usage);
   }
   let selection;
@@ -475,6 +503,7 @@ async function main(args) {
   } catch (error) {
     throw new UsageError(`Missing workflow module in ${modulesDir}: ${error.message}`);
   }
+  checkTargetModules(modulesDir, [...new Set(selection.flatMap(hooksForCase))].sort());
   const json = Boolean(values.json);
   const identity = json ? reportIdentity(target, binary) : undefined;
   const controller = new AbortController();
@@ -508,7 +537,7 @@ async function main(args) {
       const observed = final?.recovery_outcome ?? final?.workflow_state ?? null;
       if (failure !== null) {
         console.error(`FAIL ${name} ${elapsed} ms: ${failure.detail}`);
-        const rerunArgs = compareMovers ? args : [name, ...(json ? ['--json'] : [])];
+        const rerunArgs = compareMovers ? args : [name, ...(json ? ['--json'] : []), ...(values.target ? ['--target', values.target] : [])];
         const command = [join(root, 'scripts/check-recovery.mjs'), ...rerunArgs];
         const quoted = command.map(arg => `'${arg.replaceAll("'", "'\\''")}'`).join(' ');
         console.error(`Rerun from the same directory: node ${quoted}`);
