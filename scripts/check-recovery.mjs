@@ -1,13 +1,14 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { accessSync, constants, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { accessSync, constants, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, dirname, isAbsolute, join } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { buildCaseRecord, parseReportLines, receiptReplayDelta, reportSummary, sanitizeFailure } from './recovery-report.mjs';
 import { cases, defaultSelection, EXPECTED_OUTCOMES, groups, moversCase, selectCases, UsageError } from './recovery-cases.mjs';
+import { createSandbox, killGroup, preflightTargetModules, sandboxEnvironment, targetModules } from './recovery-sandbox.mjs';
 
 const caseTimeoutMs = 90_000;
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -36,14 +37,6 @@ Extended groups: ${groups.map(group => group.id).join(', ')}
 --expect overrides one selected case's expected outcome: ${EXPECTED_OUTCOMES.join(', ')}.
 Exit codes: 0 all selected cases passed; 1 a case or report failed; 2 invalid invocation or missing prerequisite.`;
 
-function killGroup(group) {
-  try {
-    process.kill(-group, 'SIGKILL');
-  } catch (error) {
-    if (error.code !== 'ESRCH') throw error;
-  }
-}
-
 function stopDetachedWorkers(sandbox) {
   const listing = spawnSync('/bin/ps', ['-axo', 'pgid=,args=', '-ww'], { encoding: 'utf8', timeout: 3_000, maxBuffer: 8 * 1024 * 1024 });
   if (listing.status !== 0) throw new Error('Could not inspect detached fixture processes.');
@@ -57,9 +50,7 @@ function stopDetachedWorkers(sandbox) {
 
 async function runCase(spec, signal, observations, { binary, modulesDir, expect, target }) {
   const name = spec.name;
-  const sandbox = mkdtempSync(join(realpathSync(tmpdir()), 'tesselate-check-'));
-  const path = (process.env.PATH ?? '').split(delimiter).filter(isAbsolute);
-  const toolPath = [dirname(process.execPath), ...path, '/usr/bin', '/bin'].join(delimiter);
+  const sandbox = createSandbox();
   const redactions = { sandbox, checkout: root, target, tmpRoot: realpathSync(tmpdir()) };
   let passed = false;
   let child;
@@ -82,11 +73,7 @@ async function runCase(spec, signal, observations, { binary, modulesDir, expect,
     child = spawn(process.execPath, ['--experimental-strip-types', '--input-type=module', '--eval', fixture, binary, name, modulesDir, Array.isArray(expect) ? expect[0] : expect, String(spec.capacity ?? 2)], {
       cwd: root,
       detached: true,
-      env: {
-        PATH: toolPath, HOME: sandbox, TMPDIR: sandbox,
-        XDG_CACHE_HOME: join(sandbox, 'cache'), XDG_CONFIG_HOME: join(sandbox, 'config'), XDG_DATA_HOME: join(sandbox, 'data'),
-        GIT_CONFIG_NOSYSTEM: '1',
-      },
+      env: sandboxEnvironment(sandbox),
       stdio: ['ignore', 'pipe', 'inherit', 'ipc'],
     });
     child.stdout.pipe(process.stderr);
@@ -96,8 +83,8 @@ async function runCase(spec, signal, observations, { binary, modulesDir, expect,
       if (message?.error) failureDetail = message.error;
     });
     timer = setTimeout(() => stop('timeout', `timed out after ${caseTimeoutMs / 1000}s`), caseTimeoutMs);
-    signal.addEventListener('abort', interrupt, { once: true });
-    if (signal.aborted) interrupt();
+    signal?.addEventListener('abort', interrupt, { once: true });
+    if (signal?.aborted) interrupt();
     const [code, exitSignal] = await once(child, 'close');
     if (stopped) throw caseFailure(stopped.kind, stopped.message);
     if (code !== 0) {
@@ -147,26 +134,6 @@ const hooksForCase = name => name === moversCase || ['response-auto', 'verdict-u
   ? responseHooks
   : name.startsWith('crash-') ? crashHooks : commonHooks;
 
-function checkTargetModules(modulesDir, required) {
-  const probe = `
-const required = ${JSON.stringify(required)};
-let extension;
-try { extension = await import(process.argv[1]); }
-catch (error) { console.error(String(error?.message ?? error).split('\\n')[0]); process.exit(3); }
-const missing = required.filter(name => typeof extension[name] !== 'function');
-if (missing.length) { console.error(\`missing workflow hooks: \${missing.join(', ')}\`); process.exit(4); }
-`;
-  const result = spawnSync(process.execPath,
-    ['--experimental-strip-types', '--input-type=module', '--eval', probe, pathToFileURL(join(modulesDir, 'tesselate.ts')).href],
-    { cwd: root, encoding: 'utf8', timeout: 15_000 });
-  if (result.error) throw new UsageError(`Cannot load target workflow modules in ${modulesDir}: ${result.error.message}`);
-  if (result.status !== 0) {
-    const detail = `${result.stderr ?? ''}${result.stdout ?? ''}`.trim().split('\n').find(Boolean)
-      ?? `module probe exited ${result.status}`;
-    throw new UsageError(`Target workflow modules in ${modulesDir} are incompatible with this harness: ${detail}`);
-  }
-}
-
 function reportIdentity(target, binary) {
   const digest = names => {
     const hash = createHash('sha256');
@@ -185,7 +152,7 @@ function reportIdentity(target, binary) {
     fixture_files_sha256: Object.fromEntries(fixtureFiles.map(name =>
       [name, createHash('sha256').update(readFileSync(join(root, name))).digest('hex')])),
     binary_sha256: createHash('sha256').update(readFileSync(binary)).digest('hex'),
-    workflow_modules_sha256: digest(['tesselate.ts', 'workflow.ts', 'roles.ts'].map(name => join(target, 'omp', name))),
+    workflow_modules_sha256: digest(targetModules.map(name => join(target, 'omp', name))),
     node_version: process.version,
     runtime: { node: process.version, platform: process.platform, arch: process.arch },
   };
@@ -246,20 +213,15 @@ async function main(args) {
   } catch {
     throw new UsageError(`Missing executable ${binary}. Run \`cargo build --locked --offline\` in the target checkout first.`);
   }
-  try {
-    for (const file of ['tesselate.ts', 'workflow.ts', 'roles.ts']) accessSync(join(modulesDir, file), constants.R_OK);
-  } catch (error) {
-    throw new UsageError(`Missing workflow module in ${modulesDir}: ${error.message}`);
-  }
-  checkTargetModules(modulesDir, [...new Set(selection.flatMap(hooksForCase))].sort());
-  const json = Boolean(values.json);
-  const identity = json ? reportIdentity(target, binary) : undefined;
   const controller = new AbortController();
   const interrupt = signal => controller.abort(signal);
   process.on('SIGINT', interrupt);
   process.on('SIGTERM', interrupt);
-  const started = performance.now();
   try {
+    await preflightTargetModules(modulesDir, [...new Set(selection.flatMap(hooksForCase))].sort(), { signal: controller.signal });
+    const json = Boolean(values.json);
+    const identity = json ? reportIdentity(target, binary) : undefined;
+    const started = performance.now();
     let failures = 0;
     let attempted = 0;
     for (const name of selection) {
