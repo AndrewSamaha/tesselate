@@ -141,12 +141,21 @@ previous run for the same pull request.
 
 ## Verification evidence
 
-Initial rollout evidence is recorded on the pull request for issue #29:
+Initial rollout evidence from pull request #36:
 
-- A passing pull-request run exercising the extended selection.
-- A controlled failing run that changed a focused fixture expectation and
-  failed the check, followed by a reverted commit and a passing run.
+- [Passing extended pull-request run](https://github.com/AndrewSamaha/tesselate/actions/runs/50677939960)
+  on commit `4957cc1`: twelve case records, twelve same-target parity records,
+  expected coverage, schema-v2 validation and the negative controls all passed.
+- [Confirmation extended dispatch](https://github.com/AndrewSamaha/tesselate/actions/runs/50678478178)
+  on the same commit: the same full check passed again.
+- [Controlled failure run](https://github.com/AndrewSamaha/tesselate/actions/runs/50679952222):
+  a temporary branch changed `verdict-unrepairable` to expect `done` instead of
+  `stopped`. The quick check failed at the case report with
+  `fixture did not reach expected outcome: done (observed stopped)`, did not run
+  the paired path, and wrote only the sanitized failure summary. The temporary
+  branch was deleted after the run.
 
-Update this section with the run URLs when the check is first enabled. The
-controlled failure must fail the check itself; a failed setup step or an
-unrelated test is not evidence that the simulation gate works.
+The controlled failure failed the simulation gate itself, not a setup step or
+an unrelated test. The initial rollout also exposed a stale resume error that
+made `verdict-truncated` report a stopped run after an intentional pause; the
+fix is included in this change and is exercised by the extended selection.
