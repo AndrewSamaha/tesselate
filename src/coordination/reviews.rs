@@ -74,6 +74,14 @@ struct DispositionRecord {
     disposition: FindingDisposition,
 }
 
+fn missing_dispositions(task_id: TaskId, mut ids: Vec<String>) -> String {
+    ids.sort_unstable();
+    let count = ids.len();
+    ids.truncate(20);
+    format!("task {} has {} review finding(s) without a supervisor disposition: {}{}",
+        task_id.0, count, ids.join(", "), if count > ids.len() { "; additional IDs omitted" } else { "" })
+}
+
 pub struct ReviewCoordinator {
     db: Database,
     policy: Arc<dyn ProjectReviewPolicy>,
@@ -225,8 +233,19 @@ impl ReviewCoordinator {
             return Err(CoreError::Invalid(format!("round {} lacks a complete independent pass; submit a revision instead", source.round)));
         }
         let recorded = self.dispositions_for_task(source.task_id)?;
-        if recorded.len() != self.findings_for_task(source.task_id)?.len() {
-            return Err(CoreError::Invalid("disposition every finding before requesting a scoped recheck".into()));
+        let findings = self.findings_for_task(source.task_id)?;
+        let recorded_ids: HashSet<_> = recorded.iter().map(|record| record.disposition.finding_id).collect();
+        let missing: Vec<_> = findings.keys().filter(|id| !recorded_ids.contains(id)).map(|id| id.0.to_string()).collect();
+        if !missing.is_empty() {
+            return Err(CoreError::Invalid(format!(
+                "{}; scoped recheck cannot proceed and no automatic repair is available; preserve the run and inspect its review history with the Driver",
+                missing_dispositions(source.task_id, missing)
+            )));
+        }
+        if recorded.len() != findings.len() {
+            return Err(CoreError::Invalid(format!(
+                "task {} has inconsistent finding disposition records; scoped recheck cannot proceed; preserve the run and inspect its review history with the Driver", source.task_id.0
+            )));
         }
         let dispositions = ids.iter().map(|id| {
             recorded.iter().find(|d| d.disposition.finding_id == *id)
@@ -857,18 +876,14 @@ impl ReviewCompletionGate for ReviewCoordinator {
             .into_iter()
             .map(|record| (record.disposition.finding_id, record))
             .collect::<HashMap<_, _>>();
-        let mut missing: Vec<_> = findings.keys()
+        let missing: Vec<_> = findings.keys()
             .filter(|finding_id| !dispositions.contains_key(finding_id))
             .map(|finding_id| finding_id.0.to_string())
             .collect();
         if !missing.is_empty() {
-            missing.sort_unstable();
-            let count = missing.len();
-            missing.truncate(20);
             return Err(CoreError::Recoverable(format!(
-                "task {} has {} review finding(s) without a supervisor disposition: {}{}; inspect reviews.list for the task and use reviews.disposition with an authorized supervisor and an explicit outcome and reason for each missing finding",
-                task_id.0, count, missing.join(", "),
-                if count > missing.len() { "; additional IDs omitted" } else { "" }
+                "{}; inspect reviews.list for the task and use reviews.disposition with an authorized supervisor and an explicit outcome and reason for each missing finding",
+                missing_dispositions(task_id, missing)
             )));
         }
         for (finding_id, record) in &findings {

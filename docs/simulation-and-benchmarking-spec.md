@@ -199,7 +199,10 @@ The native completion-gate fixture also reproduces the retrospective's missing
 finding dispositions: it checks that the refusal identifies the task and only
 the undispositioned finding IDs, and names the authorized disposition operation.
 A second test checks deterministic, bounded output for larger finding sets.
-Run `cargo test --lib disposition` for the focused tests.
+Run `cargo test --lib disposition` for the focused tests. The scoped recheck
+unit fixture separately checks that incomplete legacy review history identifies
+missing IDs without claiming that an automatic repair is available; run
+`cargo test --lib scoped_recheck_preserves` for that path.
 
 The `reasoning-response-bound` fixture exhausts both correction calls with
 invalid patches, restarts, and verifies that no further call is spent. Detailed

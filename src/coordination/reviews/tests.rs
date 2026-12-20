@@ -879,6 +879,13 @@ fn scoped_recheck_preserves_submission_and_needs_fresh_explicit_assessments() {
         key("second"), &tasks).unwrap().value;
     fixture.submit_pass(&reviews, second.id, 0, "second-a");
     fixture.submit_pass(&reviews, second.id, 1, "second-b");
+    let (run, _) = reviews.load_run(revised.run_id).unwrap();
+    let error = reviews.recheck_scope(&run, &second, &[fixed, accepted]).unwrap_err().to_string();
+    assert!(error.contains(&revised.id.0.to_string()), "{error}");
+    assert!(error.contains(&fixed.0.to_string()), "{error}");
+    assert!(error.contains(&accepted.0.to_string()), "{error}");
+    assert!(error.contains("no automatic repair"), "{error}");
+    assert!(reviews.dispositions_for_task(revised.id).unwrap().is_empty());
     let disposition = |finding_id, disposition| FindingDisposition {
         finding_id, disposition, reason: "inspected, not independently assessed".into(),
     };
