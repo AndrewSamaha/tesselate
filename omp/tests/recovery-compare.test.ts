@@ -5,6 +5,7 @@ import {
   buildComparisonRecord,
   comparisonSummary,
   formatPairSummary,
+  formatTiming,
   groupCaseRecords,
   parseCaseRecords,
   validateComparisonRecord,
@@ -346,6 +347,189 @@ assert.equal(repeated.timing.baseline.range_ms, 10);
 assert.equal(repeated.timing.delta_median_ms, 20);
 assert.equal(repeated.sides.baseline.trials.length, 2);
 validateComparisonRecord(repeated);
+
+// Multi-trial work uses corresponding pairs, never only the first trial. A
+// cheaper first trial followed by a costlier one cannot claim savings.
+const expensivelyPaired = [
+  record({ final: { ...working, full_reviewer_launches: 3 } }),
+  record({ final: { ...working, full_reviewer_launches: 3 } }),
+];
+const cheaperThenCostlier = compare("sample", expensivelyPaired, [
+  record({ final: { ...working, full_reviewer_launches: 1 } }),
+  record({ final: { ...working, full_reviewer_launches: 4 } }),
+], { order: ["baseline-first", "candidate-first"] });
+assert.equal(cheaperThenCostlier.status, "parity");
+assert.equal(cheaperThenCostlier.comparison.work.pairs, 2);
+assert.equal(cheaperThenCostlier.comparison.work.trials.length, 2);
+assert.equal(cheaperThenCostlier.comparison.work.metrics.reviewer_launches.baseline, 6);
+assert.equal(cheaperThenCostlier.comparison.work.metrics.reviewer_launches.candidate, 5);
+assert.deepEqual(cheaperThenCostlier.comparison.work.reduced, []);
+assert.deepEqual(cheaperThenCostlier.comparison.work.increased, ["reviewer_launches"]);
+assert.deepEqual(cheaperThenCostlier.comparison.work.varied, ["reviewer_launches"]);
+assert.deepEqual(cheaperThenCostlier.comparison.work.contradictory, ["reviewer_launches"]);
+assert.equal(cheaperThenCostlier.comparison.work.savings.claimed, false);
+assert.equal(cheaperThenCostlier.comparison.work.savings.reason, "inconsistent work evidence: reviewer_launches");
+assert.match(formatPairSummary(cheaperThenCostlier), /trial deltas -2, 1/);
+assert.match(formatPairSummary(cheaperThenCostlier), /varied/);
+assert.match(formatPairSummary(cheaperThenCostlier), /increased/);
+assert.match(formatPairSummary(cheaperThenCostlier), /inconsistent: reviewer/);
+validateComparisonRecord(cheaperThenCostlier);
+
+// Running the candidate first in each pair changes neither the pair selection
+// nor the work verdict.
+const alternatedOrder = compare("sample", expensivelyPaired, [
+  record({ final: { ...working, full_reviewer_launches: 1 } }),
+  record({ final: { ...working, full_reviewer_launches: 4 } }),
+], { order: ["candidate-first", "baseline-first"] });
+for (const key of ["reduced", "increased", "unknown", "inapplicable", "varied", "contradictory"]) {
+  assert.deepEqual(alternatedOrder.comparison.work[key], cheaperThenCostlier.comparison.work[key]);
+}
+assert.equal(alternatedOrder.comparison.work.savings.reason,
+  cheaperThenCostlier.comparison.work.savings.reason);
+assert.deepEqual(alternatedOrder.timing.order, ["candidate-first", "baseline-first"]);
+assert.equal(alternatedOrder.timing.claim, "paired-samples-descriptive");
+assert.match(formatTiming(alternatedOrder), /median over 2 paired trials/);
+validateComparisonRecord(alternatedOrder);
+
+// Reordering complete pairs changes evidence order but not the work verdict.
+const costlierThenCheaper = compare("sample", expensivelyPaired, [
+  record({ final: { ...working, full_reviewer_launches: 4 } }),
+  record({ final: { ...working, full_reviewer_launches: 1 } }),
+], { order: ["candidate-first", "baseline-first"] });
+for (const key of ["reduced", "increased", "unknown", "inapplicable", "varied", "contradictory"]) {
+  assert.deepEqual(costlierThenCheaper.comparison.work[key], cheaperThenCostlier.comparison.work[key]);
+}
+assert.equal(costlierThenCheaper.comparison.work.savings.claimed, false);
+assert.equal(costlierThenCheaper.comparison.work.savings.reason,
+  cheaperThenCostlier.comparison.work.savings.reason);
+assert.match(formatPairSummary(costlierThenCheaper), /trial deltas 1, -2/);
+assert.deepEqual(costlierThenCheaper.timing.order, ["candidate-first", "baseline-first"]);
+assert.match(formatTiming(costlierThenCheaper), /median over 2 paired trials/);
+assert.match(formatTiming(costlierThenCheaper), /no speed claim/);
+validateComparisonRecord(costlierThenCheaper);
+
+// Equal totals can hide opposite per-trial moves; variation and the increase
+// remain visible and the reduction is not claimed.
+const cancellingMoves = compare("sample", [
+  record({ final: { ...working, full_reviewer_launches: 2 } }),
+  record({ final: { ...working, full_reviewer_launches: 2 } }),
+], [
+  record({ final: { ...working, full_reviewer_launches: 1 } }),
+  record({ final: { ...working, full_reviewer_launches: 3 } }),
+]);
+assert.equal(cancellingMoves.comparison.work.metrics.reviewer_launches.baseline, 4);
+assert.equal(cancellingMoves.comparison.work.metrics.reviewer_launches.candidate, 4);
+assert.equal(cancellingMoves.comparison.work.metrics.reviewer_launches.delta, 0);
+assert.equal(cancellingMoves.comparison.work.savings.claimed, false);
+assert.match(formatPairSummary(cancellingMoves),
+  /reviewer 4 -> 4 \(trial deltas -1, 1; varied, increased\)/);
+validateComparisonRecord(cancellingMoves);
+
+// A later unknown counter blocks the claim even though the first pair fell.
+const unknownLater = compare("sample", expensivelyPaired, [
+  record({ final: { ...working, full_reviewer_launches: 2 } }),
+  record({ final: { ...working, full_reviewer_launches: null } }),
+]);
+assert.equal(unknownLater.status, "parity");
+assert.equal(unknownLater.comparison.work.savings.eligible, true);
+assert.equal(unknownLater.comparison.work.savings.claimed, false);
+assert.match(unknownLater.comparison.work.savings.reason, /unknown work counts: reviewer_launches/);
+assert.equal(unknownLater.comparison.work.metrics.reviewer_launches.delta, null);
+assert.deepEqual(unknownLater.comparison.work.unknown, ["reviewer_launches"]);
+assert.deepEqual(unknownLater.comparison.work.varied, ["reviewer_launches"]);
+assert.match(formatPairSummary(unknownLater), /trial deltas -1, unknown/);
+assert.match(formatPairSummary(unknownLater), /unknown: reviewer/);
+validateComparisonRecord(unknownLater);
+
+// A later failed trial keeps its evidence and fails the pair closed.
+const failedLater = compare("sample", expensivelyPaired, [
+  record({ final: { ...working, full_reviewer_launches: 1 } }),
+  record({
+    final: working,
+    passed: false,
+    failure: { kind: "fixture", detail: "later trial failed" },
+  }),
+]);
+assert.equal(failedLater.status, "invalid");
+assert.equal(failedLater.comparison.work.pairs, 2);
+assert.equal(failedLater.comparison.work.trials.length, 2);
+assert.equal(failedLater.comparison.work.trials[0].metrics.reviewer_launches.delta, -2);
+assert.equal(failedLater.comparison.work.savings.claimed, false);
+assert.equal(failedLater.comparison.work.savings.eligible, false);
+assert.equal(failedLater.comparison.work.savings.reason, "pair is invalid: harness-failure, trial-variability");
+validateComparisonRecord(failedLater);
+
+function replayRecord({ final, beforeReplay = final, beforeResume = final }) {
+  return record({
+    final,
+    observations: [
+      { point: "before_receipt_replay", fixture: "sample", ...beforeReplay },
+      { point: "before_second_resume", fixture: "sample", ...beforeResume },
+      { point: "final", fixture: "sample", ...final },
+    ],
+  });
+}
+
+// Receipt replay variation is visible per trial and blocks a savings claim.
+const replayFinal = { ...working, full_reviewer_launches: 2 };
+const replayQuiet = replayRecord({ final: replayFinal });
+const replayIncreased = replayRecord({
+  final: replayFinal,
+  beforeReplay: { ...replayFinal, full_reviewer_launches: 1 },
+});
+const replayVariation = compare("sample", [replayQuiet, replayQuiet], [replayQuiet, replayIncreased]);
+assert.equal(replayVariation.status, "parity");
+assert.equal(replayVariation.comparison.work.trials[1].metrics.receipt_replay_reviewer_launches.delta, 1);
+assert.equal(replayVariation.comparison.work.metrics.receipt_replay_reviewer_launches.delta, 1);
+assert.deepEqual(replayVariation.comparison.work.increased, ["receipt_replay_reviewer_launches"]);
+assert.deepEqual(replayVariation.comparison.work.varied, ["receipt_replay_reviewer_launches"]);
+assert.equal(replayVariation.comparison.work.savings.claimed, false);
+assert.match(replayVariation.comparison.work.savings.reason, /work increased: receipt_replay_reviewer_launches/);
+assert.match(formatPairSummary(replayVariation), /replay_reviewer 0 -> 1 \(trial deltas 0, 1; varied, increased\)/);
+assert.ok("scripted_retry_authorizations" in replayVariation.comparison.work.metrics);
+assert.ok("second_resume_coder_launches" in replayVariation.comparison.work.metrics);
+validateComparisonRecord(replayVariation);
+
+// A consistently cheaper candidate claims savings across every counter class.
+const richerWork = {
+  ...working,
+  coder_launches: 2,
+  full_reviewer_launches: 3,
+  scripted_retry_authorizations: 1,
+  mock_provider_calls: 1,
+};
+const leanWork = {
+  ...working,
+  coder_launches: 2,
+  full_reviewer_launches: 2,
+  scripted_retry_authorizations: 0,
+  mock_provider_calls: 1,
+};
+const richerReport = replayRecord({
+  final: richerWork,
+  beforeReplay: { ...richerWork, full_reviewer_launches: 2 },
+  beforeResume: { ...richerWork, coder_launches: 1 },
+});
+const leanReport = replayRecord({
+  final: leanWork,
+  beforeReplay: { ...leanWork, full_reviewer_launches: 2 },
+  beforeResume: { ...leanWork, coder_launches: 2 },
+});
+const consistentSavings = compare("sample", [richerReport, richerReport], [leanReport, leanReport]);
+assert.equal(consistentSavings.status, "parity");
+assert.equal(consistentSavings.comparison.work.savings.claimed, true);
+for (const name of ["reviewer_launches", "scripted_retry_authorizations",
+  "receipt_replay_reviewer_launches", "second_resume_coder_launches"]) {
+  assert.ok(consistentSavings.comparison.work.reduced.includes(name), name);
+  for (const trial of consistentSavings.comparison.work.trials) {
+    assert.ok(trial.metrics[name].delta < 0, `${name} trial ${trial.trial}`);
+  }
+}
+assert.deepEqual(consistentSavings.comparison.work.varied, []);
+assert.deepEqual(consistentSavings.comparison.work.contradictory, []);
+assert.match(formatPairSummary(consistentSavings),
+  /savings claimed: reviewer_launches, scripted_retry_authorizations, receipt_replay_reviewer_launches, second_resume_coder_launches/);
+validateComparisonRecord(consistentSavings);
 
 // Report parsing keeps valid records and names malformed or incompatible ones.
 const sampleLine = JSON.stringify(parity.sides.baseline.trials[0]);

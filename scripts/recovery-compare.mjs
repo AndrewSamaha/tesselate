@@ -188,60 +188,146 @@ function compareCorrectness(base, cand) {
   return result;
 }
 
-function compareWork(base, cand) {
+// One paired trial's counter readings. A null on either side is unknown, never
+// zero; both sides null is inapplicable and participates in no claim.
+function workReadings(base, cand) {
   const metrics = Object.fromEntries(WORK_METRICS.map(([name, read]) => [name, metric(
     base ? read(base) : null,
     cand ? read(cand) : null,
   )]));
   const entries = Object.entries(metrics);
-  const changed = entries.filter(([, entry]) => entry.comparable && entry.delta !== 0);
-  const reduced = changed.filter(([, entry]) => entry.delta < 0).map(([name]) => name);
-  const increased = changed.filter(([, entry]) => entry.delta > 0).map(([name]) => name);
-  const unknown = entries.filter(([, entry]) => entry.unknown_side !== null).map(([name]) => name);
-  const inapplicable = entries.filter(([, entry]) => !entry.comparable && entry.unknown_side === null).map(([name]) => name);
-  const sameOutcome = Boolean(base && cand && base.observed_outcome !== null
-    && base.observed_outcome === cand.observed_outcome);
-  const eligible = Boolean(
-    base && cand && base.passed && cand.passed
-    && base.observation_status === 'final' && cand.observation_status === 'final'
-    && sameOutcome,
-  );
+  return {
+    metrics,
+    reduced: entries.filter(([, entry]) => entry.comparable && entry.delta < 0).map(([name]) => name),
+    increased: entries.filter(([, entry]) => entry.comparable && entry.delta > 0).map(([name]) => name),
+    unknown: entries.filter(([, entry]) => entry.unknown_side !== null).map(([name]) => name),
+    inapplicable: entries.filter(([, entry]) => !entry.comparable && entry.unknown_side === null).map(([name]) => name),
+  };
+}
+
+// Totals describe the paired sample; the per-trial entries keep every delta.
+// Counters add across trials, so a total is meaningful only when every trial
+// has a known value for that side. Sign consistency is decided per trial, not
+// from the total, so reordering complete pairs cannot change the verdict.
+function aggregateMetric(perTrial) {
+  const sum = values => values.length && values.every(value => value !== null)
+    ? values.reduce((total, value) => total + value, 0)
+    : null;
+  const baseline = sum(perTrial.map(entry => entry.baseline));
+  const candidate = sum(perTrial.map(entry => entry.candidate));
+  const sides = new Set(perTrial.map(entry => entry.unknown_side).filter(side => side !== null));
+  return {
+    baseline,
+    candidate,
+    delta: baseline !== null && candidate !== null ? candidate - baseline : null,
+    comparable: perTrial.length > 0 && perTrial.every(entry => entry.comparable),
+    unknown_side: sides.size === 0 ? null : sides.size === 1 ? [...sides][0] : 'both',
+  };
+}
+
+// Compare corresponding baseline/candidate trials in index order. A savings
+// claim needs a reduction of the same counter in every paired trial, no
+// increase in any trial, and known values everywhere; anything less stays a
+// descriptive difference with the blocking evidence named.
+function compareWork(baselineTrials, candidateTrials) {
+  const pairs = Math.min(baselineTrials.length, candidateTrials.length);
+  const trials = [];
+  for (let index = 0; index < pairs; index++) {
+    const readings = workReadings(baselineTrials[index], candidateTrials[index]);
+    trials.push({
+      trial: index + 1,
+      metrics: readings.metrics,
+      reduced: readings.reduced,
+      increased: readings.increased,
+      unknown: readings.unknown,
+      inapplicable: readings.inapplicable,
+    });
+  }
+  const metrics = {};
+  const reduced = [];
+  const increased = [];
+  const unknown = [];
+  const inapplicable = [];
+  const varied = [];
+  const contradictory = [];
+  for (const [name] of WORK_METRICS) {
+    const perTrial = trials.map(trial => trial.metrics[name]);
+    metrics[name] = aggregateMetric(perTrial);
+    if (perTrial.some(entry => entry.unknown_side !== null)) unknown.push(name);
+    const allInapplicable = perTrial.length > 0
+      && perTrial.every(entry => !entry.comparable && entry.unknown_side === null);
+    if (allInapplicable) inapplicable.push(name);
+    const deltas = perTrial.filter(entry => entry.comparable).map(entry => entry.delta);
+    const observedDeltas = perTrial.map(entry => entry.comparable ? entry.delta : null);
+    const allReduced = perTrial.length > 0 && deltas.length === perTrial.length && deltas.every(delta => delta < 0);
+    const someReduced = deltas.some(delta => delta < 0);
+    if (allReduced) reduced.push(name);
+    if (deltas.some(delta => delta > 0)) increased.push(name);
+    if (new Set(observedDeltas).size > 1) varied.push(name);
+    const changedCoverage = deltas.length > 0 && deltas.length < perTrial.length && !allInapplicable;
+    if ((someReduced && !allReduced) || changedCoverage) contradictory.push(name);
+  }
+  const equalCounts = baselineTrials.length === candidateTrials.length;
+  const everyTrialValid = pairs > 0 && equalCounts && trials.every((_, index) => {
+    const base = baselineTrials[index];
+    const cand = candidateTrials[index];
+    return base.passed && cand.passed
+      && base.observation_status === 'final' && cand.observation_status === 'final';
+  });
+  const pairOutcomes = trials.map((_, index) => [
+    baselineTrials[index].observed_outcome,
+    candidateTrials[index].observed_outcome,
+  ]);
+  const sameOutcome = pairs > 0
+    && pairOutcomes.every(([base, cand]) => base !== null && base === cand)
+    && pairOutcomes.every(([base]) => base === pairOutcomes[0][0]);
+  const eligible = Boolean(everyTrialValid && sameOutcome);
   let reason = null;
-  if (!base || !cand) {
+  if (!baselineTrials.length || !candidateTrials.length) {
     reason = 'missing side';
-  } else if (!base.passed || !cand.passed) {
+  } else if (!equalCounts) {
+    reason = `missing paired trial evidence (${baselineTrials.length} vs ${candidateTrials.length})`;
+  } else if (trials.some((_, index) => !baselineTrials[index].passed || !candidateTrials[index].passed)) {
     reason = 'a side failed';
-  } else if (base.observation_status !== 'final' || cand.observation_status !== 'final') {
+  } else if (trials.some((_, index) => baselineTrials[index].observation_status !== 'final'
+    || candidateTrials[index].observation_status !== 'final')) {
     reason = 'missing final evidence';
   } else if (!sameOutcome) {
     reason = 'observed outcome changed';
   } else if (unknown.length) {
     reason = `unknown work counts: ${unknown.join(', ')}`;
-  } else if (increased.length && reduced.length) {
-    reason = `some work increased: ${increased.join(', ')}`;
+  } else if (contradictory.length) {
+    reason = `inconsistent work evidence: ${contradictory.join(', ')}`;
   } else if (increased.length) {
     reason = `work increased: ${increased.join(', ')}`;
   } else if (!reduced.length) {
     reason = 'no work difference';
   }
-  const claimed = Boolean(eligible && unknown.length === 0 && reduced.length > 0 && increased.length === 0);
+  const claimed = Boolean(eligible && unknown.length === 0 && contradictory.length === 0
+    && reduced.length > 0 && increased.length === 0);
   return {
     metrics,
+    trials,
+    pairs,
     reduced,
     increased,
     unknown,
     inapplicable,
+    varied,
+    contradictory,
     same_outcome: sameOutcome,
     savings: { eligible, claimed, reason: claimed ? `work reduced: ${reduced.join(', ')}` : reason },
   };
 }
 
-function compareSides(base, cand) {
+function compareSides(baselineTrials, candidateTrials) {
+  const base = baselineTrials[0] ?? null;
+  const cand = candidateTrials[0] ?? null;
   const outcome = compareOutcome(base, cand);
   const validation = compareValidation(base, cand);
   const readiness = compareReadiness(base, cand);
   const correctness = compareCorrectness(base, cand);
-  const work = compareWork(base, cand);
+  const work = compareWork(baselineTrials, candidateTrials);
   const problems = [];
   const warnings = [];
 
@@ -298,7 +384,7 @@ function applyPairVerdict(comparison, status, fatal) {
   if (status === 'expected-change') return;
   const codes = [...new Set(fatal
     .filter(problem => status === 'regression' ? REGRESSION_CODES.has(problem.code) : !REGRESSION_CODES.has(problem.code))
-    .map(problem => problem.code))];
+    .map(problem => problem.code))].sort();
   savings.reason = `${status === 'regression' ? 'pair regressed' : 'pair is invalid'}: ${codes.join(', ') || 'unspecified'}`;
 }
 
@@ -359,7 +445,8 @@ function emptyComparison() {
     },
     work: {
       metrics: Object.fromEntries(WORK_METRICS.map(([name]) => [name, emptyMetric()])),
-      reduced: [], increased: [], unknown: [], inapplicable: [], same_outcome: false,
+      trials: [], pairs: 0, reduced: [], increased: [], unknown: [], inapplicable: [],
+      varied: [], contradictory: [], same_outcome: false,
       savings: { eligible: false, claimed: false, reason: 'comparison could not be computed' },
     },
     problems: [],
@@ -594,7 +681,7 @@ export function buildComparisonRecord({
 
   let comparison;
   try {
-    comparison = compareSides(base, cand);
+    comparison = compareSides(baselineTrials, candidateTrials);
   } catch (error) {
     comparison = emptyComparison();
     problems.push({
@@ -716,6 +803,30 @@ const REQUIRED_KEYS = Object.freeze([
   'problems', 'warnings',
 ]);
 
+function assertWorkNames(list, path) {
+  if (!Array.isArray(list)) invalid(path, 'is not an array');
+  for (const [index, name] of list.entries()) {
+    if (typeof name !== 'string' || !name) invalid(`${path}[${index}]`, 'is not a non-empty string');
+  }
+}
+
+function assertWorkMetric(entry, path) {
+  if (!isPlainObject(entry)) invalid(path, 'is not an object');
+  for (const key of ['baseline', 'candidate', 'delta']) {
+    if (!hasOwn(entry, key)) invalid(path, `lacks ${key}`);
+    if (entry[key] !== null && typeof entry[key] !== 'number') invalid(`${path}.${key}`, 'is not a number or null');
+  }
+  if (typeof entry.comparable !== 'boolean') invalid(`${path}.comparable`, 'is not a boolean');
+  if (![null, 'baseline', 'candidate', 'both'].includes(entry.unknown_side)) {
+    invalid(`${path}.unknown_side`, 'is not baseline, candidate, both or null');
+  }
+}
+
+function assertWorkMetrics(metrics, path) {
+  if (!isPlainObject(metrics)) invalid(path, 'is not an object');
+  for (const [name, entry] of Object.entries(metrics)) assertWorkMetric(entry, `${path}.${name}`);
+}
+
 function assertProblems(list, path) {
   if (!Array.isArray(list)) invalid(path, 'is not an array');
   for (const [index, problem] of list.entries()) {
@@ -800,8 +911,29 @@ export function validateComparisonRecord(record) {
   for (const key of ['outcome', 'validation', 'readiness', 'correctness', 'work']) {
     if (!isPlainObject(record.comparison[key])) invalid(`record.comparison.${key}`, 'is not an object');
   }
-  if (!isPlainObject(record.comparison.work.savings)) invalid('record.comparison.work.savings', 'is not an object');
-  const savings = record.comparison.work.savings;
+  const work = record.comparison.work;
+  if (!isPlainObject(work.savings)) invalid('record.comparison.work.savings', 'is not an object');
+  assertWorkMetrics(work.metrics, 'record.comparison.work.metrics');
+  if (!Array.isArray(work.trials)) invalid('record.comparison.work.trials', 'is not an array');
+  if (!Number.isInteger(work.pairs) || work.pairs < 0) {
+    invalid('record.comparison.work.pairs', 'is not a non-negative integer');
+  }
+  if (work.trials.length !== work.pairs) {
+    invalid('record.comparison.work.pairs', 'does not match the number of paired trials');
+  }
+  for (const [index, trial] of work.trials.entries()) {
+    const path = `record.comparison.work.trials[${index}]`;
+    if (!isPlainObject(trial)) invalid(path, 'is not an object');
+    if (!Number.isInteger(trial.trial) || trial.trial < 1) invalid(`${path}.trial`, 'is not a positive integer');
+    assertWorkMetrics(trial.metrics, `${path}.metrics`);
+    for (const key of ['reduced', 'increased', 'unknown', 'inapplicable']) {
+      assertWorkNames(trial[key], `${path}.${key}`);
+    }
+  }
+  for (const key of ['reduced', 'increased', 'unknown', 'inapplicable', 'varied', 'contradictory']) {
+    assertWorkNames(work[key], `record.comparison.work.${key}`);
+  }
+  const savings = work.savings;
   if (typeof savings.eligible !== 'boolean') {
     invalid('record.comparison.work.savings.eligible', 'is not a boolean');
   }
@@ -811,9 +943,6 @@ export function validateComparisonRecord(record) {
   if (typeof savings.reason !== 'string' || !savings.reason) {
     invalid('record.comparison.work.savings.reason', 'is not a non-empty string');
   }
-  for (const key of ['reduced', 'increased', 'unknown']) {
-    if (!Array.isArray(record.comparison.work[key])) invalid(`record.comparison.work.${key}`, 'is not an array');
-  }
   if (savings.eligible && record.status !== 'parity') {
     invalid('record.comparison.work.savings.eligible', 'is true for a comparison that is not parity');
   }
@@ -822,14 +951,29 @@ export function validateComparisonRecord(record) {
       invalid('record.comparison.work.savings.claimed', 'is true for a comparison that is not parity');
     }
     if (!savings.eligible) invalid('record.comparison.work.savings.claimed', 'is true while savings are not eligible');
-    if (!record.comparison.work.reduced.length) {
+    if (!work.reduced.length) {
       invalid('record.comparison.work.savings.claimed', 'is true without a reduced counter');
     }
-    if (record.comparison.work.increased.length) {
+    if (work.increased.length) {
       invalid('record.comparison.work.savings.claimed', 'is true while work increased');
     }
-    if (record.comparison.work.unknown.length) {
+    if (work.unknown.length) {
       invalid('record.comparison.work.savings.claimed', 'is true with unknown work counts');
+    }
+    if (work.contradictory.length) {
+      invalid('record.comparison.work.savings.claimed', 'is true with inconsistent work evidence');
+    }
+    if (!work.trials.length) {
+      invalid('record.comparison.work.savings.claimed', 'is true without a paired trial');
+    }
+    for (const name of work.reduced) {
+      for (const trial of work.trials) {
+        const entry = trial.metrics[name];
+        if (!isPlainObject(entry) || !entry.comparable || !(entry.delta < 0)) {
+          invalid('record.comparison.work.savings.claimed',
+            `is true while ${name} did not decrease in every paired trial`);
+        }
+      }
     }
   }
   if (!isPlainObject(record.timing)) invalid('record.timing', 'is not an object');
@@ -886,20 +1030,46 @@ const CORE_WORK = Object.freeze(['coder_launches', 'reviewer_launches', 'task_at
   'admitted_verdicts', 'correction_reservations', 'scripted_retry_authorizations', 'mock_provider_calls']);
 
 function workSummary(work) {
-  const changed = Object.entries(work.metrics).filter(([, entry]) => entry.comparable && entry.delta !== 0);
+  const label = name => WORK_LABELS[name] ?? name;
   const unknown = work.unknown.length
-    ? `; unknown: ${work.unknown.map(name => WORK_LABELS[name] ?? name).join(', ')}`
+    ? `; unknown: ${work.unknown.map(label).join(', ')}`
     : '';
+  const contradictory = work.contradictory?.length
+    ? `; inconsistent: ${work.contradictory.map(label).join(', ')}`
+    : '';
+  const trials = work.trials ?? [];
+  if (trials.length > 1) {
+    const changed = Object.entries(work.metrics).filter(([name, entry]) =>
+      (entry.comparable && entry.delta !== 0)
+      || work.varied?.includes(name)
+      || trials.some(trial => trial.metrics[name]?.comparable && trial.metrics[name].delta !== 0));
+    if (!changed.length) {
+      const stable = CORE_WORK.map(name => {
+        const entry = work.metrics[name];
+        return `${label(name)} ${entry.comparable ? entry.candidate : 'unknown'}`;
+      }).join(', ');
+      return `work unchanged over ${trials.length} paired trials (${stable}${unknown}${contradictory})`;
+    }
+    const parts = changed.map(([name, entry]) => {
+      const deltas = trials.map(trial => fmt(trial.metrics[name]?.delta));
+      const flags = [];
+      if (work.varied?.includes(name)) flags.push('varied');
+      if (work.increased?.includes(name)) flags.push('increased');
+      return `${label(name)} ${fmt(entry.baseline)} -> ${fmt(entry.candidate)}`
+        + ` (trial deltas ${deltas.join(', ')}${flags.length ? `; ${flags.join(', ')}` : ''})`;
+    });
+    return `work ${parts.join(', ')}${unknown}${contradictory}`;
+  }
+  const changed = Object.entries(work.metrics).filter(([, entry]) => entry.comparable && entry.delta !== 0);
   if (!changed.length) {
     const stable = CORE_WORK.map(name => {
       const entry = work.metrics[name];
-      return `${WORK_LABELS[name]} ${entry.comparable ? entry.candidate : 'unknown'}`;
+      return `${label(name)} ${entry.comparable ? entry.candidate : 'unknown'}`;
     }).join(', ');
-    return `work unchanged (${stable}${unknown})`;
+    return `work unchanged (${stable}${unknown}${contradictory})`;
   }
-  const parts = changed.map(([name, entry]) =>
-    `${WORK_LABELS[name] ?? name} ${fmt(entry.baseline)} -> ${fmt(entry.candidate)}`);
-  return `work ${parts.join(', ')}${unknown}`;
+  const parts = changed.map(([name, entry]) => `${label(name)} ${fmt(entry.baseline)} -> ${fmt(entry.candidate)}`);
+  return `work ${parts.join(', ')}${unknown}${contradictory}`;
 }
 
 export function formatPairSummary(record) {

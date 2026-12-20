@@ -285,6 +285,9 @@ Abridged `verdict-legacy-cap` record:
       },
       "reduced": [], "increased": ["admitted_verdicts", "correction_reservations", "mock_provider_calls", "scripted_retry_authorizations"],
       "unknown": ["receipt_replay_coder_launches", "…"], "inapplicable": [],
+      "pairs": 1,
+      "trials": [{ "trial": 1, "metrics": { "…": "…" }, "reduced": [], "increased": ["…"], "unknown": ["…"], "inapplicable": [] }],
+      "varied": [], "contradictory": [],
       "same_outcome": false,
       "savings": { "eligible": false, "claimed": false, "reason": "observed outcome changed" }
     }
@@ -317,7 +320,7 @@ execute with the same Node, harness and expectations.
 | `comparison.validation` | Validation pass/fail and outcome, with `regression` and `improvement`. |
 | `comparison.readiness` | Whether the before-readiness checkpoint was applied, with `regression` and `improvement`. |
 | `comparison.correctness` | Independent-oracle result and grade per side, plus findings such as false readiness. |
-| `comparison.work` | Per-counter values and deltas, retries, launches, votes, replay/resume deltas, and the savings decision. |
+| `comparison.work` | Per-counter totals and deltas across complete trial pairs, per-trial counter evidence, retries, launches, votes, replay/resume deltas, variation, and the savings decision. |
 | `timing` | Per-side samples, mean, median, range and standard deviation, order, and the claim label. |
 | `problems`, `warnings` | Machine-readable `{code, severity, side, detail}` entries. Fatal problems fail the pair. |
 
@@ -329,6 +332,19 @@ second-resume deltas. A counter that is `null` on either side has a `null`
 delta and is listed under `unknown`; both sides `null` is listed under
 `inapplicable`. Neither is treated as zero. Coverage and readiness remain
 separate from the test's `passed` flag.
+
+With repeated trials, `comparison.work` compares the corresponding baseline
+and candidate trials in index order; which side ran first never selects the
+pair. `pairs` counts complete pairs. `trials` keeps each pair's counter
+metrics and its own `reduced`, `increased`, `unknown` and `inapplicable`
+lists, so every delta remains inspectable. Top-level counter values are totals
+over the paired sample, and their deltas follow from those totals. `varied`
+names counters whose per-trial deltas differ (including a known value next to
+an unknown one), `increased` names any counter that rose in any trial, and
+`contradictory` names counters that fell in some pairs but not in all of them.
+These lists and the work verdict do not depend on the order of complete pairs.
+A counter is `unknown` when either side is `null` in any pair, and
+`inapplicable` only when both sides are `null` in every pair.
 
 ### What counts as a regression or a savings claim
 
@@ -360,21 +376,31 @@ The comparator fails closed on incomparable evidence:
 
 Savings are claimed only when both sides passed, both have final evidence, both
 observed the same outcome, every compared counter is known on both sides, at
-least one counter decreased, and none increased. The pair's final `status` is
-authoritative: any `invalid`, `regression` or `expected-change` pair makes
-`savings.eligible` and `savings.claimed` false even when a counter fell.
-Otherwise `comparison.work.savings.claimed` is false and `reason` names the
-blocker (`a side failed`, `missing final evidence`, `observed outcome changed`,
-`unknown work counts`, `work increased`, or `no work difference`); for a pair
-verdict it names the deciding problems, such as
-`pair is invalid: fixture-identity-mismatch` or
-`pair regressed: correctness-regression`. Per-counter metrics, `reduced`,
-`increased` and `unknown` are still reported. A fix that recovers work after an
-earlier stop is not a savings claim when the outcomes differ.
+least one counter decreased, and none increased. With repeated trials the same
+rule applies to every complete pair: each paired trial must have both sides
+passed and final and observe the same outcome; every compared counter must be
+known on both sides in every pair or inapplicable in every pair; at least one
+counter must decrease in every pair; and none may increase in any trial. A
+counter that fell in one pair but stayed flat or rose in another is
+`contradictory`, so a first cheap trial cannot carry a claim on its own. The
+single-trial report keeps the same fields and applies the same rule to its one
+pair. The pair's final `status` is authoritative: any `invalid`, `regression`
+or `expected-change` pair makes `savings.eligible` and `savings.claimed` false
+even when a counter fell. Otherwise `comparison.work.savings.claimed` is false
+and `reason` names the blocker (`missing side`, `missing paired trial
+evidence`, `a side failed`, `missing final evidence`, `observed outcome
+changed`, `unknown work counts`, `inconsistent work evidence`, `work
+increased`, or `no work difference`); for a pair verdict it names the deciding
+problems, such as `pair is invalid: fixture-identity-mismatch` or
+`pair regressed: correctness-regression`. Per-counter metrics, per-trial
+evidence, `reduced`, `increased`, `varied` and `unknown` are still reported. A
+fix that recovers work after an earlier stop is not a savings claim when the
+outcomes differ.
 
 `validateComparisonRecord` rejects contradictory saved records that claim
 savings for an invalid, regression or expected-change pair, claim savings
-without eligibility, or claim savings while work increased or stayed unknown.
+without eligibility, claim savings while work increased or stayed unknown, or
+claim savings for a counter that did not decrease in every paired trial.
 
 ### Timing
 
@@ -391,7 +417,8 @@ never makes a speed claim:
   evidence, not a significance test, threshold, dashboard or production-speed
   estimate.
 - Work counts are compared separately from timing and are the primary evidence
-  for eliminated work.
+  for eliminated work. They use per-trial counters, so reordering complete
+  pairs changes only evidence order and timing samples, never the work verdict.
 
 ### Demonstrate the comparison
 
