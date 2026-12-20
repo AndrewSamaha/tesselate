@@ -1508,10 +1508,32 @@ process.stdout.write(JSON.stringify({type:'result',status:'done',summary,model:'
       assert.deepEqual(recheck.recheck.dispositions.map(d=>d.disposition).sort(),["accepted","fixed"]);
       const fresh = reviews().filter(r=>r.round_id===recheck.id);
       assert.equal(fresh.length,2);
-      const ready = call("supervision.snapshot",{run_id:id}).checkpoints.find(c=>c.reason==="before-readiness");
+      const finalState = call("supervision.snapshot",{run_id:id});
+      const ready = finalState.checkpoints.find(c=>c.reason==="before-readiness");
       for (const item of ready.packet.reviews) {
         assert.equal(item.recheck_of,recheck.recheck.source_round_id);
-        if (!responseRecovery) assert.ok(ready.packet.artifact_manifest.some(a=>a.id===item.full_artifact_id));
+        if (!responseRecovery) {
+          const manifest = ready.packet.artifact_manifest.find(a=>a.id===item.full_artifact_id);
+          const artifact = finalState.artifacts.find(a=>a.id===item.full_artifact_id);
+          const original = fresh.find(review=>review.id===item.id);
+          assert.ok(manifest && artifact && original, "large review must reference retained original evidence");
+          assert.equal(manifest.hash, artifact.hash);
+          assert.equal(manifest.bytes, Buffer.byteLength(artifact.content));
+          assert.equal(createHash("sha256").update(JSON.stringify(artifact.content)).digest("hex"), artifact.hash);
+          const stored = JSON.parse(artifact.content);
+          assert.equal(stored.id, original.id);
+          assert.equal(stored.round_id, original.round_id);
+          assert.equal(stored.reviewer, original.reviewer);
+          assert.equal(stored.passed, original.passed);
+          assert.equal(stored.summary, original.summary);
+          assert.deepEqual(stored.resolved_findings, original.resolved_findings, "all assessment text survives intact");
+          for (const assessment of stored.resolved_findings) assert.equal(assessment.reason,
+            "Independently checked disposition and scoped evidence on this SHA" + " Specific test evidence.".repeat(45));
+          assert.equal(stored.candidate.commit_id, done.last_head);
+          assert.deepEqual(stored.findings, original.findings);
+          assert.deepEqual(stored.unverified, original.unverified);
+          assert.ok(Buffer.byteLength(artifact.content)>2048, "the historical large-evidence path was exercised");
+        }
       }
       for (const review of fresh) assert.deepEqual(review.resolved_findings.map(a=>a.finding_id).sort(),ids.sort());
       if (transition === "response-auto") {

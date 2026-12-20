@@ -187,6 +187,14 @@ permission. The first two recover the assignment without duplicate work; the
 third stays blocked without a receipt. Run `reasoning-crash-reservation-commit`,
 `reasoning-crash-reserve`, and `reasoning-crash-launch-commit` with the same runner.
 
+The `reasoning-scoped-recheck` fixture covers the retrospective's silently
+shortened review evidence using synthetic, non-sensitive long assessments. It
+checks the full recorded text against the review artifact, verifies its hash
+and readiness-packet reference, and confirms the unchanged reviewed candidate
+reaches validation. This recreates the evidence shape, not the original private
+review text or historical ledger. Run `bun omp/run-tests.ts
+reasoning-scoped-recheck` after building.
+
 The native completion-gate fixture also reproduces the retrospective's missing
 finding dispositions: it checks that the refusal identifies the task and only
 the undispositioned finding IDs, and names the authorized disposition operation.
