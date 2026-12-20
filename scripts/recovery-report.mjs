@@ -2,6 +2,8 @@
 // Keep this module free of process spawning so representative records can be
 // validated without building the Rust binary or running a fixture.
 
+import { cases, EXPECTED_OUTCOMES, requiredObservations as registeredObservations, unmetObservations } from './recovery-cases.mjs';
+
 export const REPORT_SCHEMA_VERSION = 2;
 
 export const FAILURE_KINDS = Object.freeze([
@@ -53,6 +55,19 @@ const hasOwn = (value, key) => value !== null && typeof value === 'object' && Ob
 const valueOf = (source, key) => hasOwn(source, key) ? source[key] : null;
 const pick = (source, keys) => Object.fromEntries(keys.map(key => [key, valueOf(source, key)]));
 const isPlainObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+function canonical(value) {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
+  if (isPlainObject(value)) {
+    return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}`;
+  }
+  return JSON.stringify(value ?? null);
+}
+const sameValue = (left, right) => canonical(left) === canonical(right);
+const outcomeMatches = (observed, expected) => Array.isArray(expected)
+  ? expected.includes(observed)
+  : observed === expected;
+const expectedOutcomes = value => Array.isArray(value) ? value : [value];
 
 function counterSnapshot(observation) {
   return Object.fromEntries(COUNTER_FIELDS.map(([name, field]) => [name, valueOf(observation, field)]));
@@ -133,7 +148,7 @@ export function buildCaseRecord({
   elapsedMs,
   expectedOutcome = null,
   observations = [],
-  requiredObservations = [],
+  requiredObservations = null,
   failure = null,
   redactions = {},
 }) {
@@ -156,7 +171,7 @@ export function buildCaseRecord({
     expected_outcome: expectedOutcome,
     observed_outcome: final ? final.recovery_outcome ?? final.workflow_state ?? null : null,
     observation_status: observationStatus(observations, final),
-    required_observations: requiredObservations,
+    required_observations: requiredObservations ?? registeredObservations(caseName),
     observations,
     counters: counterSnapshot(final),
     receipt_replay_delta: receiptReplayDelta(observations, final),
@@ -203,6 +218,17 @@ function assertCounters(value, names, path) {
   }
 }
 
+function assertDerivedDelta(actual, expected, names, path) {
+  if (expected === null) {
+    if (actual !== null) invalid(path, 'is not null without the source observations');
+    return;
+  }
+  assertCounters(actual, names, path);
+  for (const name of names) {
+    if (actual[name] !== expected[name]) invalid(`${path}.${name}`, 'does not match the source observations');
+  }
+}
+
 export function validateCaseRecord(record) {
   if (!isPlainObject(record)) throw new Error('report record is not an object');
   assertJsonValue(record, 'record');
@@ -235,6 +261,10 @@ export function validateCaseRecord(record) {
     && !(Array.isArray(record.expected_outcome) && record.expected_outcome.every(item => typeof item === 'string'))) {
     invalid('record.expected_outcome', 'is not a string, string array or null');
   }
+  if (record.expected_outcome !== null
+    && !expectedOutcomes(record.expected_outcome).every(outcome => EXPECTED_OUTCOMES.includes(outcome))) {
+    invalid('record.expected_outcome', 'names an unknown workflow outcome');
+  }
   if (record.observed_outcome !== null && typeof record.observed_outcome !== 'string') {
     invalid('record.observed_outcome', 'is not a string or null');
   }
@@ -256,31 +286,65 @@ export function validateCaseRecord(record) {
   if (record.observation_status !== observationStatus(record.observations, final)) {
     invalid('record.observation_status', 'does not match the observations');
   }
+  if (record.passed && !final) invalid('record.passed', 'is true without a final observation');
   const expectedObserved = final ? final.recovery_outcome ?? final.workflow_state ?? null : null;
   if (record.observed_outcome !== expectedObserved) invalid('record.observed_outcome', 'does not match the final observation');
+  const expectedRequired = registeredObservations(record.case);
+  if (!sameValue(record.required_observations, expectedRequired)) {
+    invalid('record.required_observations', cases.has(record.case)
+      ? 'does not match the registered case evidence'
+      : 'is not empty for an unregistered case');
+  }
+  const replay = receiptReplayDelta(record.observations, final);
+  const secondResume = secondResumeDelta(record.observations, final);
+  const unmet = unmetObservations(record.case, final, { observations: record.observations, replay });
+  if (record.passed) {
+    if (record.expected_outcome === null) invalid('record.expected_outcome', 'is null for a passing record');
+    if (!outcomeMatches(record.observed_outcome, record.expected_outcome)) {
+      invalid('record.observed_outcome', 'does not match the declared expectation');
+    }
+    if (unmet.length) {
+      invalid('record.required_observations', `not met by the final observation: ${unmet.join('; ')}`);
+    }
+  }
+  if (record.fixture !== (final?.fixture ?? record.case)) {
+    invalid('record.fixture', 'does not match the final observation');
+  }
   assertCounters(record.counters, COUNTER_NAMES, 'record.counters');
   const expectedCounters = counterSnapshot(final);
   for (const name of COUNTER_NAMES) {
     if (record.counters[name] !== expectedCounters[name]) invalid(`record.counters.${name}`, 'does not match the final observation');
   }
-  if (record.receipt_replay_delta !== null) assertCounters(record.receipt_replay_delta, RECEIPT_COUNTERS, 'record.receipt_replay_delta');
-  if (record.second_resume_delta !== null) assertCounters(record.second_resume_delta, COUNTER_NAMES, 'record.second_resume_delta');
+  assertDerivedDelta(record.receipt_replay_delta, replay, RECEIPT_COUNTERS, 'record.receipt_replay_delta');
+  assertDerivedDelta(record.second_resume_delta, secondResume, COUNTER_NAMES, 'record.second_resume_delta');
   if (!isPlainObject(record.evidence)) invalid('record.evidence', 'is not an object');
+  const expectedEvidence = evidenceFor(final);
   for (const [category, fields] of Object.entries(EVIDENCE_FIELDS)) {
     if (!hasOwn(record.evidence, category) || !isPlainObject(record.evidence[category])) {
       invalid(`record.evidence.${category}`, 'is missing or not an object');
     }
     for (const field of fields) {
       if (!hasOwn(record.evidence[category], field)) invalid(`record.evidence.${category}`, `lacks ${field}`);
+      if (!sameValue(record.evidence[category][field], expectedEvidence[category][field])) {
+        invalid(`record.evidence.${category}.${field}`, 'does not match the final observation');
+      }
+    }
+    for (const key of Object.keys(record.evidence[category])) {
+      if (!fields.includes(key)) invalid(`record.evidence.${category}`, `has unknown field ${key}`);
     }
   }
+  for (const category of Object.keys(record.evidence)) {
+    if (!hasOwn(EVIDENCE_FIELDS, category)) invalid('record.evidence', `has unknown category ${category}`);
+  }
   if (!isPlainObject(record.shas)) invalid('record.shas', 'is not an object');
+  const expectedShas = shasFor(final);
   for (const field of SHA_FIELDS) {
     if (!hasOwn(record.shas, field)) invalid('record.shas', `lacks ${field}`);
     if (record.shas[field] !== null && typeof record.shas[field] !== 'string') invalid(`record.shas.${field}`, 'is not a string or null');
+    if (record.shas[field] !== expectedShas[field]) invalid(`record.shas.${field}`, 'does not match the final observation');
   }
-  if (record.shas.evaluated !== (record.shas.validation ?? record.shas.delivered)) {
-    invalid('record.shas.evaluated', 'does not match validation or delivered SHA');
+  for (const field of Object.keys(record.shas)) {
+    if (!SHA_FIELDS.includes(field)) invalid('record.shas', `has unknown field ${field}`);
   }
   if (record.error !== null && typeof record.error !== 'string') invalid('record.error', 'is not a string or null');
   if (record.failure !== null) {
@@ -289,6 +353,17 @@ export function validateCaseRecord(record) {
     if (typeof record.failure.detail !== 'string' || !record.failure.detail) invalid('record.failure.detail', 'is not a non-empty string');
     if (record.passed) invalid('record.passed', 'is true for a failed record');
     if (record.error !== record.failure.detail) invalid('record.error', 'does not match the failure detail');
+    if (record.failure.kind === 'outcome') {
+      if (!final || record.expected_outcome === null || outcomeMatches(record.observed_outcome, record.expected_outcome)) {
+        invalid('record.failure.kind', 'is outcome without an observed outcome that differs from the expectation');
+      }
+    } else if (record.failure.kind === 'observation') {
+      if (!final) invalid('record.failure.kind', 'is observation without a final observation');
+      if (record.expected_outcome === null || !outcomeMatches(record.observed_outcome, record.expected_outcome)) {
+        invalid('record.failure.kind', 'is observation but the observed outcome does not meet the expectation');
+      }
+      if (!unmet.length) invalid('record.failure.kind', 'is observation but every required observation is met');
+    }
   } else {
     if (!record.passed) invalid('record.passed', 'is false without a failure');
     if (record.error !== null) invalid('record.error', 'is set without a failure');
@@ -309,7 +384,10 @@ export function parseReportLines(text, source = 'report') {
     try {
       validateCaseRecord(record);
     } catch (error) {
-      throw new Error(`${source} line ${index + 1}: ${error.message}`);
+      const label = typeof record?.case === 'string' && /^[\w.-]{1,100}$/.test(record.case)
+        ? ` (case ${record.case})`
+        : '';
+      throw new Error(`${source} line ${index + 1}${label}: ${error.message}`);
     }
     records.push(record);
   });

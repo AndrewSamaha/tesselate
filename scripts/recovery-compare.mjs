@@ -42,6 +42,9 @@ const WORK_METRICS = Object.freeze([
 
 const isPlainObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const hasOwn = (value, key) => value !== null && typeof value === 'object' && Object.hasOwn(value, key);
+const caseLabel = record => typeof record?.case === 'string' && /^[\w.-]{1,100}$/.test(record.case)
+  ? ` (case ${record.case})`
+  : '';
 
 function canonical(value) {
   if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
@@ -375,7 +378,7 @@ function trialProblems(label, trials) {
         code: 'invalid-side-record',
         severity: FATAL,
         side: label,
-        detail: `trial ${index + 1}: ${error.message}`,
+        detail: `trial ${index + 1}${caseLabel(trial)}: ${error.message}`,
       });
     }
   }
@@ -651,7 +654,7 @@ export function parseCaseRecords(text, source = 'report') {
     try {
       validateCaseRecord(record);
     } catch (error) {
-      errors.push(`${source} line ${index + 1}: ${error.message}`);
+      errors.push(`${source} line ${index + 1}${caseLabel(record)}: ${error.message}`);
       return;
     }
     records.push(record);
@@ -785,7 +788,7 @@ export function validateComparisonRecord(record) {
       try {
         validateCaseRecord(trial);
       } catch (error) {
-        invalid(`record.sides.${side}.trials[${index}]`, error.message);
+        invalid(`record.sides.${side}.trials[${index}]`, `${error.message}${caseLabel(trial)}`);
       }
     }
   }

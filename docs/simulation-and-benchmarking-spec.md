@@ -541,6 +541,7 @@ line contains every field described below.
 | `elapsed_ms` | Child lifetime from spawn to exit and cleanup, measured monotonically. Compilation and runner startup are excluded; the runner never builds. |
 | `expected_outcome`, `observed_outcome` | Workflow outcome only. Movers records may use `admitted` or `stopped`; `observed_outcome` is `null` without final evidence. |
 | `observation_status` | `final`, `partial` (some points arrived) or `none`. Partial observations are preserved in `observations`. |
+| `required_observations` | Evidence descriptions the registered case requires, in registry order. Validation re-runs the registry checks against the observations instead of trusting this list; records for unregistered cases must leave it empty. |
 | `counters` | See the counter mapping below. `null` means unknown or inapplicable for that case, never zero. |
 | `receipt_replay_delta` | Counter changes across receipt replay, keeping the pre-v2 raw field names. `null` when no replay baseline exists. |
 | `second_resume_delta` | Counter changes across a crash case's second resume, using `counters` names. `null` when not applicable. |
@@ -614,7 +615,17 @@ node scripts/check-recovery.mjs --validate-report recovery-extended.jsonl
 
 `--validate-report` checks every nonblank line against schema v2 and prints a
 summary without re-running cases. It exits nonzero for a malformed or
-incomplete record. A complete extended JSON run produced twelve parseable
+incomplete record and names the source line, case and inconsistent field
+without repeating observation values. Validation recomputes counters,
+categorized evidence, SHAs, the receipt-replay delta and the second-resume
+delta from `observations` with the writer's rules, so an edited measurement or
+a zero standing in for unavailable evidence is rejected. A passing record must
+have exactly one final observation, an observed outcome matching
+`expected_outcome`, and every evidence check registered for its case met by the
+observations; null evidence is never treated as zero. A well-formed failed
+record keeps its partial or empty observations. The schema is unchanged, so
+existing schema-v2 reports need no migration. A complete
+extended JSON run produced twelve parseable
 records, one per constituent case, and
 `VALID recovery-extended.jsonl: 12 passed, 0 failed, 12 attempted, 8 groups`.
 `bun test omp/tests/recovery-report.test.ts` validates representative records
@@ -936,8 +947,9 @@ recovery scenarios still exercise coordinator behavior.
    an input-checked mutation. Pass behavior inputs, never the expected
    coordinator outcome.
 2. Register the case in `omp/run-tests.ts` and, when it belongs to the extended
-   selection, add it to its group in `scripts/check-recovery.mjs` with the
-   observations that prove the outcome.
+   selection, add it to its group in `scripts/recovery-cases.mjs` with the
+   observations that prove the outcome. Report validation reuses those checks,
+   so the descriptions are never trusted from a saved report.
 3. For a crash, add the scenario to `faults.cjs`. Reuse an injection point when
    the platform hook is the same; the recorded scenario must still be unique.
    Set `occurrence` only when earlier visits to the same point are expected. Run
