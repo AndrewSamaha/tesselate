@@ -52,31 +52,48 @@ function redactions(...targets) {
   };
 }
 
-function runProblems(label, run) {
+export function runProblems(label, run, trial = null, selectedCases = []) {
   const problems = [];
   const redacted = redactions(run.target);
+  const prefix = trial === null ? '' : `trial ${trial}: `;
   if (run.error) {
     problems.push({
       code: 'side-command-failed', severity: 'fatal', side: label,
-      detail: sanitizeFailure(run.error, redacted) ?? `${label} failed`,
+      detail: sanitizeFailure(run.error, redacted) ?? `${prefix}${label} failed`,
     });
   }
   if (run.signal) {
     problems.push({
       code: 'side-command-failed', severity: 'fatal', side: label,
-      detail: `${label} ended on ${run.signal}`,
+      detail: `${prefix}${label} ended on ${run.signal}`,
     });
   }
   if (run.exit_code === 2) {
     problems.push({
       code: 'side-prerequisite', severity: 'fatal', side: label,
-      detail: `${label} could not start: invalid invocation or missing prerequisite`,
+      detail: `${prefix}${label} could not start: invalid invocation or missing prerequisite`,
     });
+  } else if (run.exit_code !== 0 && run.exit_code !== null && run.exit_code !== undefined) {
+    // Exit 1 is explained only by a valid selected case record that itself failed.
+    // Unselected records cannot account for the exit, and the other exit-1 causes
+    // are enforced independently. Anything else, including exit 3/4 from the
+    // target module probe, is a harness failure.
+    const selected = new Set(selectedCases);
+    const explained = run.exit_code === 1
+      && (run.records ?? []).some(record => record.passed === false && selected.has(record.case));
+    if (!explained) {
+      problems.push({
+        code: 'side-command-failed', severity: 'fatal', side: label,
+        detail: run.exit_code === 1
+          ? `${prefix}${label} exited 1 without a failing selected case record`
+          : `${prefix}${label} exited ${run.exit_code} unexpectedly`,
+      });
+    }
   }
-  for (const error of run.parse_errors) {
+  for (const error of run.parse_errors ?? []) {
     problems.push({
       code: 'side-report-invalid', severity: 'fatal', side: label,
-      detail: sanitizeFailure(error, redacted) ?? `${label} report is invalid`,
+      detail: sanitizeFailure(error, redacted) ?? `${prefix}${label} report is invalid`,
     });
   }
   return problems;
@@ -152,7 +169,8 @@ function sideCaseCommand({ target, caseName, expect }) {
   return command;
 }
 
-function sideMeta({ target, command, runs }) {
+function sideMeta({ target, command, runs, selectedCases }) {
+  const selected = new Set(selectedCases);
   return {
     path: target,
     command,
@@ -161,10 +179,104 @@ function sideMeta({ target, command, runs }) {
       signal: run.signal,
       error: run.error,
       parse_errors: run.parse_errors,
+      unexpected_records: (run.records ?? []).filter(record => !selected.has(record.case)),
     })),
     error: runs.map(run => run.error).filter(Boolean).join('; ') || null,
     parse_errors: runs.flatMap(run => run.parse_errors),
   };
+}
+
+// Turns completed side runs into one paired record per selected case. Every
+// run-level problem (unexplained exit, interruption, unexpected record, short
+// trial set) fails all selected pairs, while case-level diagnosis stays on the
+// case whose record produced it.
+export function aggregateRuns({
+  selectedCases,
+  runs,
+  trials = 1,
+  order = [],
+  elapsedMs = null,
+  sides,
+  compareCommand = [],
+  interrupted = false,
+}) {
+  const grouped = { baseline: [], candidate: [] };
+  const runLevelProblems = { baseline: [], candidate: [] };
+  for (const label of ['baseline', 'candidate']) {
+    runs[label].forEach((run, index) => {
+      const trial = index + 1;
+      const result = groupCaseRecords(run.records, selectedCases, label);
+      grouped[label].push(result);
+      runLevelProblems[label].push(...runProblems(label, run, trial, selectedCases));
+      runLevelProblems[label].push(...result.runProblems.map(problem => ({
+        ...problem,
+        detail: `trial ${trial}: ${problem.detail}`,
+      })));
+    });
+    if (runs[label].length < trials) {
+      runLevelProblems[label].push({
+        code: 'trial-set-incomplete', severity: 'fatal', side: label,
+        detail: `${label} completed ${runs[label].length} of ${trials} requested trial(s)`,
+      });
+    }
+    if (interrupted) {
+      runLevelProblems[label].push({
+        code: 'run-interrupted', severity: 'fatal', side: label,
+        detail: `${label} was interrupted before the paired trials completed`,
+      });
+    }
+  }
+
+  const records = [];
+  for (const caseName of selectedCases) {
+    const group = cases.get(caseName)?.group ?? null;
+    const baselineTrials = [];
+    const candidateTrials = [];
+    const problems = [...runLevelProblems.baseline, ...runLevelProblems.candidate];
+    for (const result of grouped.baseline) {
+      baselineTrials.push(...(result.byCase.get(caseName) ?? []));
+      problems.push(...(result.problemsByCase.get(caseName) ?? []));
+    }
+    for (const result of grouped.candidate) {
+      candidateTrials.push(...(result.byCase.get(caseName) ?? []));
+      problems.push(...(result.problemsByCase.get(caseName) ?? []));
+    }
+    records.push(buildComparisonRecord({
+      caseName,
+      group,
+      baselineTrials,
+      candidateTrials,
+      baselineMeta: sideMeta({
+        target: sides.baseline.path,
+        command: sides.baseline.command,
+        runs: runs.baseline,
+        selectedCases,
+      }),
+      candidateMeta: sideMeta({
+        target: sides.candidate.path,
+        command: sides.candidate.command,
+        runs: runs.candidate,
+        selectedCases,
+      }),
+      rerun: {
+        baseline: sideCaseCommand({ target: sides.baseline.path, caseName, expect: sides.baseline.expect }),
+        candidate: sideCaseCommand({ target: sides.candidate.path, caseName, expect: sides.candidate.expect }),
+        compare: compareCommand,
+      },
+      order,
+      compareElapsedMs: elapsedMs,
+      problems,
+      warnings: [],
+    }));
+  }
+  return records;
+}
+
+export function exitCodeFor(runs, records, { interrupted = false } = {}) {
+  const all = [...(runs.baseline ?? []), ...(runs.candidate ?? [])];
+  if (all.some(run => run.exit_code === 2)) return 2;
+  if (interrupted) return 1;
+  return records.some(record => !record.passed) ? 1 : 0;
 }
 
 async function main(args) {
@@ -285,50 +397,20 @@ async function main(args) {
   }
   const elapsed = Math.round(performance.now() - started);
 
-  const records = [];
-  const runLevelProblems = {
-    baseline: runs.baseline.flatMap(run => runProblems('baseline', run)),
-    candidate: runs.candidate.flatMap(run => runProblems('candidate', run)),
-  };
-  const grouped = {
-    baseline: runs.baseline.map(run => groupCaseRecords(run.records, selected, 'baseline')),
-    candidate: runs.candidate.map(run => groupCaseRecords(run.records, selected, 'candidate')),
-  };
-  for (const caseName of selected) {
-    const group = cases.get(caseName)?.group ?? null;
-    const baselineTrials = [];
-    const candidateTrials = [];
-    const problems = [...runLevelProblems.baseline, ...runLevelProblems.candidate];
-    const warnings = [];
-    for (const index of runs.baseline.keys()) {
-      const found = grouped.baseline[index].byCase.get(caseName) ?? [];
-      baselineTrials.push(...found);
-      problems.push(...(grouped.baseline[index].problemsByCase.get(caseName) ?? []));
-    }
-    for (const index of runs.candidate.keys()) {
-      const found = grouped.candidate[index].byCase.get(caseName) ?? [];
-      candidateTrials.push(...found);
-      problems.push(...(grouped.candidate[index].problemsByCase.get(caseName) ?? []));
-    }
-    const record = buildComparisonRecord({
-      caseName,
-      group,
-      baselineTrials,
-      candidateTrials,
-      baselineMeta: sideMeta({ target: baselinePath, command: fullCommands.baseline, runs: runs.baseline }),
-      candidateMeta: sideMeta({ target: candidatePath, command: fullCommands.candidate, runs: runs.candidate }),
-      rerun: {
-        baseline: sideCaseCommand({ target: baselinePath, caseName, expect: baselineExpect }),
-        candidate: sideCaseCommand({ target: candidatePath, caseName, expect: candidateExpect }),
-        compare: compareCommand,
-      },
-      order,
-      compareElapsedMs: elapsed,
-      problems,
-      warnings,
-    });
-    records.push(record);
-  }
+  const interrupted = controller.signal.aborted;
+  const records = aggregateRuns({
+    selectedCases: selected,
+    runs,
+    trials,
+    order,
+    elapsedMs: elapsed,
+    sides: {
+      baseline: { path: baselinePath, expect: baselineExpect, command: fullCommands.baseline },
+      candidate: { path: candidatePath, expect: candidateExpect, command: fullCommands.candidate },
+    },
+    compareCommand,
+    interrupted,
+  });
 
   const json = Boolean(values.json);
   const output = records.map(record => JSON.stringify(record)).join('\n') + (records.length ? '\n' : '');
@@ -347,17 +429,14 @@ async function main(args) {
   report(`RERUN candidate: ${commandText(fullCommands.candidate)}`);
   report(`RERUN compare: ${commandText(compareCommand)}`);
 
-  const sidePrerequisite = [...runs.baseline, ...runs.candidate].some(run => run.exit_code === 2);
-  if (sidePrerequisite) {
-    process.exitCode = 2;
-  } else if (records.some(record => !record.passed)) {
-    process.exitCode = 1;
-  }
+  process.exitCode = exitCodeFor(runs, records, { interrupted });
 }
 
-try {
-  await main(process.argv.slice(2));
-} catch (error) {
-  console.error(error.message);
-  process.exitCode = error instanceof UsageError ? 2 : 1;
+if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
+  try {
+    await main(process.argv.slice(2));
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = error instanceof UsageError ? 2 : 1;
+  }
 }

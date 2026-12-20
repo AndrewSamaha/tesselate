@@ -297,7 +297,7 @@ execute with the same Node, harness and expectations.
 | `status` | `parity`, `expected-change`, `regression` or `invalid`. |
 | `passed` | True only for `parity` and `expected-change`. |
 | `identities` | Target revision, binary and workflow-module digests, plus the fixed fixture digests. Fixture digests must match across sides. |
-| `sides.<side>.runs` | Exit status, signal and report-parse errors for each trial. |
+| `sides.<side>.runs` | Exit status, signal, report-parse errors and any unexpected records for each trial. |
 | `sides.<side>.trials` | Full schema-v2 case records, one per trial. |
 | `comparison.outcome` | Expected and observed workflow outcome per side; `changed`, `declared_change`, `expected_change` and `unexpected`. |
 | `comparison.validation` | Validation pass/fail and outcome, with `regression` and `improvement`. |
@@ -324,7 +324,16 @@ The comparator fails closed on incomparable evidence:
   different fixture label makes the pair `invalid`.
 - Missing, duplicate or unexpected case records, a missing side, unequal trial
   counts, a schema other than v2, a malformed report or a side that cannot
-  start makes the pair `invalid`.
+  start makes the pair `invalid`. Exactly one record per selected case per side
+  per trial is required. An unexpected record names its side, trial and case,
+  stays under `sides.<side>.runs[].unexpected_records`, and never becomes a
+  comparison for an unselected case.
+- A nonzero side exit is a failure unless it is exit `2` (prerequisite) or exit
+  `1` explained by a failing record for a selected case from that side and
+  trial. Unselected records cannot explain the exit. Interruption, a short
+  requested trial set and any other nonzero exit fail the comparison even when
+  the rows that arrived look green. The failing case keeps its own diagnosis,
+  and unrelated successful cases are not relabelled as harness failures.
 - A harness failure, crash, timeout, fixture assertion failure or unexpected
   workflow stop on either side fails the comparison and keeps whatever side
   evidence arrived. An expected stop that passed its own checks is not a
@@ -611,8 +620,13 @@ records, one per constituent case, and
 `bun test omp/tests/recovery-report.test.ts` validates representative records
 for normal readiness, expected refusal, exhausted budget, detected false
 readiness, crash/replay with no duplicate spend and harness failure before final
-evidence. It also checks path and token redaction, null-versus-zero counters and
-rejection of malformed records. The deliberately failing Movers invocation
+evidence. `bun test omp/tests/compare-recovery.test.ts` drives the paired
+aggregation and exit decision with extra, missing and duplicate rows, an extra
+row only in a later trial, unexplained nonzero exits, a short trial set, a
+passing expected stop, an exit 1 explained by its selected failing case, and an
+unselected failing row that cannot explain exit 1. The report test also checks
+path and token redaction, null-versus-zero counters and rejection of malformed
+records. The deliberately failing Movers invocation
 above wrote one failed record and exited `1`.
 
 | Exit code | Meaning |
