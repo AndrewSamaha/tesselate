@@ -9,6 +9,7 @@ const root = mkdtempSync(join(tmpdir(), "tesselate-simulation-helper-"));
 try {
   // Negative control: a missing trigger cannot be mistaken for a fired fault.
   assert.throws(() => faults.verifyFaultTrigger(root, "crash-review"), /did not fire at after-review-submission/);
+  assert.throws(() => faults.verifyFaultTrigger(root, "shared-regression-crash"), /did not fire at before-regression-evidence/);
   faults.recordFaultTrigger(root, "crash-disposition", faults.faultPoint("crash-disposition"));
   const trigger = faults.verifyFaultTrigger(root, "crash-disposition");
   assert.equal(trigger.scenario, "crash-disposition");
@@ -20,6 +21,23 @@ try {
   assert.throws(() => evidence.readLaunches(root), /Malformed worker-launches.jsonl line 1/);
 } finally {
   rmSync(root, { recursive: true, force: true });
+}
+
+const occurrenceRoot = mkdtempSync(join(tmpdir(), "tesselate-simulation-occurrence-"));
+try {
+  const point = faults.faultPoint("cross-round");
+  assert.equal(point, "after-finding-disposition");
+  assert.equal(faults.faultOccurrence("cross-round"), 2);
+  // A fault at the right hook but the wrong repetition is not the scenario.
+  assert.throws(() => faults.recordFaultTrigger(occurrenceRoot, "cross-round", point, 1), /occurrence 1, expected 2/);
+  assert.throws(() => faults.verifyFaultTrigger(occurrenceRoot, "cross-round"), /did not fire .* no trigger/);
+  faults.recordFaultTrigger(occurrenceRoot, "cross-round", point, 2);
+  assert.equal(faults.verifyFaultTrigger(occurrenceRoot, "cross-round").occurrence, 2);
+  // Two scenarios share the hook and the occurrence, but not their identity.
+  assert.throws(() => faults.verifyFaultTrigger(occurrenceRoot, "two-corrections"), /names scenario cross-round/);
+  assert.throws(() => faults.recordFaultTrigger(occurrenceRoot, "cross-round", point, 2), /EEXIST|file already exists/);
+} finally {
+  rmSync(occurrenceRoot, { recursive: true, force: true });
 }
 
 const task = { id: "task", owner: "coder" };
@@ -60,4 +78,4 @@ const replayed = structuredClone(base);
 replayed.verdicts.push({ ...replayed.verdicts[0], id: "v6" });
 assert.deepEqual(evidence.replayProblems(base, replayed), ["verdicts changed on replay"]);
 
-console.log("PASS simulation helpers reject missing triggers, wrong scenarios, duplicate votes and replayed work");
+console.log("PASS simulation helpers reject missing triggers, wrong scenarios and occurrences, duplicate votes and replayed work");

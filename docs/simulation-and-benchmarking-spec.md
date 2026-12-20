@@ -879,15 +879,23 @@ expected coordinator outcomes.
 The scripted worker lives in `omp/tests/fixtures/worker.cjs`; every smoke
 fixture installs that one file as `omp`. Each launch record carries the
 coordinator's session directory, so evidence checks use the durable worker
-label instead of parsing user-facing prompt prose.
+label instead of parsing user-facing prompt prose. The scripted Freehand
+launcher lives in `omp/tests/fixtures/launcher.cjs` and is installed as
+`freehand`; its result, detached and stock modes cover response correction,
+detached start and driver-only bridge setup without per-scenario copies.
 
 `omp/tests/fixtures/faults.cjs` maps a named scenario to exactly one injection
-point and records the point, scenario and PID when it fires.
-`verifyFaultTrigger` rejects a missing trigger, a trigger from another scenario
-and a trigger at an unexpected point. `crash-disposition` and
-`crash-correction-dispatch` share an injection point; the recorded scenario
-keeps them distinct. `omp/tests/fixtures/controller.cjs` injects that fault and
-exits with the fixture crash status only after the trigger is recorded.
+point and, when the workflow reaches the same point repeatedly, the occurrence
+to crash on. It records the point, scenario, occurrence and PID when it fires.
+`verifyFaultTrigger` rejects a missing trigger, a trigger from another scenario,
+a trigger at an unexpected point and a trigger on the wrong occurrence.
+`crash-disposition`, `crash-correction-dispatch`, `cross-round` and
+`two-corrections` share the disposition injection point; the recorded scenario
+and occurrence keep them distinct. `shared-regression-crash`,
+`shared-regression-legacy` and `driver-repair` share the regression-evidence
+point. `omp/tests/fixtures/controller.cjs` counts occurrences, injects that
+fault and exits with the fixture crash status only after the trigger is
+recorded.
 
 `omp/tests/fixtures/evidence.cjs` reads worker launches, tasks, review rounds,
 verdicts and the supervision ledger. Its checks return explicit problems for
@@ -909,21 +917,24 @@ recovery scenarios still exercise coordinator behavior.
    observations that prove the outcome.
 3. For a crash, add the scenario to `faults.cjs`. Reuse an injection point when
    the platform hook is the same; the recorded scenario must still be unique.
+   Set `occurrence` only when earlier visits to the same point are expected. Run
+   the case through `controller.cjs` and verify the trigger instead of checking
+   a nonzero exit alone.
 4. Use the `evidence.cjs` readers and checks instead of ad hoc JSON parsing.
    Required evidence is the trigger scenario and point, both launch and ledger
    identity, one dispatch and one persisted vote per reviewer per round,
    independent reviewers, the exact number of rounds, and unchanged launches,
    verdicts and rounds after a second resume or receipt replay.
 5. Add a negative control for any new check. `bun omp/tests/simulation-helpers.test.ts`
-   must keep missing triggers, cross-scenario triggers, duplicate votes,
-   missing or reused launches and replayed evidence failing.
+   must keep missing triggers, cross-scenario triggers, wrong occurrences,
+   duplicate votes, missing or reused launches and replayed evidence failing.
 
 Forbidden: writing passing verdicts on the coordinator's behalf, putting
-expected coordinator outcomes in worker inputs, treating a missing trigger or
-an unrelated nonzero exit as a simulated crash, parsing launch prose when a
-durable identifier exists, adding a generic scenario DSL, changing the
-production CLI, adding a mock platform, calling live models, or using installed
-bridges and real project state.
+expected coordinator outcomes in worker inputs, treating a missing trigger, a
+wrong occurrence or an unrelated nonzero exit as a simulated crash, parsing
+launch prose when a durable identifier exists, adding a generic scenario DSL,
+changing the production CLI, adding a mock platform, calling live models, or
+using installed bridges and real project state.
 
 The [schema-v2 report](#report-schema-v2)'s `fixture_sha256` covers the test
 module, every `omp/tests/fixtures/*.{cjs,ts}` helper and every

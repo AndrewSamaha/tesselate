@@ -149,6 +149,14 @@ function installWorker(bin: string): void {
   copyFileSync(join(here, "tests/fixtures/review-mutations.cjs"), join(bin, "review-mutations.cjs"));
 }
 
+function installLauncher(bin: string, mode: "result" | "detached" | "stock" = "result"): void {
+  copyFileSync(join(here, "tests/fixtures/launcher.cjs"), join(bin, "fixture-launcher.cjs"));
+  writeFileSync(join(bin, "freehand"), `#!/usr/bin/env node
+process.env.FIXTURE_LAUNCHER_MODE = ${JSON.stringify(mode)};
+require("./fixture-launcher.cjs");
+`, { mode: 0o755 });
+}
+
 const fixtureZod = { object: () => ({}), string: () => ({ optional: () => ({}) }), enum: () => ({}),
   boolean: () => ({ optional: () => ({}) }), number: () => ({ optional: () => ({}) }),
   array: (_item: unknown) => ({ optional: () => ({}) }) };
@@ -930,17 +938,7 @@ min_independent_reviewers = ${reviewerMinimum}
     const ui = { input: async () => { throw Error("Unexpected input"); }, select: async (_: string, choices: string[]) => choices.includes("main") ? "main" : choices[0], confirm: async () => true, notify: () => {} };
     if (responseRecovery || verdictFeedback) {
         config.harness = "freehand";
-        writeFileSync(join(bin,"freehand"), `#!/usr/bin/env node
-const fs=require('node:fs'),cp=require('node:child_process'),path=require('node:path');
-if (Object.keys(process.env).some(k=>k.startsWith('TESSELATE_CORRECTION_'))) process.exit(93);
-const prompt=fs.readFileSync(0,'utf8');
-const result=cp.spawnSync(process.execPath,[path.join(__dirname,'omp'),'--cwd',process.cwd(),'--session-dir',process.cwd(),prompt],{encoding:'utf8'});
-if(result.status!==0){process.stderr.write(result.stderr||result.stdout);process.exit(result.status||1);}
-const ack=prompt.match(/TESSELATE_ACK ([0-9a-f]{64})/);
-const line=ack ? 'TESSELATE_ACK '+ack[1]+'\\n' : '';
-const summary=line+result.stdout.replace(/^TESSELATE_ACK [0-9a-f]{64}\\r?\\n/gm,'').replace(/^Working\\.\\.\\.\\n/gm,'');
-process.stdout.write(JSON.stringify({type:'result',status:'done',summary,model:'fixture-review-model'})+'\\n');
-`,{mode:0o755});
+        installLauncher(bin);
     }
     if (verdictFeedback) {
       const repairable = transition !== "verdict-unrepairable";
@@ -1642,7 +1640,7 @@ catch(error){if(String(error).includes("Readiness requires the recorded"))proces
       assert.equal(current.validation_passed,true);
       const validation=JSON.stringify(current.validation_execution),launches=readFileSync(join(state_dir,"worker-launches.jsonl"),"utf8").trim().split("\n").map(JSON.parse);
       process.env.FREEHAND_HOME=join(root,"freehand-home");
-      writeFileSync(join(bin,"freehand"),"#!/usr/bin/env node\nconsole.log('fixture stock Freehand --help')\n",{mode:0o755});
+      installLauncher(bin, "stock");
       cli("--credential-file",credential_file,"install","freehand");
       config.driver_credential_file=JSON.parse(readFileSync(join(state_dir,"freehand-bridge","config.json"),"utf8")).driver_credential_file;
       await ext.attachDriver(config,current,"Refresh readiness using existing recorded verdicts");
@@ -1895,8 +1893,7 @@ catch(error){if(String(error).includes("Readiness requires the recorded"))proces
       return;
     }
     if (transition === "shared-regression-crash" || transition === "shared-regression-legacy" || transition === "driver-repair") {
-      const options=join(root,"shared-regression-options.json"),script=join(root,"shared-regression-crash.ts");
-      writeFileSync(options,JSON.stringify({config,repo,spec,graph}),{mode:0o600});
+      const options=join(root,"shared-regression-options.json"),script=join(root,"controller.cjs");
       let controller=join(root,"tesselate.ts");
       if (transition === "shared-regression-legacy" || transition === "driver-repair") {
         controller=join(root,"legacy-controller.ts");
@@ -1905,20 +1902,18 @@ catch(error){if(String(error).includes("Readiness requires the recorded"))proces
         assert.ok(source.includes(corrected));
         writeFileSync(controller,source.replace(corrected,"const coverage=[...new Set(findingIds)].sort();"));
       }
-      writeFileSync(script,`import {readFileSync} from "node:fs";
-const ext=await import(${JSON.stringify(pathToFileURL(controller).href)});
-const {config,repo,spec,graph}=JSON.parse(readFileSync(${JSON.stringify(options)},"utf8"));
-const ui={input:async()=>{throw Error("Unexpected input")},select:async(_,choices)=>choices.includes("main")?"main":choices[0],confirm:async()=>true,notify:()=>{}};
-ext.setFaultInjectorForTests(point=>{if(point==="before-regression-evidence")process.exit(93)});
-await ext.startFeature(config,repo,spec,ui,undefined,{graph});`);
-      assert.throws(()=>execFileSync("bun",[script],{env:process.env}),error=>error.status===93);
+      copyFileSync(join(here,"tests/fixtures/controller.cjs"),script);
+      copyFileSync(join(here,"tests/fixtures/faults.cjs"),join(root,"faults.cjs"));
+      writeFileSync(options,JSON.stringify({config,repo,spec,graph,scenario:transition,
+        extension:pathToFileURL(controller).href}),{mode:0o600});
+      assert.throws(()=>execFileSync("bun",[script,options,"start"],{env:process.env}),error=>error.status===93);
+      faults.verifyFaultTrigger(state_dir, transition!);
       const id=readdirSync(join(state_dir,"omp-runs")).find(ext.isRunId)!;
       const current=ext.workflowRecord(config,repo,id),state=snapshot(id);
       assert.equal(state.evidence.filter((e:any)=>e.regression_plan).length,0);
       const executions=Object.values(current.probes).filter((p:any)=>p.validation_execution.command.includes(".tesselate-regressions")) as any[];
       assert.equal(executions.length,1);assert.equal(executions[0].validation_execution.terminal.code,1);
       const retained=JSON.stringify(executions[0].validation_execution);
-      ext.setFaultInjectorForTests(()=>{});
       if (transition === "driver-repair") {
         const command=(value:Record<string,unknown>)=>{
           const version=snapshot(id).version;
@@ -1933,7 +1928,7 @@ await ext.startFeature(config,repo,spec,ui,undefined,{graph});`);
           candidate:null,decision:{action:"stop"},finding_groups:[],summary:"Operational stop for the Driver to disposition"}});
         command({kind:"apply",checkpoint_id:stop.id});
         process.env.FREEHAND_HOME=join(root,"freehand-home");
-        writeFileSync(join(bin,"freehand"),"#!/usr/bin/env node\nconsole.log('fixture stock Freehand --help')\n",{mode:0o755});
+        installLauncher(bin, "stock");
         cli("--credential-file",credential_file,"install","freehand");
         config.driver_credential_file=JSON.parse(readFileSync(join(state_dir,"freehand-bridge","config.json"),"utf8")).driver_credential_file;
         await ext.attachDriver(config,current,"Driver takes responsibility for operational recovery");
@@ -2461,7 +2456,7 @@ await ext.startFeature(config,repo,spec,ui,undefined,{graph});`);
       assert.ok(captured.started_at,"the historical assessment clock is retained");
       // Install the stock bridge so the exact human-facing recover command is exercised.
       process.env.FREEHAND_HOME=join(root,"freehand-home");
-      writeFileSync(join(bin,"freehand"),"#!/usr/bin/env node\nconsole.log('fixture stock Freehand --help')\n",{mode:0o755});
+      installLauncher(bin, "stock");
       cli("--credential-file",credential_file,"install","freehand");
       const bridge=JSON.parse(readFileSync(join(state_dir,"freehand-bridge","config.json"),"utf8"));
       config.driver_credential_file=bridge.driver_credential_file;
@@ -2531,15 +2526,7 @@ await ext.startFeature(config,repo,spec,ui,undefined,{graph});`);
     }
     let record;
     if (detached) {
-      const adapter = `#!/usr/bin/env node
-const fs=require('node:fs'),cp=require('node:child_process'),path=require('node:path');
-if(process.argv.includes('--help')){console.log('Fixture stock Freehand: --json -p');process.exit(0);}
-const prompt=fs.readFileSync(0,'utf8');
-const result=cp.spawnSync(process.execPath,[path.join(__dirname,'omp'),'--cwd',process.cwd(),'--session-dir',process.cwd(),prompt],{encoding:'utf8',env:process.env});
-if(result.status!==0){process.stderr.write(result.stderr||result.stdout);process.exit(result.status||1);}
-process.stdout.write(JSON.stringify({type:'result',status:'done',summary:result.stdout.replace(/^Working\\.\\.\\.\\n/gm,'')})+'\\n');
-`;
-      writeFileSync(join(bin, "freehand"), adapter, { mode: 0o755 });
+      installLauncher(bin, "detached");
       cli("--credential-file", credential_file, "install", "freehand");
       const request = join(root, "start.json");
       writeFileSync(request, JSON.stringify({ repo, ...spec, graph }), { mode: 0o600 });
@@ -2619,17 +2606,23 @@ process.stdout.write(JSON.stringify({type:'result',status:'done',summary:result.
       await ext.resolveSupervisor(config, record, response);
       record = await ext.resumeRecord(config, record, ui);
     } else if (["cross-round","two-corrections"].includes(transition!)) {
-      const options=join(root,"round-options.json"),script=join(root,"round-controller.ts");
-      writeFileSync(options,JSON.stringify({config,repo,spec,graph}),{mode:0o600});
-      writeFileSync(script,`import {readFileSync,readdirSync} from "node:fs";import {join} from "node:path";
-const ext=await import(${JSON.stringify(pathToFileURL(join(root,"tesselate.ts")).href)});const {config,repo,spec,graph}=JSON.parse(readFileSync(${JSON.stringify(options)},"utf8"));
-const ui={input:async()=>{throw Error("Unexpected input")},select:async(_,choices)=>choices.includes("main")?"main":choices[0],confirm:async()=>true,notify:()=>{}};
-let dispositions=0;if(process.argv[2]==="start"){ext.setFaultInjectorForTests(point=>{if(point==="after-finding-disposition" && ++dispositions===2)process.exit(93)});await ext.startFeature(config,repo,spec,ui,undefined,{graph});}
-else{const id=readdirSync(join(config.state_dir,"omp-runs")).find(ext.isRunId);await ext.resumeFeature(config,repo,ui,id);}`);
-      assert.throws(()=>execFileSync("bun",[script,"start"],{env:process.env}),e=>e.status===93);
-      execFileSync("bun",[script,"resume"],{env:process.env});
+      const options=join(root,"round-options.json"),script=join(root,"controller.cjs");
+      copyFileSync(join(here,"tests/fixtures/controller.cjs"),script);
+      copyFileSync(join(here,"tests/fixtures/faults.cjs"),join(root,"faults.cjs"));
+      writeFileSync(options,JSON.stringify({config,repo,spec,graph,scenario:transition,
+        extension:pathToFileURL(join(root,"tesselate.ts")).href}),{mode:0o600});
+      assert.throws(()=>execFileSync("bun",[script,options,"start"],{env:process.env}),e=>e.status===93);
+      faults.verifyFaultTrigger(state_dir, transition!);
+      execFileSync("bun",[script,options,"resume"],{env:process.env});
       const id=readdirSync(join(state_dir,"omp-runs")).find(ext.isRunId)!;record=ext.workflowRecord(config,repo,id);
-      const launches=readFileSync(join(state_dir,"worker-launches.jsonl"),"utf8");execFileSync("bun",[script,"resume"],{env:process.env});assert.equal(readFileSync(join(state_dir,"worker-launches.jsonl"),"utf8"),launches);
+      const lane=Object.values(record.graph.lanes)[0];
+      const nativeCall=<T>(op: string, params: unknown): T => JSON.parse(cli("--credential-file",credential_file,"call",
+        `tesselate.v1.${op}`,"--params",JSON.stringify(params)));
+      const beforeResume=evidence.readReviewEvidence(state_dir,nativeCall,id,lane.task_id);
+      execFileSync("bun",[script,options,"resume"],{env:process.env});
+      const replay=evidence.replayProblems(beforeResume,
+        evidence.readReviewEvidence(state_dir,nativeCall,id,lane.task_id));
+      assert.deepEqual(replay,[],`second resume must be inert: ${replay.join("; ")}`);
     } else record = await ext.startFeature(config, repo, spec, ui, undefined, { graph });
     assert.equal(record.phase, "done"); assert.equal(record.validation_passed, true);
     const state = JSON.parse(cli("--credential-file", credential_file, "call", "tesselate.v1.supervision.snapshot", "--params", JSON.stringify({ run_id: record.run_id })));
@@ -2731,7 +2724,7 @@ else{const id=readdirSync(join(config.state_dir,"omp-runs")).find(ext.isRunId);a
       }
       assert.ok(state.evidence.some(e=>!e.regression_plan && e.purpose==="regression_before" && e.exit_code===0),"original suite passes before newly authored regression exists");
       if(transition==="cross-round") {
-        const coders=readFileSync(join(state_dir,"worker-launches.jsonl"),"utf8").trim().split("\n").map(JSON.parse).filter(w=>w.role==="coder");
+        const coders=evidence.coderLaunches(evidence.readLaunches(state_dir));
         assert.equal(coders.length,3);const brief=JSON.parse(coders[2].correction);
         assert.deepEqual(brief.corrections.map(c=>c.action_id),[actions[1].id],"third coder gets B only; A retains queryable resolution and attribution");
         const reviews=JSON.parse(cli("--credential-file",credential_file,"call","tesselate.v1.reviews.list","--params",JSON.stringify({task_id:Object.values(record.graph.lanes)[0].task_id,page:{limit:500,after:null}}))).items;
@@ -2739,8 +2732,14 @@ else{const id=readdirSync(join(config.state_dir,"omp-runs")).find(ext.isRunId);a
         assert.equal(reviews.filter(r=>r.findings.some(f=>aIds.includes(f.id))).length,2);
         assert.equal(reviews.filter(r=>!r.passed && aIds.every(id=>r.resolved_findings.some(a=>a.finding_id===id))).length,2,"A resolved explicitly while unrelated B remains blocking");
       }
-      const launches=readFileSync(join(state_dir,"worker-launches.jsonl"),"utf8");await ext.resumeRecord(config,record,ui);
-      assert.equal(readFileSync(join(state_dir,"worker-launches.jsonl"),"utf8"),launches,"completed correction recovery is idempotent");
+      const lane=Object.values(record.graph.lanes)[0];
+      const nativeCall=<T>(op: string, params: unknown): T => JSON.parse(cli("--credential-file",credential_file,"call",
+        `tesselate.v1.${op}`,"--params",JSON.stringify(params)));
+      const beforeResume=evidence.readReviewEvidence(state_dir,nativeCall,record.run_id,lane.task_id);
+      await ext.resumeRecord(config,record,ui);
+      const replay=evidence.replayProblems(beforeResume,
+        evidence.readReviewEvidence(state_dir,nativeCall,record.run_id,lane.task_id));
+      assert.deepEqual(replay,[],`completed correction recovery is idempotent: ${replay.join("; ")}`);
       return;
     }
 
