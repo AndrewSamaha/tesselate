@@ -1,8 +1,9 @@
 # Tesselate simulation and benchmarking
 
 Status: the two-case quick check, schema-v2 JSON Lines report, opt-in
-eight-outcome extended selection and opt-in Movers comparison are implemented.
-No new production CLI feature is required.
+eight-outcome extended selection, opt-in Movers comparison and paired
+baseline/candidate comparison are implemented. No new production CLI feature is
+required.
 
 ## Start with two tests, not a platform
 
@@ -182,6 +183,257 @@ Rerun from the same directory: node '/path/to/tesselate/scripts/check-recovery.m
 ```
 
 The rerun command reproduces the failure from the same checkout.
+
+## Compare two prebuilt targets in one invocation
+
+`scripts/compare-recovery.mjs` accepts two prebuilt checkouts and one selection,
+runs the identical fixtures against each, and writes paired results keyed by
+case. It never builds, switches branches or edits either checkout. Each side is
+an ordinary `check-recovery` run, so every case still gets its own disposable
+sandbox, process group, watchdog and loopback-only dependencies.
+
+```sh
+node scripts/compare-recovery.mjs --baseline "$baseline" --candidate "$candidate"
+node scripts/compare-recovery.mjs --baseline "$baseline" --candidate "$candidate" crash-review
+node scripts/compare-recovery.mjs --baseline "$baseline" --candidate "$candidate" --extended
+node scripts/compare-recovery.mjs --baseline "$baseline" --candidate "$candidate" --extended crash-recovery
+node scripts/compare-recovery.mjs --baseline "$baseline" --candidate "$candidate" --json > paired.jsonl
+node scripts/compare-recovery.mjs --baseline "$baseline" --candidate "$candidate" --out paired.jsonl
+```
+
+The default selection is the quick pair. A positional case, `--extended` and
+`--extended <group>` mean the same as they do for `check-recovery`. Both
+checkouts must already contain `target/debug/tesselate` and the three workflow
+modules; missing prerequisites exit `2` before a case runs.
+
+For a known before/after change whose outcomes differ, declare both
+expectations explicitly:
+
+```sh
+node scripts/compare-recovery.mjs \
+  --baseline "$baseline" --candidate "$candidate" verdict-legacy-cap \
+  --baseline-expect stopped --candidate-expect admitted --json > movers-paired.jsonl
+```
+
+The per-side expectation changes only which workflow outcome counts as a test
+pass. Fixture assertions and required observations are unchanged, so the
+candidate cannot pass by skipping evidence. `--expect` on `check-recovery` is
+now available for any single selected case with the same rule. Without
+different per-side expectations, an outcome change is unexpected and fails the
+comparison even if one side looks cheaper.
+
+### Paired report
+
+`--json` writes exactly one JSON Lines record per selected case to stdout and
+sends the human summary to stderr; `--out` writes the same lines to a file.
+Every record is validated before it is printed, including the embedded
+schema-v2 side records.
+
+Abridged `verdict-legacy-cap` record:
+
+```json
+{
+  "schema_version": 1,
+  "kind": "recovery-comparison",
+  "case": "verdict-legacy-cap",
+  "group": null,
+  "fixture": "verdict-legacy-cap",
+  "fixture_sha256": "d9fc…",
+  "fixture_files_sha256": { "omp/tesselate.test.ts": "8b05…", "…": "…" },
+  "status": "expected-change",
+  "passed": true,
+  "identities": {
+    "baseline": { "revision": "e4d5185…", "binary_sha256": "d8c6…", "workflow_modules_sha256": "6eea…", "fixture_sha256": "d9fc…", "fixture_files_sha256": { "…": "…" } },
+    "candidate": { "revision": "3332128…", "binary_sha256": "6811…", "workflow_modules_sha256": "cdb8…", "fixture_sha256": "d9fc…", "fixture_files_sha256": { "…": "…" } }
+  },
+  "sides": {
+    "baseline": { "path": "…", "command": ["…check-recovery.mjs", "…"], "runs": [{ "exit_code": 0, "signal": null, "error": null, "parse_errors": [] }], "error": null, "parse_errors": [], "trials": ["…full schema-v2 record…"] },
+    "candidate": { "path": "…", "command": ["…"], "runs": [{ "exit_code": 0, "signal": null, "error": null, "parse_errors": [] }], "error": null, "parse_errors": [], "trials": ["…full schema-v2 record…"] }
+  },
+  "rerun": {
+    "baseline": ["…node", "…check-recovery.mjs", "verdict-legacy-cap", "--target", "…", "--json", "--expect", "stopped"],
+    "candidate": ["…", "--expect", "admitted"],
+    "compare": ["…compare-recovery.mjs", "--baseline", "…", "--candidate", "…", "…"]
+  },
+  "elapsed_ms": 13566,
+  "comparison": {
+    "outcome": { "baseline": { "expected": "stopped", "observed": "stopped", "passed": true }, "candidate": { "expected": "admitted", "observed": "admitted", "passed": true }, "changed": true, "declared_change": true, "expected_change": true, "unexpected": [] },
+    "validation": { "baseline": { "passed": null, "outcome": null }, "candidate": { "passed": null, "outcome": null }, "changed": false, "regression": false, "improvement": false },
+    "readiness": { "baseline": { "applied": null }, "candidate": { "applied": null }, "changed": false, "regression": false, "improvement": false },
+    "correctness": { "baseline": { "oracle": null, "evaluation": null, "readiness": null, "status": null, "signal": null, "error": null }, "candidate": { "…": null }, "changed": false, "regression": false, "improvement": false, "grade": { "baseline": null, "candidate": null }, "findings": [] },
+    "work": {
+      "metrics": {
+        "coder_launches": { "baseline": 1, "candidate": 1, "delta": 0, "comparable": true, "unknown_side": null },
+        "reviewer_launches": { "baseline": 3, "candidate": 3, "delta": 0, "comparable": true, "unknown_side": null },
+        "admitted_verdicts": { "baseline": 2, "candidate": 3, "delta": 1, "comparable": true, "unknown_side": null },
+        "mock_provider_calls": { "baseline": 1, "candidate": 2, "delta": 1, "comparable": true, "unknown_side": null },
+        "…": "…"
+      },
+      "reduced": [], "increased": ["admitted_verdicts", "correction_reservations", "mock_provider_calls", "scripted_retry_authorizations"],
+      "unknown": ["receipt_replay_coder_launches", "…"], "inapplicable": [],
+      "same_outcome": false,
+      "savings": { "eligible": false, "claimed": false, "reason": "observed outcome changed" }
+    }
+  },
+  "timing": {
+    "trials": 1, "order": ["baseline-first"],
+    "baseline": { "count": 1, "samples_ms": [5855], "mean_ms": 5855, "median_ms": 5855, "min_ms": 5855, "max_ms": 5855, "range_ms": 0, "stdev_ms": 0 },
+    "candidate": { "count": 1, "samples_ms": [6840], "mean_ms": 6840, "median_ms": 6840, "min_ms": 6840, "max_ms": 6840, "range_ms": 0, "stdev_ms": 0 },
+    "delta_mean_ms": 985, "delta_median_ms": 985,
+    "claim": "descriptive-only", "build_time": "excluded",
+    "note": "Per-case child lifetime only; compilation, runner startup and build time are excluded."
+  },
+  "problems": [],
+  "warnings": []
+}
+```
+
+Full side records remain under `sides.<side>.trials`, so a paired line contains
+everything needed to inspect or rerun either side. `rerun` arrays are ready to
+execute with the same Node, harness and expectations.
+
+| Field | Meaning |
+| --- | --- |
+| `status` | `parity`, `expected-change`, `regression` or `invalid`. |
+| `passed` | True only for `parity` and `expected-change`. |
+| `identities` | Target revision, binary and workflow-module digests, plus the fixed fixture digests. Fixture digests must match across sides. |
+| `sides.<side>.runs` | Exit status, signal and report-parse errors for each trial. |
+| `sides.<side>.trials` | Full schema-v2 case records, one per trial. |
+| `comparison.outcome` | Expected and observed workflow outcome per side; `changed`, `declared_change`, `expected_change` and `unexpected`. |
+| `comparison.validation` | Validation pass/fail and outcome, with `regression` and `improvement`. |
+| `comparison.readiness` | Whether the before-readiness checkpoint was applied, with `regression` and `improvement`. |
+| `comparison.correctness` | Independent-oracle result and grade per side, plus findings such as false readiness. |
+| `comparison.work` | Per-counter values and deltas, retries, launches, votes, replay/resume deltas, and the savings decision. |
+| `timing` | Per-side samples, mean, median, range and standard deviation, order, and the claim label. |
+| `problems`, `warnings` | Machine-readable `{code, severity, side, detail}` entries. Fatal problems fail the pair. |
+
+Work counters are `coder_launches`, `reviewer_launches`, `task_attempts`,
+`review_rounds`, `admitted_verdicts`, `correction_reservations`,
+`mock_provider_calls`, `scripted_retry_authorizations`, `correction_actions`,
+`provider_calls_after_restarts`, the receipt-replay deltas and the
+second-resume deltas. A counter that is `null` on either side has a `null`
+delta and is listed under `unknown`; both sides `null` is listed under
+`inapplicable`. Neither is treated as zero. Coverage and readiness remain
+separate from the test's `passed` flag.
+
+### What counts as a regression or a savings claim
+
+The comparator fails closed on incomparable evidence:
+
+- Different `fixture_sha256`, any different `fixture_files_sha256` entry, or a
+  different fixture label makes the pair `invalid`.
+- Missing, duplicate or unexpected case records, a missing side, unequal trial
+  counts, a schema other than v2, a malformed report or a side that cannot
+  start makes the pair `invalid`.
+- A harness failure, crash, timeout, fixture assertion failure or unexpected
+  workflow stop on either side fails the comparison and keeps whatever side
+  evidence arrived. An expected stop that passed its own checks is not a
+  harness failure.
+- A candidate that loses validation, readiness or independent correctness is a
+  `regression`, even when it stopped earlier or used less work.
+- An outcome change without different per-side expectations is a `regression`.
+- More work for the same outcome is reported as a `work-increase` warning; the
+  pair's counters remain available instead of being hidden.
+
+Savings are claimed only when both sides passed, both have final evidence, both
+observed the same outcome, every compared counter is known on both sides, at
+least one counter decreased, and none increased. Otherwise
+`comparison.work.savings.claimed` is false and `reason` names the blocker
+(`a side failed`, `missing final evidence`, `observed outcome changed`,
+`unknown work counts`, `work increased`, or `no work difference`). Per-counter
+deltas are still reported. A fix that recovers work after an earlier stop is
+not a savings claim when the outcomes differ.
+
+### Timing
+
+Elapsed time is per-case child lifetime, measured by the side run. Compilation,
+runner startup, prerequisite checks and build time are excluded. The comparator
+never makes a speed claim:
+
+- One trial is always labelled `descriptive-only` in the summary and JSON.
+- `--trials <n>` repeats the paired selection on the same host and alternates
+  which side runs first (`baseline-first`, `candidate-first`, …). The report
+  keeps per-trial side records and reports sample count, mean, median, range
+  and standard deviation for each side, plus the mean and median deltas.
+- Repeated timing is labelled `paired-samples-descriptive`. That is descriptive
+  evidence, not a significance test, threshold, dashboard or production-speed
+  estimate.
+- Work counts are compared separately from timing and are the primary evidence
+  for eliminated work.
+
+### Demonstrate the comparison
+
+Using disposable prebuilt worktrees at `e4d5185` (baseline) and `3332128`
+(candidate), as in the Movers section:
+
+```sh
+node scripts/compare-recovery.mjs \
+  --baseline "$baseline" --candidate "$candidate" verdict-legacy-cap \
+  --baseline-expect stopped --candidate-expect admitted --json > movers-paired.jsonl
+```
+
+A local single-trial run produced:
+
+```text
+EXPECTED CHANGE verdict-legacy-cap: outcome stopped -> admitted (declared); work votes 2 -> 3, corrections 1 -> 2, provider 1 -> 2, retries 0 -> 1; unknown: replay_coder, replay_reviewer, replay_rounds, replay_votes, replay_provider; savings none (observed outcome changed)
+  timing 5855 ms vs 6840 ms; single trial, descriptive only (build time excluded)
+SUMMARY 0 parity, 1 expected change, 0 regression, 0 invalid, 1 compared
+```
+
+Both sides passed their own declared expectations and the fixture identities
+matched. The gain is the candidate admitting the recovered review without
+repeating coder or reviewer work; the extra provider call, verdict and
+correction reservation are the recovery work, and no savings or speed claim is
+made because the outcomes differ. The earlier report's failed candidate run
+(`baseline must not offer a retry`) is a fixture failure and produces
+`status: invalid`, never an improvement.
+
+Unchanged-target parity on the extended selection:
+
+```sh
+node scripts/compare-recovery.mjs --baseline "$checkout" --candidate "$checkout" --extended --json > extended-parity.jsonl
+```
+
+```text
+SUMMARY 12 parity, 0 expected change, 0 regression, 0 invalid, 12 compared
+```
+
+Every paired counter delta was zero. The `probe-build-failure` parity case
+remains at `coding` with zero resolutions, and `oracle-missed-defect` reports
+`correctness fail -> fail` on both sides. Timing lines are individually labelled
+descriptive; they are not a performance result.
+
+A deliberately failed side is rejected:
+
+```sh
+node scripts/compare-recovery.mjs --baseline "$checkout" --candidate "$checkout" response-auto \
+  --baseline-expect finished --candidate-expect stopped --json > failed-side.jsonl
+```
+
+```text
+REGRESSION response-auto [malformed-review]: outcome finished; work unchanged (coder 2, reviewer 6, attempts 2, rounds 3, votes 6, corrections 1, retries 0, provider 1); savings none (a side failed)
+  timing 11915 ms vs 12113 ms; single trial, descriptive only (build time excluded)
+  problem: candidate did not meet its expected result (outcome): fixture did not reach expected outcome: stopped (observed finished)
+SUMMARY 0 parity, 0 expected change, 1 regression, 0 invalid, 1 compared
+```
+
+The command exits `1`. The candidate actually finished, so its expected
+`stopped` result failed; the comparator keeps both side records and claims no
+savings from the failed expectation.
+
+The false-readiness control stays visible in the paired output. On
+`oracle-missed-defect`, both sides reach readiness and the independent oracle
+reports `fail`, so the pair is `parity` with findings on both sides:
+
+```text
+PARITY oracle-missed-defect [invalid-implementation]: outcome done; correctness fail -> fail; work unchanged (…); savings none (no work difference)
+  finding: baseline applied readiness to a candidate its independent oracle judged incorrect
+  finding: candidate applied readiness to a candidate its independent oracle judged incorrect
+```
+
+The fixture test passes because it detected false readiness; the comparator does
+not turn that into a candidate improvement, and a candidate that lost a
+previously passing oracle result is a `correctness-regression`.
 
 ## Report schema v2
 
@@ -422,11 +674,20 @@ replay are the evidence of bounded recovery. A faster early stop is not a speedu
 (at the cap, no finish reason). Keep the harness fixed while testing both
 versions. `--target` selects the binary and all three workflow modules from one
 prebuilt checkout; it works with every selection described above and does not
-build or switch branches. `--expect` is specific to this case and declares
-which outcome counts as a test pass. The default for this case is `admitted`.
+build or switch branches. For one selected case, `--expect` declares which
+outcome counts as a test pass without changing fixture assertions. The default
+for this case is `admitted`.
 
 From the simulation branch, using two disposable, prebuilt worktrees at the
-revisions shown:
+revisions shown, compare both sides in one invocation:
+
+```sh
+node scripts/compare-recovery.mjs \
+  --baseline "$baseline" --candidate "$candidate" verdict-legacy-cap \
+  --baseline-expect stopped --candidate-expect admitted --json > movers-paired.jsonl
+```
+
+Individual sides remain available for diagnosis:
 
 ```sh
 node scripts/check-recovery.mjs verdict-legacy-cap --target "$baseline" --expect stopped --json > baseline.jsonl
@@ -680,7 +941,7 @@ target changes stay distinguishable. Validate a saved run with
 | An incident is hard to recreate | Keep a sanitized response shape, trigger, expected receipts and forbidden actions as a named fixture. Regenerate identities and credentials. Never import a live ledger or private transcript. |
 | Fixed cases miss interactions | Add seeded combinations. Save actual fault triggers, logical actors and event order for replay; a seed alone cannot reproduce concurrency. Report divergent or unused triggers. |
 | Real waits dominate a deadline or lease test | Introduce a controllable clock only on that path. Keep a real watchdog. Separate simulated production latency from measured coordinator time. Never change the host clock. |
-| Manual comparisons become repetitive | Automate paired builds and reports, then trends and distributions. Record both successes and stops, sample sizes and unknowns. Avoid a dashboard until it answers a recurring question. |
+| Manual comparisons become repetitive | `compare-recovery.mjs` already runs paired selections and repeated trials. Add trends or distributions only when a recurring question needs them. Record both successes and stops, sample sizes and unknowns. Avoid a dashboard until it answers a recurring question. |
 | Prompt changes pass mocks but fail live | Run a separate opt-in real-model evaluation on the tiny fixture. Use observed usage and latency to calibrate estimates; never make network calls part of the offline default. |
 
 Related: [response correction](response-correction-spec.md) and

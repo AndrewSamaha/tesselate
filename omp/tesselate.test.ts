@@ -1153,7 +1153,8 @@ process.stdout.write(JSON.stringify({type:'result',status:'done',summary,model:'
         assert.equal(state.attempts.find(item => item.id === rejected.attempt_id).outcome,"failed");
         assert.equal((await ext.workflowStatus(config,repo,id)).submission_feedback.filter(item => item.status === "accepted").length,3);
         const finalStatus = await ext.workflowStatus(config,repo,id);
-        if (observeRecovery) report({
+        // The Movers case reports its one final observation through observeMovers.
+        if (observeRecovery && !legacyCap) report({
           point: "final",
           fixture: transition,
           workflow_state: finalStatus.state,

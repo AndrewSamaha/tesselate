@@ -67,6 +67,8 @@ For a quick coordinator regression check, build the debug binary and run:
 node scripts/check-recovery.mjs
 # Any case against a prebuilt checkout:
 node scripts/check-recovery.mjs crash-review --target /path/to/prebuilt/checkout
+# Compare two prebuilt checkouts on identical fixtures:
+node scripts/compare-recovery.mjs --baseline /path/to/baseline --candidate /path/to/candidate
 ```
 
 This uses mock workers, disposable state and real Git. It checks both successful

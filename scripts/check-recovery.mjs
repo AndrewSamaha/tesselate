@@ -11,7 +11,7 @@ import { buildCaseRecord, parseReportLines, receiptReplayDelta, reportSummary, s
 
 class UsageError extends Error {}
 
-const moversCase = 'verdict-legacy-cap';
+export const moversCase = 'verdict-legacy-cap';
 const caseTimeoutMs = 90_000;
 const root = fileURLToPath(new URL('../', import.meta.url));
 const { faultPoint } = createRequire(import.meta.url)(join(root, 'omp/tests/fixtures/faults.cjs'));
@@ -33,7 +33,7 @@ const equals = (key, value) => observation => observation[key] === value;
 const differs = (key, other) => observation => observation[key] !== observation[other];
 const notNull = key => observation => observation[key] !== null && observation[key] !== undefined;
 
-const cases = new Map([
+export const cases = new Map([
   ['response-auto', {
     group: 'malformed-review',
     expect: 'finished',
@@ -240,7 +240,7 @@ const cases = new Map([
   }],
 ]);
 
-const groups = [
+export const groups = [
   { id: 'successful-feature', outcome: 'Successful feature', cases: ['oracle-correct'] },
   { id: 'defect-and-revision', outcome: 'Defect and revision', cases: ['oracle-defect-revision'] },
   { id: 'malformed-review', outcome: 'Malformed review', cases: ['response-auto'] },
@@ -250,8 +250,9 @@ const groups = [
   { id: 'invalid-implementation', outcome: 'Invalid implementation', cases: ['oracle-missed-defect', 'oracle-validation-blocks'] },
   { id: 'exhausted-budget', outcome: 'Exhausted budget', cases: ['response-bound'] },
 ];
-const defaultSelection = ['response-auto', 'verdict-unrepairable'];
-const extendedSelection = groups.flatMap(group => group.cases);
+export const defaultSelection = ['response-auto', 'verdict-unrepairable'];
+export const extendedSelection = groups.flatMap(group => group.cases);
+export const EXPECTED_OUTCOMES = Object.freeze(['done', 'finished', 'stopped', 'idle', 'coding', 'integrating', 'admitted']);
 for (const group of groups) {
   for (const name of group.cases) {
     if (!cases.has(name)) throw new Error(`Extended group ${group.id} references unknown case ${name}.`);
@@ -265,15 +266,31 @@ for (const [name, spec] of cases) {
 if (new Set(groups.map(group => group.id)).size !== groups.length) throw new Error('Duplicate extended group name.');
 if (new Set(groups.flatMap(group => group.cases)).size !== extendedSelection.length) throw new Error('Duplicate extended case name.');
 
+export function selectCases(name, extended) {
+  if (name === moversCase && !extended) return [moversCase];
+  if (extended) {
+    if (name === undefined) return extendedSelection;
+    const group = groups.find(candidate => candidate.id === name);
+    if (!group) throw new UsageError(`Unknown extended group ${JSON.stringify(name)}. Groups: ${groups.map(candidate => candidate.id).join(', ')}`);
+    return group.cases;
+  }
+  if (name !== undefined) {
+    if (!cases.has(name)) throw new UsageError(`Unknown case ${JSON.stringify(name)}. Cases: ${[...cases.keys()].join(', ')}`);
+    return [name];
+  }
+  return defaultSelection;
+}
+
 const usage = `Usage: node scripts/check-recovery.mjs
        node scripts/check-recovery.mjs [--json] [--target <checkout>]
        node scripts/check-recovery.mjs [--json] ${defaultSelection.join(' | ')} [--target <checkout>]
-       node scripts/check-recovery.mjs <case> [--json] [--target <checkout>]
+       node scripts/check-recovery.mjs <case> [--json] [--target <checkout>] [--expect <outcome>]
        node scripts/check-recovery.mjs --extended [--json] [<group>] [--target <checkout>]
        node scripts/check-recovery.mjs ${moversCase} [--json] [--target <checkout>] [--expect stopped|admitted]
        node scripts/check-recovery.mjs --validate-report <report.jsonl>
 Cases: ${[...cases.keys()].join(', ')}
 Extended groups: ${groups.map(group => group.id).join(', ')}
+--expect overrides one selected case's expected outcome: ${EXPECTED_OUTCOMES.join(', ')}.
 Exit codes: 0 all selected cases passed; 1 a case or report failed; 2 invalid invocation or missing prerequisite.`;
 
 function killGroup(group) {
@@ -463,26 +480,14 @@ async function main(args) {
   const [name] = positionals;
   if (values.target === '') throw new UsageError(usage);
   const compareMovers = name === moversCase && !values.extended;
-  if (values.expect !== undefined && (!compareMovers || !['stopped', 'admitted'].includes(values.expect))) {
-    throw new UsageError(usage);
-  }
-  let selection;
-  if (compareMovers) {
-    selection = [moversCase];
-  } else if (values.extended) {
-    if (name === undefined) {
-      selection = extendedSelection;
-    } else {
-      const group = groups.find(candidate => candidate.id === name);
-      if (!group) throw new UsageError(`Unknown extended group ${JSON.stringify(name)}. Groups: ${groups.map(candidate => candidate.id).join(', ')}`);
-      selection = group.cases;
+  const singleCase = name !== undefined && !values.extended;
+  if (values.expect !== undefined) {
+    if (!singleCase) throw new UsageError(`--expect requires exactly one case. ${usage}`);
+    if (!EXPECTED_OUTCOMES.includes(values.expect)) {
+      throw new UsageError(`Unknown expected outcome ${JSON.stringify(values.expect)}. Expected one of: ${EXPECTED_OUTCOMES.join(', ')}`);
     }
-  } else if (name !== undefined) {
-    if (!cases.has(name)) throw new UsageError(`Unknown case ${JSON.stringify(name)}. Cases: ${[...cases.keys()].join(', ')}`);
-    selection = [name];
-  } else {
-    selection = defaultSelection;
   }
+  const selection = selectCases(name, values.extended);
   if (!selection.length) throw new UsageError(`Empty selection. ${usage}`);
   let target;
   try {
@@ -520,7 +525,7 @@ async function main(args) {
       const spec = { name, checks: [], ...(cases.get(name) ?? {}) };
       const start = performance.now();
       const observations = [];
-      const expect = compareMovers ? values.expect ?? 'admitted' : spec.expect;
+      const expect = values.expect ?? (compareMovers ? 'admitted' : spec.expect);
       let failure = null;
       try {
         await runCase(spec, controller.signal, observations, { binary, modulesDir, expect, target });
@@ -537,8 +542,7 @@ async function main(args) {
       const observed = final?.recovery_outcome ?? final?.workflow_state ?? null;
       if (failure !== null) {
         console.error(`FAIL ${name} ${elapsed} ms: ${failure.detail}`);
-        const rerunArgs = compareMovers ? args : [name, ...(json ? ['--json'] : []), ...(values.target ? ['--target', values.target] : [])];
-        const command = [join(root, 'scripts/check-recovery.mjs'), ...rerunArgs];
+        const command = [join(root, 'scripts/check-recovery.mjs'), ...args];
         const quoted = command.map(arg => `'${arg.replaceAll("'", "'\\''")}'`).join(' ');
         console.error(`Rerun from the same directory: node ${quoted}`);
       } else if (!json) {
@@ -576,9 +580,11 @@ async function main(args) {
   }
 }
 
-try {
-  await main(process.argv.slice(2));
-} catch (error) {
-  console.error(error.message);
-  process.exitCode = error instanceof UsageError ? 2 : 1;
+if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
+  try {
+    await main(process.argv.slice(2));
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = error instanceof UsageError ? 2 : 1;
+  }
 }
