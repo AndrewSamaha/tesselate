@@ -662,11 +662,12 @@ export function parseCaseRecords(text, source = 'report') {
 
 export function groupCaseRecords(records, selectedCases, source = 'report') {
   const byCase = new Map(selectedCases.map(name => [name, []]));
-  const problems = [];
+  const runProblems = [];
+  const caseProblems = [];
   const problemsByCase = new Map(selectedCases.map(name => [name, []]));
   for (const record of records) {
     if (!byCase.has(record.case)) {
-      problems.push({
+      runProblems.push({
         code: 'unexpected-record', severity: FATAL, side: source,
         detail: `${source} has a record for unselected case ${JSON.stringify(record.case)}`,
       });
@@ -677,18 +678,18 @@ export function groupCaseRecords(records, selectedCases, source = 'report') {
   for (const [name, list] of byCase) {
     if (!list.length) {
       const problem = { code: 'missing-record', severity: FATAL, side: source, detail: `${source} has no record for ${name}` };
-      problems.push(problem);
+      caseProblems.push(problem);
       problemsByCase.get(name).push(problem);
     } else if (list.length > 1) {
       const problem = {
         code: 'duplicate-record', severity: FATAL, side: source,
         detail: `${source} has ${list.length} records for ${name}`,
       };
-      problems.push(problem);
+      caseProblems.push(problem);
       problemsByCase.get(name).push(problem);
     }
   }
-  return { byCase, problems, problemsByCase };
+  return { byCase, problems: [...runProblems, ...caseProblems], problemsByCase, runProblems };
 }
 
 function invalid(path, message) {
