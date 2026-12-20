@@ -1,7 +1,8 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { accessSync, constants, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { accessSync, constants, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,6 +11,7 @@ import { parseArgs } from 'node:util';
 const moversCase = 'verdict-legacy-cap';
 const caseTimeoutMs = 90_000;
 const root = fileURLToPath(new URL('../', import.meta.url));
+const { faultPoint } = createRequire(import.meta.url)(join(root, 'omp/tests/fixtures/faults.cjs'));
 const fixture = `
 import {runReasoningSmoke} from './omp/tesselate.test.ts';
 const [binary, name, modulesDir, expect, capacity] = process.argv.slice(1);
@@ -137,6 +139,8 @@ const cases = new Map([
     checks: [
       check('recovery completes', equals('workflow_state', 'done')),
       check('the injected fault actually fired', equals('fault_fired', true)),
+      check('the recorded trigger names this scenario and injection point', observation =>
+        observation.fault_scenario === name && observation.fault_point === faultPoint(name)),
       check('second resume changes nothing', equals('second_resume_inert', true)),
       check('two review rounds', equals('review_rounds', 2)),
       check('exactly one persisted vote per reviewer per round', observation => observation.admitted_verdicts === 4
@@ -366,9 +370,16 @@ function reportIdentity(target, binary) {
     return hash.digest('hex');
   };
   const head = spawnSync('git', ['rev-parse', '--verify', 'HEAD'], { cwd: target, encoding: 'utf8' });
+  const fixtureFiles = [
+    'omp/tesselate.test.ts',
+    ...readdirSync(join(root, 'omp/tests/fixtures')).filter(name => /\.(?:cjs|ts)$/.test(name)).map(name => `omp/tests/fixtures/${name}`),
+    ...readdirSync(join(root, 'omp/oracles')).filter(name => name.endsWith('.cjs')).map(name => `omp/oracles/${name}`),
+  ].sort();
   return {
     revision: head.status === 0 ? head.stdout.trim() : null,
-    fixture_sha256: digest([join(root, 'omp/tesselate.test.ts')]),
+    fixture_sha256: digest(fixtureFiles.map(name => join(root, name))),
+    fixture_files_sha256: Object.fromEntries(fixtureFiles.map(name =>
+      [name, createHash('sha256').update(readFileSync(join(root, name))).digest('hex')])),
     binary_sha256: createHash('sha256').update(readFileSync(binary)).digest('hex'),
     workflow_modules_sha256: digest(['tesselate.ts', 'workflow.ts', 'roles.ts'].map(name => join(target, 'omp', name))),
     node_version: process.version,
