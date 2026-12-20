@@ -1496,6 +1496,34 @@ fn scoped_resolution_uses_the_registered_review_policy() {
 }
 
 #[test]
+fn stale_controller_projection_cannot_replace_a_newer_record() {
+    let f = Fixture::new();
+    f.initialize(Phase::Implementation);
+    let (run, _): (Run, i64) = f
+        .db
+        .load(EntityKind::Run, &f.run.0.to_string())
+        .unwrap()
+        .unwrap();
+    let projection = |revision: u64, error: &str| {
+        json!({
+            "version": 1,
+            "run_id": f.run,
+            "project_id": run.project_id,
+            "controller_revision": revision,
+            "error": error,
+        })
+    };
+    f.command(Command::RecordProjection {
+        record: projection(2, "newer"),
+    });
+    f.command(Command::RecordProjection {
+        record: projection(1, "stale"),
+    });
+    let state = f.state();
+    assert_eq!(state.controller_record.unwrap()["error"], "newer");
+}
+
+#[test]
 fn amendment_cannot_discard_a_live_validation_projection() {
     let f = Fixture::new();
     f.initialize(Phase::Implementation);

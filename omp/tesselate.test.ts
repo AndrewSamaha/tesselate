@@ -1151,6 +1151,7 @@ min_independent_reviewers = ${reviewerMinimum}
         assert.equal(state.attempts.find(item => item.id === rejected.attempt_id).outcome,"failed");
         assert.equal((await ext.workflowStatus(config,repo,id)).submission_feedback.filter(item => item.status === "accepted").length,3);
         const finalStatus = await ext.workflowStatus(config,repo,id);
+        assert.equal(finalStatus.state, "idle", `The truncated correction pauses without a stale stopped error: ${JSON.stringify(finalStatus.status?.blocked ?? finalStatus.status)}`);
         // The Movers case reports its one final observation through observeMovers.
         if (observeRecovery && !legacyCap) report({
           point: "final",

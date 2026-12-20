@@ -890,6 +890,25 @@ pub fn execute(
             .load::<ControllerRecord>(EntityKind::ControllerRecord, &run.id.0.to_string())
             .map_err(storage)?;
         if let Some((p, _)) = &prior {
+            let prior_revision = p
+                .record
+                .get("controller_revision")
+                .and_then(Value::as_u64);
+            let incoming_revision = record.get("controller_revision").and_then(Value::as_u64);
+            if let (Some(prior_revision), Some(incoming_revision)) =
+                (prior_revision, incoming_revision)
+            {
+                if incoming_revision <= prior_revision {
+                    // A delayed save from a superseded controller must not
+                    // overwrite the newer projection it was racing.
+                    state.controller_record = Some(p.record.clone());
+                    return Ok(Mutation {
+                        value: state,
+                        event_id: p.event_id,
+                        replayed: true,
+                    });
+                }
+            }
             if &p.record == record {
                 return Ok(Mutation {
                     value: state,
