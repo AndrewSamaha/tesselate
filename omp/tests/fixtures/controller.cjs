@@ -4,7 +4,7 @@
 // that actually fired and exits with the fixture's crash status.
 const { readFileSync, readdirSync } = require("node:fs");
 const { join } = require("node:path");
-const { faultPoint, recordFaultTrigger } = require("./faults.cjs");
+const { faultPoint, faultOccurrence, recordFaultTrigger } = require("./faults.cjs");
 
 const ui = {
   input: async () => { throw Error("Unexpected input"); },
@@ -29,11 +29,13 @@ async function main() {
   const { config, repo, spec, graph, scenario, extension } = JSON.parse(readFileSync(optionsPath, "utf8"));
   const ext = await import(extension);
   if (mode === "start") {
-    const expected = faultPoint(scenario);
+    const expected = faultPoint(scenario), occurrence = faultOccurrence(scenario);
+    let seen = 0;
     ext.setFaultInjectorForTests(point => {
       if (point !== expected) return;
+      if (++seen !== occurrence) return;
       if (point === "during-validation:validation") waitForValidationStart(config.state_dir);
-      recordFaultTrigger(config.state_dir, scenario, point);
+      recordFaultTrigger(config.state_dir, scenario, point, seen);
       process.exit(93);
     });
     await ext.startFeature(config, repo, spec, ui, undefined, { graph });

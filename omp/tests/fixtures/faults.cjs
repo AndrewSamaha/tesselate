@@ -5,41 +5,62 @@ const { readFileSync, writeFileSync } = require("node:fs");
 const { join } = require("node:path");
 
 const triggerFile = "fixture-fault-trigger.json";
-const faultPoints = Object.freeze({
-  "crash-review": "after-review-submission",
-  "crash-disposition": "after-finding-disposition",
-  "crash-correction-dispatch": "after-finding-disposition",
-  "crash-brief-pin": "after-correction-brief-pin",
-  "crash-validation-reservation": "after-validation-reservation:validation",
-  "crash-validation-live": "during-validation:validation",
-  "crash-terminal-failure": "after-terminal-projection:reviewer",
-  "crash-reservation-commit": "after-reservation-commit:coder",
-  "crash-launch-commit": "after-attempt-launch-commit:coder",
-  "crash-terminal-projection": "after-terminal-projection:coder",
-  "crash-ack": "after-terminal-receipt:coder",
-  "crash-final-ack": "after-acknowledgment:coder",
-  "crash-reserve": "after-attempt-reservation:coder",
-  "crash-validation": "after-validation-evidence",
-  "crash-complete": "after-run-completion",
-  "global-stop": "after-attempt-reservation:coder",
-  "stock-unknown": "after-terminal-receipt:coder",
+// A scenario names one injection point and, when a workflow reaches the same
+// point repeatedly, which occurrence is the crash. Several scenarios may share
+// a point; the recorded scenario keeps them distinct.
+const faultScenarios = Object.freeze({
+  "crash-review": { point: "after-review-submission" },
+  "crash-disposition": { point: "after-finding-disposition" },
+  "crash-correction-dispatch": { point: "after-finding-disposition" },
+  "cross-round": { point: "after-finding-disposition", occurrence: 2 },
+  "two-corrections": { point: "after-finding-disposition", occurrence: 2 },
+  "shared-regression-crash": { point: "before-regression-evidence" },
+  "shared-regression-legacy": { point: "before-regression-evidence" },
+  "driver-repair": { point: "before-regression-evidence" },
+  "crash-brief-pin": { point: "after-correction-brief-pin" },
+  "crash-validation-reservation": { point: "after-validation-reservation:validation" },
+  "crash-validation-live": { point: "during-validation:validation" },
+  "crash-terminal-failure": { point: "after-terminal-projection:reviewer" },
+  "crash-reservation-commit": { point: "after-reservation-commit:coder" },
+  "crash-launch-commit": { point: "after-attempt-launch-commit:coder" },
+  "crash-terminal-projection": { point: "after-terminal-projection:coder" },
+  "crash-ack": { point: "after-terminal-receipt:coder" },
+  "crash-final-ack": { point: "after-acknowledgment:coder" },
+  "crash-reserve": { point: "after-attempt-reservation:coder" },
+  "crash-validation": { point: "after-validation-evidence" },
+  "crash-complete": { point: "after-run-completion" },
+  "global-stop": { point: "after-attempt-reservation:coder" },
+  "stock-unknown": { point: "after-terminal-receipt:coder" },
 });
+const faultPoints = Object.freeze(Object.fromEntries(
+  Object.entries(faultScenarios).map(([scenario, fault]) => [scenario, fault.point])));
+
+function faultScenario(scenario) {
+  if (typeof scenario !== "string" || !scenario) throw new Error("A named fault scenario is required");
+  const fault = faultScenarios[scenario];
+  if (!fault) throw new Error(`Unknown fault scenario: ${scenario}`);
+  return { point: fault.point, occurrence: fault.occurrence ?? 1 };
+}
 
 function faultPoint(scenario) {
-  if (typeof scenario !== "string" || !scenario) throw new Error("A named fault scenario is required");
-  const point = faultPoints[scenario];
-  if (!point) throw new Error(`Unknown fault scenario: ${scenario}`);
-  return point;
+  return faultScenario(scenario).point;
+}
+
+function faultOccurrence(scenario) {
+  return faultScenario(scenario).occurrence;
 }
 
 function triggerPath(stateDir) {
   return join(stateDir, triggerFile);
 }
 
-function recordFaultTrigger(stateDir, scenario, point) {
-  const expected = faultPoint(scenario);
+function recordFaultTrigger(stateDir, scenario, point, occurrence = faultOccurrence(scenario)) {
+  const { point: expected, occurrence: expectedOccurrence } = faultScenario(scenario);
   if (point !== expected) throw new Error(`Fault ${scenario} fired at ${point}, expected ${expected}`);
-  const record = { scenario, point, pid: process.pid, at: new Date().toISOString() };
+  if (occurrence !== expectedOccurrence) {
+    throw new Error(`Fault ${scenario} fired on occurrence ${occurrence}, expected ${expectedOccurrence}`);
+  }
+  const record = { scenario, point, occurrence, pid: process.pid, at: new Date().toISOString() };
   // wx keeps a second injection in the same run from silently overwriting evidence.
   writeFileSync(triggerPath(stateDir), JSON.stringify(record) + "\n", { flag: "wx" });
   return record;
@@ -56,12 +77,18 @@ function readFaultTrigger(stateDir) {
 }
 
 function verifyFaultTrigger(stateDir, scenario) {
-  const expected = faultPoint(scenario);
+  const { point: expected, occurrence: expectedOccurrence } = faultScenario(scenario);
   const trigger = readFaultTrigger(stateDir);
   if (!trigger) throw new Error(`Fault ${scenario} did not fire at ${expected}: no trigger was recorded`);
   if (trigger.scenario !== scenario) throw new Error(`Fault trigger names scenario ${trigger.scenario}, expected ${scenario}`);
   if (trigger.point !== expected) throw new Error(`Fault ${scenario} fired at ${trigger.point}, expected ${expected}`);
+  if (trigger.occurrence !== expectedOccurrence) {
+    throw new Error(`Fault ${scenario} fired on occurrence ${trigger.occurrence}, expected ${expectedOccurrence}`);
+  }
   return trigger;
 }
 
-module.exports = { faultPoints, faultPoint, triggerPath, recordFaultTrigger, readFaultTrigger, verifyFaultTrigger };
+module.exports = {
+  faultScenarios, faultPoints, faultScenario, faultPoint, faultOccurrence,
+  triggerPath, recordFaultTrigger, readFaultTrigger, verifyFaultTrigger,
+};
