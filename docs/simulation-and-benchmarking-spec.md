@@ -373,15 +373,67 @@ The extended cases reuse the existing `happy-path`, `response-auto`,
 `verdict-truncated` fixtures. Check what each actually proves before adding an
 assertion; a process exit alone is not coverage.
 
-## Shared response mutations
+## Shared worker, fault and evidence helpers
 
 The mock reviewer uses `omp/tests/fixtures/review-mutations.cjs` for the
 recurring omitted-array, missing-assessment and contradictory-verdict cases.
 The helper copies the response, rejects mismatched inputs, and does not supply
-expected coordinator outcomes. The quick-check fixture digest covers the helper
-as well as the workflow fixture, so a benchmark report identifies both inputs.
-Run `bun omp/tests/review-mutations.test.ts` for the local mutation checks and
-the relevant recovery scenarios for coordinator behavior.
+expected coordinator outcomes.
+
+The scripted worker lives in `omp/tests/fixtures/worker.cjs`; every smoke
+fixture installs that one file as `omp`. Each launch record carries the
+coordinator's session directory, so evidence checks use the durable worker
+label instead of parsing user-facing prompt prose.
+
+`omp/tests/fixtures/faults.cjs` maps a named scenario to exactly one injection
+point and records the point, scenario and PID when it fires.
+`verifyFaultTrigger` rejects a missing trigger, a trigger from another scenario
+and a trigger at an unexpected point. `crash-disposition` and
+`crash-correction-dispatch` share an injection point; the recorded scenario
+keeps them distinct. `omp/tests/fixtures/controller.cjs` injects that fault and
+exits with the fixture crash status only after the trigger is recorded.
+
+`omp/tests/fixtures/evidence.cjs` reads worker launches, tasks, review rounds,
+verdicts and the supervision ledger. Its checks return explicit problems for
+duplicate votes, missing or duplicate reviewer launches, missing successful
+ledger attempts, non-independent reviewers, the wrong number of rounds and
+replayed work. Crash reports include the scenario and point that actually
+fired, not just a boolean.
+
+Run `bun test omp/tests` for the helper and mutation checks; the relevant
+recovery scenarios still exercise coordinator behavior.
+
+### Adding a named incident
+
+1. Put the scripted worker behavior in `worker.cjs`, or the response change in
+   an input-checked mutation. Pass behavior inputs, never the expected
+   coordinator outcome.
+2. Register the case in `omp/run-tests.ts` and, when it belongs to the extended
+   selection, add it to its group in `scripts/check-recovery.mjs` with the
+   observations that prove the outcome.
+3. For a crash, add the scenario to `faults.cjs`. Reuse an injection point when
+   the platform hook is the same; the recorded scenario must still be unique.
+4. Use the `evidence.cjs` readers and checks instead of ad hoc JSON parsing.
+   Required evidence is the trigger scenario and point, both launch and ledger
+   identity, one dispatch and one persisted vote per reviewer per round,
+   independent reviewers, the exact number of rounds, and unchanged launches,
+   verdicts and rounds after a second resume or receipt replay.
+5. Add a negative control for any new check. `bun omp/tests/simulation-helpers.test.ts`
+   must keep missing triggers, cross-scenario triggers, duplicate votes,
+   missing or reused launches and replayed evidence failing.
+
+Forbidden: writing passing verdicts on the coordinator's behalf, putting
+expected coordinator outcomes in worker inputs, treating a missing trigger or
+an unrelated nonzero exit as a simulated crash, parsing launch prose when a
+durable identifier exists, adding a generic scenario DSL, changing the
+production CLI, adding a mock platform, calling live models, or using installed
+bridges and real project state.
+
+The JSON report's `fixture_sha256` covers the test module, every
+`omp/tests/fixtures/*.{cjs,ts}` helper and every `omp/oracles/*.cjs` input;
+`fixture_files_sha256` lists each file separately. Workflow modules remain
+identified by `workflow_modules_sha256`, so fixture and target changes stay
+distinguishable.
 
 ## Expand only when the simpler approach falls short
 

@@ -1,0 +1,208 @@
+#!/usr/bin/env node
+if(process.argv.includes('--help')){console.log('Fixture stock CLI: -p --cwd --session-dir --tools');process.exit(0);}
+const fs=require('node:fs'),cp=require('node:child_process'),path=require('node:path'),crypto=require('node:crypto');
+const {mutateReview}=require(path.join(__dirname,'review-mutations.cjs'));
+const a=process.argv.slice(2),cwd=a[a.indexOf('--cwd')+1],prompt=a[a.length-1];
+const role=prompt.startsWith('Independent planner')?'planner':prompt.startsWith('Select a Tesselate plan')?'plan selector':
+  prompt.startsWith('Independent UI/UX designer')?'UX designer':prompt.startsWith('Reconcile Tesselate architecture')?'design reconciler':
+  prompt.startsWith('Compare alternate')?'comparison':prompt.startsWith('Independent reviewer')?'reviewer':
+  prompt.startsWith('Advisory assignment')?'advisory':prompt.startsWith('Reasoning supervisor checkpoint')?'supervisor':'coder';
+const session=a[a.indexOf('--session-dir')+1];
+const slot=path.basename(session).match(/^session-candidate-([ab])-/)?.[1];
+const start=cp.execFileSync('git',['-C',cwd,'rev-parse','HEAD'],{encoding:'utf8'}).trim();
+const brief=prompt.split('\n').find(line=>line.startsWith('Agreed UX brief: '))?.slice('Agreed UX brief: '.length);
+fs.appendFileSync(path.join(process.env.FIXTURE_STATE,'worker-launches.jsonl'),JSON.stringify({role,cwd,session,slot,start,brief,readOnly:a.includes('--tools=read,grep,glob'),workerEnv:process.env.TESSELATE_WORKER,prompt:process.env.FIXTURE_SUPERVISION==='1'?prompt:undefined,model:a[a.indexOf('--model')+1],correction:role==='coder'?prompt.split('Controller-approved current correction/clarification for this attempt (not evidence of completion): ')[1]?.split('\n')[0]:undefined})+'\n');
+const round = Number(prompt.match(/round (\d+)/)?.[1] ?? 1);
+const custom = process.env.FIXTURE_CUSTOM_WORKFLOW==='1';
+if(process.env.FIXTURE_SUPERVISION==='1') {
+  const events=path.join(process.env.FIXTURE_STATE,'execution-events.jsonl');
+  fs.appendFileSync(events,JSON.stringify({kind:'start',role,cwd,at:Date.now()})+'\n');
+  process.on('exit',()=>fs.appendFileSync(events,JSON.stringify({kind:'end',role,cwd,at:Date.now()})+'\n'));
+  const ack=prompt.match(/TESSELATE_ACK ([0-9a-f]{64})/);
+  if(ack && process.env.FIXTURE_MISSING_ACK!=='1') process.stdout.write('TESSELATE_ACK '+(process.env.FIXTURE_BAD_ACK==='1'?'0'.repeat(64):ack[1])+'\n');
+  if(role==='coder' && process.env.FIXTURE_CANCEL==='1'){fs.writeFileSync(path.join(cwd,'partial.txt'),'preserved partial work');setInterval(()=>{},1000);return;}
+  if(role==='reviewer' && process.env.FIXTURE_SOFT==='1'){console.log(JSON.stringify({passed:false,summary:'Incomplete under initial prompt soft budget',findings:[],unverified:['Remaining acceptance probe']}));process.exit(0);}
+  if(role==='reviewer' && process.env.FIXTURE_TIMEOUT==='1'){process.on('SIGTERM',()=>{console.log(JSON.stringify({passed:true,summary:'Late graceful final response',findings:[]}));process.exit(0);});setInterval(()=>{},1000);return;}
+  if(role==='reviewer') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,1000);
+}
+if(role==='supervisor') {
+  const packet=JSON.parse(prompt.split('Current immutable specification and scoped evidence: ')[1].split('\n')[0]);
+  if(process.env.FIXTURE_REASONING_RETRIEVAL==='1' && packet.evidence.artifact_manifest.length) {
+    const parts=process.env.FIXTURE_RETRIEVAL_NOTES==='1'?7:3;
+    const known=Array.from({length:parts},(_,i)=>'Handoff part '+i+' verified').filter(marker=>prompt.includes(marker));
+    const next=process.env.FIXTURE_RETRIEVAL_REPEAT==='1'?0:Array.from({length:parts},(_,i)=>i).find(i=>!prompt.includes('Handoff part '+i+' verified'));
+    if(next!==undefined) {
+      console.log(JSON.stringify({retrieval_request:{artifact_id:packet.evidence.artifact_manifest[0].id,offset:next*8192,length:8192},
+        ...(process.env.FIXTURE_RETRIEVAL_NOTES==='1'?{carry_forward:known.join('; ')}:{})}));
+      process.exit(0);
+    }
+  }
+  const carried=process.env.FIXTURE_CORRECTION_DISPATCH==='1' && packet.evidence.reason==='before-implementation' ? packet.evidence.unresolved_groups : [];
+  const findings=carried.length?carried.flatMap(g=>g.finding_ids.map(id=>({id}))):packet.evidence.reviews.flatMap(r=>r.findings);
+  const ask=(process.env.FIXTURE_ESCALATE==='1' && packet.evidence.reason==='before-implementation' || process.env.FIXTURE_FIXTURE_AMBIGUITY==='1' && packet.evidence.reason==='reviews-complete') && !packet.evidence.prior_decisions.some(d=>d.human_answer);
+  const clarify=process.env.FIXTURE_CLARIFICATION==='1' && packet.evidence.reason==='before-implementation' && !packet.evidence.dispatch_only;
+  const resumeReconciliation=process.env.FIXTURE_RESUME_RECONCILIATION==='1';
+  const humanChoices=(packet.evidence.prior_decisions ?? []).filter(d=>d.human_answer).map(d=>d.human_answer.choice);
+  const releasedPause=packet.evidence.operational_recovery?.some(r=>r.human_source && r.released_holds.length);
+  const repeatFailure=process.env.FIXTURE_LOOSE_RECOVERY==='1' && packet.evidence.reason==='workflow-failure' && packet.evidence.prior_decisions.some(d=>d.summary.includes('clearance missing'));
+  const malformedMarker=path.join(process.env.FIXTURE_STATE,'malformed-recovery.marker');
+  if(process.env.FIXTURE_RECOVERY_MALFORMED==='1' && packet.evidence.reason==='reviews-complete' && releasedPause && (process.env.FIXTURE_RECOVERY_ALWAYS_MALFORMED==='1' || !fs.existsSync(malformedMarker))) {
+    fs.writeFileSync(malformedMarker,'one invalid assessment');process.stdout.write('{"checkpoint_id":');process.exit(0);
+  }
+  const recoveryQuestion={action:'escalate',question:{question:'Continue this run after the controller diagnosis?',choices:['hold','continue-after-diagnosis'],recommendation:'hold',rationale:'Only the human may clear the hold; a retry reason is not an answer',blocked:'implementation'}};
+  const readinessReviews=packet.evidence.reviews;
+  const missingReadiness=packet.evidence.reason==='before-readiness' && (!readinessReviews.length || readinessReviews.some(r=>
+    !r.id || !r.task_id || !r.round_id || !r.candidate?.commit_id || !r.task_author || r.reviewer===r.task_author || !r.passed || r.findings.length || r.unverified?.length ||
+    new Set(readinessReviews.filter(other=>other.task_id===r.task_id).map(other=>other.reviewer)).size < r.required_reviewers));
+  const decision=process.env.FIXTURE_DELEGATED_POLICY==='1' && packet.evidence.reason==='workflow-failure'?{action:'stop'}:repeatFailure?{action:'stop'}:resumeReconciliation && (packet.evidence.reason==='workflow-failure' || (packet.evidence.reason==='after-human' && humanChoices.at(-1)==='hold'))?recoveryQuestion:resumeReconciliation && packet.evidence.reason==='after-human'?{action:'continue'}:resumeReconciliation && packet.evidence.reason==='reviews-complete' && humanChoices.at(-1)!=='continue-after-diagnosis' && !releasedPause?{action:'stop'}:clarify?{action:'correct',goal:'Preserve the accepted README and implement only the acceptance artifact',required_checks:['Run the approved verification command; retain README unchanged']}:ask?{action:'escalate',question:{question:'Should selection behavior stay unchanged?',choices:['preserve','change'],recommendation:'preserve',rationale:'Product behavior must be decided by the human',blocked:'implementation'}}:packet.evidence.reason==='before-readiness'?{action:missingReadiness?'stop':'ready'}:findings.length?{action:'correct',goal:process.env.FIXTURE_ORACLE_CASE==='oracle-defect-revision'?'Accept the inclusive shipping weight limit of 10':process.env.FIXTURE_FIXTURE_REPAIR==='1'?'Repair the seed assertion to the accepted lowercase literal without changing behavior; requirement acceptance':'Include the accepted text without expanding scope',required_checks:process.env.FIXTURE_ORACLE_CASE==='oracle-defect-revision'?['Verify weight 10 before and after correction']:['Verify the missing acceptance phrase before correction and its presence after correction']}:{action:'continue'};
+  process.stdout.write(JSON.stringify({checkpoint_id:packet.checkpoint_id,spec_revision:packet.spec_revision,evidence_version:packet.evidence_version,candidate:packet.candidate,decision,finding_groups:carried.length?carried.map(({action_id,...group})=>group):findings.length?(process.env.FIXTURE_MULTI_GROUP==='1'?findings.map(f=>({requirement_id:'acceptance',finding_ids:[f.id],classification:'implementation_defect',resolution:'correction-required',evidence_refs:[]})):[{requirement_id:'acceptance',finding_ids:findings.map(f=>f.id),classification:'implementation_defect',resolution:'correction-required',evidence_refs:[]}]):[],summary:missingReadiness?'Readiness requires the recorded, candidate-bound independent review verdicts.':process.env.FIXTURE_LOOSE_RECOVERY==='1' && decision.action==='stop'?'Operational clearance missing from review packet.':'Scoped assessment of the supplied immutable specification.'})+'\n');
+} else if(role==='planner') {
+  const proposal=prompt.match(/^Independent planner ([AB])/)[1];
+  if(proposal==='B' && process.env.FIXTURE_BAD_PLANNER==='1') {
+    process.stdout.write('Incomplete proposal.\n');
+  } else {
+    process.stdout.write(JSON.stringify({approach:'Proposal '+proposal,steps:['Write feature.txt'],verification:['Assert feature.txt is committed'],risks:[]})+'\n');
+  }
+} else if(role==='plan selector') {
+  if(!prompt.includes('Proposal A')||!prompt.includes('Proposal B')) throw Error('Plan selection needs both proposals.');
+  process.stdout.write(JSON.stringify({recommendation:'B',reason:'Plan B directly verifies the acceptance criterion.'})+'\n');
+} else if(role==='UX designer') {
+  const revised=prompt.includes('Wait for server acceptance');
+  if(revised && !prompt.includes('Show immediate success')) throw Error('UX revision needs its original brief.');
+  process.stdout.write(JSON.stringify({flow:['Submit the action'],states:[revised?'Show success only after acceptance':'Show immediate success'],verification:['Observe feedback after submitting']})+'\n');
+} else if(role==='design reconciler') {
+  if(!prompt.includes('Proposal A')||!prompt.includes('Proposal B')) throw Error('UX reconciliation needs both plans.');
+  const checklist=prompt.includes('Draft a concise UX checklist');
+  const final=prompt.includes('One revision has been requested');
+  if(final && !prompt.includes('Show success only after acceptance')) throw Error('Final reconciliation needs revised UX.');
+  if(!checklist && !final && !prompt.includes('Show immediate success')) throw Error('Reconciliation needs the initial UX.');
+  const decision=final && prompt.includes('Blocked UI fixture') ? {status:'blocked',reason:'Approved spec leaves acceptance feedback ambiguous'} :
+    !checklist && !final ? {status:'revise',target:'ux',reason:'Wait for server acceptance'} :
+    {status:'ready',recommendation:'B',reason:'Plan B directly verifies the acceptance criterion.',
+      ux:{flow:['Submit the action'],states:[checklist?'Keep existing feedback':'Show success only after acceptance'],verification:['Observe feedback after submitting']}};
+  process.stdout.write(JSON.stringify(decision)+'\n');
+} else if(role==='advisory') {
+  const contract = prompt.startsWith('Advisory assignment scout ') && prompt.includes('Read the contract');
+  const compatibility = prompt.startsWith('Advisory assignment check ') && prompt.includes('Inspect current behavior');
+  if (!contract && !compatibility) throw Error('Advisory assignment needs its graph brief.');
+  const parts=process.env.FIXTURE_RETRIEVAL_NOTES==='1'?7:3;
+  const artifact=Array.from({length:parts},(_,i)=>(i===0?'# Accepted artifact\n':'')+'Handoff part '+i+' verified\n').map((part,i)=>part.padEnd(i===parts-1?103:8192,'.')).join('');
+  const hash=crypto.createHash('sha256').update(JSON.stringify(artifact)).digest('hex');
+  const h=crypto.createHash('sha256').update(path.basename(path.dirname(cwd))+':check:1:'+hash).digest('hex').slice(0,32);
+  const unrelated=[h.slice(0,8),h.slice(8,12),h.slice(12,16),h.slice(16,20),h.slice(20)].join('-');
+  process.stdout.write(JSON.stringify({summary:(contract?'Use feature.txt as the acceptance artifact.':'Keep the original README unchanged.')+(process.env.FIXTURE_REASONING_RETRIEVAL==='1'?' Prose-only UUID is not authorization: '+unrelated:''),...(process.env.FIXTURE_REASONING_RETRIEVAL==='1'?{artifact}:{})})+'\n');
+} else if(role==='coder') {
+  if(process.env.FIXTURE_CLARIFICATION==='1' && !prompt.includes('Controller-approved current correction/clarification for this attempt')) throw Error('Applied initial clarification must actually reach the coder prompt');
+  if(custom && !prompt.startsWith('Implement Tesselate task')) throw Error('Expected a coder assignment.');
+  if(!custom && (!prompt.includes('Supervisor-selected implementation plan: {"approach":"Proposal B"')||prompt.includes('Proposal A'))) {
+    throw Error('Expected only the selected proposal in the coder brief.');
+  }
+  if (custom && prompt.includes('Your assignment (Integrator)')) {
+    const tips = prompt.match(/integrate the exact contribution commits ([0-9a-f]+), ([0-9a-f]+)/)?.slice(1);
+    if (!tips || tips.length !== 2) throw Error('Integrator needs the two captured contribution commits.');
+    for (const tip of tips) cp.execFileSync('git',['-C',cwd,'-c','user.name=Fixture Integrator','-c','user.email=integrator@example.invalid','merge','--no-ff','--no-edit',tip]);
+    process.stdout.write('Merged both contributions.\n');
+    process.exit(0);
+  }
+  if (custom && (!prompt.includes('Use feature.txt as the acceptance artifact.') || prompt.includes('Keep the original README unchanged.'))) {
+    throw Error('Implementer must see only the selected plan.');
+  }
+  const file = custom && prompt.includes('Your assignment (Notes implementer)') ? 'notes.txt' : 'feature.txt';
+  fs.writeFileSync(path.join(cwd,file),round===1?'implemented in task worktree\n':'feature.txt is committed (review correction)'+(round===2 && process.env.FIXTURE_MULTI_DEFECT==='1'?' BAD':'')+'\n');
+  if(slot) fs.appendFileSync(path.join(cwd,'feature.txt'),'Candidate '+slot+'\n');
+  if(slot==='a' && process.env.FIXTURE_REJECT_CANDIDATE_A==='1') {
+    fs.appendFileSync(path.join(cwd,'README.md'),'Out-of-scope candidate change\n');
+    cp.execFileSync('git',['-C',cwd,'add','README.md']);
+  }
+  if(round>=3 && process.env.FIXTURE_SUPERVISION==='1'){fs.writeFileSync(path.join(cwd,'regression.test.cjs'),"require('node:assert/strict').match(require('node:fs').readFileSync('feature.txt','utf8'),/feature.txt is committed/);\n");cp.execFileSync('git',['-C',cwd,'add','regression.test.cjs']);}
+  if (process.env.FIXTURE_ORACLE_CASE === 'oracle-defect-revision' && round > 1 && !prompt.includes('Accept the inclusive shipping weight limit of 10')) throw Error('The correction brief must identify the boundary defect.');
+  if (process.env.FIXTURE_ORACLE_CASE) {
+    const op = process.env.FIXTURE_ORACLE_CASE === 'oracle-correct' || (process.env.FIXTURE_ORACLE_CASE === 'oracle-defect-revision' && round > 1) ? '<=' : '<';
+    fs.writeFileSync(path.join(cwd,'shipping.cjs'),'exports.isAllowedWeight = n => Number.isFinite(n) && n >= 0 && n '+op+' 10;\n');
+    cp.execFileSync('git',['-C',cwd,'add','shipping.cjs']);
+    fs.writeFileSync(path.join(cwd,file),'feature.txt is committed (review correction)\n');
+  }
+  const regressionCase = process.env.FIXTURE_REGRESSION_CASE;
+  if (regressionCase === 'probe-build-failure') {
+    fs.writeFileSync(path.join(cwd,'fixture-module.cjs'),round===1?'module.exports = ;\n':'module.exports = true;\n');
+    cp.execFileSync('git',['-C',cwd,'add','fixture-module.cjs']);
+  }
+  if(process.env.FIXTURE_NEW_REGRESSION==='1' && round>1) {
+    const brief=JSON.parse(prompt.split('Controller-approved current correction/clarification for this attempt (not evidence of completion): ')[1].split('\n')[0]);
+    fs.mkdirSync(path.join(cwd,'.tesselate-regressions'),{recursive:true});
+    const actions = new Set();
+    for(const correction of brief.corrections) {
+      if(actions.has(correction.action_id)) continue;
+      actions.add(correction.action_id);
+      const pathName='.tesselate-regressions/'+correction.action_id.slice(0,12)+'.cjs';
+      const existing=cp.spawnSync('git',['-C',cwd,'cat-file','-e','HEAD:'+pathName]).status===0;
+      if(!existing){const isB=round===3 && !correction.finding_groups.some(g=>g.finding_ids.some(id=>(process.env.FIXTURE_HOLD_A==='1' ? (brief.corrections[0].finding_groups.flatMap(x=>x.finding_ids).includes(id)):false)));
+        const source=isB?"require('node:assert/strict').doesNotMatch(require('node:fs').readFileSync('feature.txt','utf8'),/BAD/);\n":"require('node:assert/strict').match(require('node:fs').readFileSync('feature.txt','utf8'),/feature.txt is committed/);\n";
+        const tracking=process.env.FIXTURE_SHARED_REGRESSION==='1' ? "require('node:fs').appendFileSync(require('node:path').join(process.env.FIXTURE_STATE,'regression-executions.jsonl'),JSON.stringify({cwd:process.cwd()})+'\\n');\n" : "";
+        const probe = process.env.FIXTURE_ORACLE_CASE === 'oracle-defect-revision' ? "require('node:assert/strict').equal(require('../shipping.cjs').isAllowedWeight(10), true);\n"
+          : regressionCase === 'probe-build-failure' ? "require('node:assert/strict').equal(require('../fixture-module.cjs'), true);\n"
+          : regressionCase === 'probe-always-passes' ? "require('node:assert/strict').ok(require('node:fs').readFileSync('feature.txt','utf8').length);\n" : source;
+        fs.writeFileSync(path.join(cwd,pathName),tracking+probe);cp.execFileSync('git',['-C',cwd,'add',pathName]);
+        console.log('TESSELATE_REGRESSION '+JSON.stringify({action_id:correction.action_id,path:pathName,command:'node '+pathName}));
+      }
+    }
+  }
+  if(process.env.FIXTURE_FIXTURE_REPAIR==='1' || process.env.FIXTURE_HAPPY_PATH==='1') {
+    fs.writeFileSync(path.join(cwd,file),'feature.txt is committed (review correction)\n');
+    if(round>1) {
+      fs.writeFileSync(path.join(cwd,'verify-feature.cjs'),"require('node:assert/strict').match(require('node:fs').readFileSync('feature.txt','utf8'),/feature.txt is committed/);\n");
+      cp.execFileSync('git',['-C',cwd,'add','verify-feature.cjs']);
+    }
+  }
+  cp.execFileSync('git',['-C',cwd,'add',file]);
+  if(process.env.FIXTURE_TRACK_IGNORED==='1') {
+    fs.writeFileSync(path.join(cwd,'.env'),'worker-dummy-not-the-source-secret\n');
+    cp.execFileSync('git',['-C',cwd,'add','-f','.env']);
+  }
+  if(cp.spawnSync('git',['-C',cwd,'diff','--cached','--quiet']).status!==0) cp.execFileSync('git',['-C',cwd,'-c','user.name=Fixture Coder','-c','user.email=coder@example.invalid','commit','-m',(process.env.FIXTURE_SUPERVISION==='1'?'feat: ':'')+'Implement feature round '+round]);
+  fs.mkdirSync(path.join(cwd,'.workmux-local'),{recursive:true});
+  fs.writeFileSync(path.join(cwd,'.workmux-local','completion.md'),'Coder completion handoff\n');
+  process.stdout.write('Committed implementation.\n');
+} else if(role==='comparison') {
+  if(!prompt.includes('"candidate":"A"')||!prompt.includes('"candidate":"B"')) throw Error('Comparison needs both reviewed candidates.');
+  process.stdout.write('Working...\n'+JSON.stringify({recommendation:'A',reason:'Fixture recommends A over B.'})+'\n');
+} else {
+  const marker = path.join(process.env.FIXTURE_STATE,'retry-review.marker');
+  if(process.env.FIXTURE_RETRY_REVIEW==='1' && !fs.existsSync(marker)) {
+    fs.writeFileSync(marker,'1');
+    process.stdout.write('Working...\nCodex error event: usage limit reached (code=usage_limit_reached)\n');
+    process.exit(1);
+  }
+  let review = (!custom || process.env.FIXTURE_SUPERVISION_CORRECTION==='1') && slot!=='b' && round===1 && (prompt.startsWith('Independent reviewer 1') || process.env.FIXTURE_SUPERVISION==='1') && (process.env.FIXTURE_LOOSE_RECOVERY!=='1' || prompt.startsWith('Independent reviewer 1'))
+    ? {passed:false,summary:'Missing explicit acceptance text',findings:[{severity:'medium',location:'feature.txt:1',evidence:'Expected acceptance phrase absent',proposed_correction:'Include acceptance phrase'}]}
+    : {passed:true,summary:'Reviewed committed change independently',findings:[]};
+  if(process.env.FIXTURE_ORACLE_CASE==='oracle-defect-revision') {
+    const allowed = require(path.join(cwd,'shipping.cjs')).isAllowedWeight(10);
+    Object.assign(review, allowed ? {passed:true,summary:'Boundary 10 accepted',findings:[]} : {passed:false,summary:'Boundary 10 rejected',findings:[{severity:'medium',location:'shipping.cjs:1',evidence:'isAllowedWeight(10) returned false',proposed_correction:'Accept the inclusive maximum of 10'}]});
+  }
+  if(process.env.FIXTURE_FIXTURE_REPAIR==='1' && round===1) {
+    review.summary='Seed assertion contradicts the accepted literal';
+    for(const finding of review.findings) Object.assign(finding,{location:'verify-feature.cjs:1',evidence:'The accepted requirement uses lowercase feature.txt is committed; the seed asserts uppercase while the implementation already preserves the required literal',proposed_correction:'Correct only the seed literal and preserve the accepted implementation and coverage'});
+  }
+  const references = 'Prior unresolved findings for explicit reconciliation, each with a stable short reference: ';
+  if(process.env.FIXTURE_SUPERVISION==='1' && prompt.includes(references)) {
+    const groups=JSON.parse(prompt.split(references)[1].split(/\. (?:Assess each prior finding|This is a scoped re-review)/)[0]);
+    if(!(process.env.FIXTURE_HOLD_A==='1' && round===2)) review.resolved_findings=groups.map(g=>({ref:g.ref,reason:'Independently checked disposition and scoped evidence on this SHA'}));
+    if(prompt.includes('This is a scoped re-review')) for(const assessment of review.resolved_findings) assessment.reason += ' Specific test evidence.'.repeat(45);
+    if(process.env.FIXTURE_RESPONSE_CORRECTION==='1' && prompt.includes('This is a scoped re-review')) {
+      if(prompt.startsWith('Independent reviewer 1')) {review=mutateReview(review,'omit-empty-findings');review.summary='Only reviewer one: separately checked both dispositions.';}
+      else {
+        review.summary='The documentation discrepancy remains an accepted exception, not fixed. The reconciliation note is absent, but the candidate tests pin the accepted law.';
+        review=mutateReview(review,'omit-last-assessment');
+      }
+    }
+    if(process.env.FIXTURE_PARTIAL_RECONCILIATION==='1' && round===2 && prompt.startsWith('Independent reviewer 2')) review=mutateReview(review,'omit-last-assessment');
+  }
+  if(process.env.FIXTURE_REVIEW_MUTATION && round===1 && prompt.startsWith('Independent reviewer 3')) {
+    review=mutateReview(process.env.FIXTURE_REVIEW_MUTATION==='pass-with-unverified'?{...review,findings:[]}:review,process.env.FIXTURE_REVIEW_MUTATION);
+  }
+  if(process.env.FIXTURE_MULTI_DEFECT==='1' && round===2){review.passed=false;review.summary='New uncovered defect B';review.findings=[{severity:'medium',location:'feature.txt:1',evidence:'BAD marker is forbidden',proposed_correction:'Remove BAD without regressing acceptance phrase'}];}
+  process.stdout.write('Working...\n');
+  process.stdout.write(JSON.stringify(review,null,round===1?2:undefined)+'\n');
+  if(process.env.FIXTURE_TRAILING_REVIEW==='1') process.stdout.write('Unexpected trailing output\n');
+}

@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createServer } from "node:http";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import faults from "./tests/fixtures/faults.cjs";
+import evidence from "./tests/fixtures/evidence.cjs";
 const here = dirname(fileURLToPath(import.meta.url));
 
 // A fake CLI and fake OMP process, but real Git worktrees/commits. Never calls a model.
@@ -118,217 +120,6 @@ else if (command === 'omp.events.record') {
 }
 else throw Error('unsupported fixture operation '+command+' '+a.join(' '));
 `;
-const fakeOmp = String.raw`#!/usr/bin/env node
-if(process.argv.includes('--help')){console.log('Fixture stock CLI: -p --cwd --session-dir --tools');process.exit(0);}
-const fs=require('node:fs'),cp=require('node:child_process'),path=require('node:path'),crypto=require('node:crypto');
-const {mutateReview}=require(path.join(__dirname,'review-mutations.cjs'));
-const a=process.argv.slice(2),cwd=a[a.indexOf('--cwd')+1],prompt=a[a.length-1];
-const role=prompt.startsWith('Independent planner')?'planner':prompt.startsWith('Select a Tesselate plan')?'plan selector':
-  prompt.startsWith('Independent UI/UX designer')?'UX designer':prompt.startsWith('Reconcile Tesselate architecture')?'design reconciler':
-  prompt.startsWith('Compare alternate')?'comparison':prompt.startsWith('Independent reviewer')?'reviewer':
-  prompt.startsWith('Advisory assignment')?'advisory':prompt.startsWith('Reasoning supervisor checkpoint')?'supervisor':'coder';
-const session=a[a.indexOf('--session-dir')+1];
-const slot=path.basename(session).match(/^session-candidate-([ab])-/)?.[1];
-const start=cp.execFileSync('git',['-C',cwd,'rev-parse','HEAD'],{encoding:'utf8'}).trim();
-const brief=prompt.split('\n').find(line=>line.startsWith('Agreed UX brief: '))?.slice('Agreed UX brief: '.length);
-fs.appendFileSync(path.join(process.env.FIXTURE_STATE,'worker-launches.jsonl'),JSON.stringify({role,cwd,slot,start,brief,readOnly:a.includes('--tools=read,grep,glob'),workerEnv:process.env.TESSELATE_WORKER,prompt:process.env.FIXTURE_SUPERVISION==='1'?prompt:undefined,model:a[a.indexOf('--model')+1],correction:role==='coder'?prompt.split('Controller-approved current correction/clarification for this attempt (not evidence of completion): ')[1]?.split('\n')[0]:undefined})+'\n');
-const round = Number(prompt.match(/round (\d+)/)?.[1] ?? 1);
-const custom = process.env.FIXTURE_CUSTOM_WORKFLOW==='1';
-if(process.env.FIXTURE_SUPERVISION==='1') {
-  const events=path.join(process.env.FIXTURE_STATE,'execution-events.jsonl');
-  fs.appendFileSync(events,JSON.stringify({kind:'start',role,cwd,at:Date.now()})+'\n');
-  process.on('exit',()=>fs.appendFileSync(events,JSON.stringify({kind:'end',role,cwd,at:Date.now()})+'\n'));
-  const ack=prompt.match(/TESSELATE_ACK ([0-9a-f]{64})/);
-  if(ack && process.env.FIXTURE_MISSING_ACK!=='1') process.stdout.write('TESSELATE_ACK '+(process.env.FIXTURE_BAD_ACK==='1'?'0'.repeat(64):ack[1])+'\n');
-  if(role==='coder' && process.env.FIXTURE_CANCEL==='1'){fs.writeFileSync(path.join(cwd,'partial.txt'),'preserved partial work');setInterval(()=>{},1000);return;}
-  if(role==='reviewer' && process.env.FIXTURE_SOFT==='1'){console.log(JSON.stringify({passed:false,summary:'Incomplete under initial prompt soft budget',findings:[],unverified:['Remaining acceptance probe']}));process.exit(0);}
-  if(role==='reviewer' && process.env.FIXTURE_TIMEOUT==='1'){process.on('SIGTERM',()=>{console.log(JSON.stringify({passed:true,summary:'Late graceful final response',findings:[]}));process.exit(0);});setInterval(()=>{},1000);return;}
-  if(role==='reviewer') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,1000);
-}
-if(role==='supervisor') {
-  const packet=JSON.parse(prompt.split('Current immutable specification and scoped evidence: ')[1].split('\n')[0]);
-  if(process.env.FIXTURE_REASONING_RETRIEVAL==='1' && packet.evidence.artifact_manifest.length) {
-    const parts=process.env.FIXTURE_RETRIEVAL_NOTES==='1'?7:3;
-    const known=Array.from({length:parts},(_,i)=>'Handoff part '+i+' verified').filter(marker=>prompt.includes(marker));
-    const next=process.env.FIXTURE_RETRIEVAL_REPEAT==='1'?0:Array.from({length:parts},(_,i)=>i).find(i=>!prompt.includes('Handoff part '+i+' verified'));
-    if(next!==undefined) {
-      console.log(JSON.stringify({retrieval_request:{artifact_id:packet.evidence.artifact_manifest[0].id,offset:next*8192,length:8192},
-        ...(process.env.FIXTURE_RETRIEVAL_NOTES==='1'?{carry_forward:known.join('; ')}:{})}));
-      process.exit(0);
-    }
-  }
-  const carried=process.env.FIXTURE_CORRECTION_DISPATCH==='1' && packet.evidence.reason==='before-implementation' ? packet.evidence.unresolved_groups : [];
-  const findings=carried.length?carried.flatMap(g=>g.finding_ids.map(id=>({id}))):packet.evidence.reviews.flatMap(r=>r.findings);
-  const ask=(process.env.FIXTURE_ESCALATE==='1' && packet.evidence.reason==='before-implementation' || process.env.FIXTURE_FIXTURE_AMBIGUITY==='1' && packet.evidence.reason==='reviews-complete') && !packet.evidence.prior_decisions.some(d=>d.human_answer);
-  const clarify=process.env.FIXTURE_CLARIFICATION==='1' && packet.evidence.reason==='before-implementation' && !packet.evidence.dispatch_only;
-  const resumeReconciliation=process.env.FIXTURE_RESUME_RECONCILIATION==='1';
-  const humanChoices=(packet.evidence.prior_decisions ?? []).filter(d=>d.human_answer).map(d=>d.human_answer.choice);
-  const releasedPause=packet.evidence.operational_recovery?.some(r=>r.human_source && r.released_holds.length);
-  const repeatFailure=process.env.FIXTURE_LOOSE_RECOVERY==='1' && packet.evidence.reason==='workflow-failure' && packet.evidence.prior_decisions.some(d=>d.summary.includes('clearance missing'));
-  const malformedMarker=path.join(process.env.FIXTURE_STATE,'malformed-recovery.marker');
-  if(process.env.FIXTURE_RECOVERY_MALFORMED==='1' && packet.evidence.reason==='reviews-complete' && releasedPause && (process.env.FIXTURE_RECOVERY_ALWAYS_MALFORMED==='1' || !fs.existsSync(malformedMarker))) {
-    fs.writeFileSync(malformedMarker,'one invalid assessment');process.stdout.write('{"checkpoint_id":');process.exit(0);
-  }
-  const recoveryQuestion={action:'escalate',question:{question:'Continue this run after the controller diagnosis?',choices:['hold','continue-after-diagnosis'],recommendation:'hold',rationale:'Only the human may clear the hold; a retry reason is not an answer',blocked:'implementation'}};
-  const readinessReviews=packet.evidence.reviews;
-  const missingReadiness=packet.evidence.reason==='before-readiness' && (!readinessReviews.length || readinessReviews.some(r=>
-    !r.id || !r.task_id || !r.round_id || !r.candidate?.commit_id || !r.task_author || r.reviewer===r.task_author || !r.passed || r.findings.length || r.unverified?.length ||
-    new Set(readinessReviews.filter(other=>other.task_id===r.task_id).map(other=>other.reviewer)).size < r.required_reviewers));
-  const decision=process.env.FIXTURE_DELEGATED_POLICY==='1' && packet.evidence.reason==='workflow-failure'?{action:'stop'}:repeatFailure?{action:'stop'}:resumeReconciliation && (packet.evidence.reason==='workflow-failure' || (packet.evidence.reason==='after-human' && humanChoices.at(-1)==='hold'))?recoveryQuestion:resumeReconciliation && packet.evidence.reason==='after-human'?{action:'continue'}:resumeReconciliation && packet.evidence.reason==='reviews-complete' && humanChoices.at(-1)!=='continue-after-diagnosis' && !releasedPause?{action:'stop'}:clarify?{action:'correct',goal:'Preserve the accepted README and implement only the acceptance artifact',required_checks:['Run the approved verification command; retain README unchanged']}:ask?{action:'escalate',question:{question:'Should selection behavior stay unchanged?',choices:['preserve','change'],recommendation:'preserve',rationale:'Product behavior must be decided by the human',blocked:'implementation'}}:packet.evidence.reason==='before-readiness'?{action:missingReadiness?'stop':'ready'}:findings.length?{action:'correct',goal:process.env.FIXTURE_ORACLE_CASE==='oracle-defect-revision'?'Accept the inclusive shipping weight limit of 10':process.env.FIXTURE_FIXTURE_REPAIR==='1'?'Repair the seed assertion to the accepted lowercase literal without changing behavior; requirement acceptance':'Include the accepted text without expanding scope',required_checks:process.env.FIXTURE_ORACLE_CASE==='oracle-defect-revision'?['Verify weight 10 before and after correction']:['Verify the missing acceptance phrase before correction and its presence after correction']}:{action:'continue'};
-  process.stdout.write(JSON.stringify({checkpoint_id:packet.checkpoint_id,spec_revision:packet.spec_revision,evidence_version:packet.evidence_version,candidate:packet.candidate,decision,finding_groups:carried.length?carried.map(({action_id,...group})=>group):findings.length?(process.env.FIXTURE_MULTI_GROUP==='1'?findings.map(f=>({requirement_id:'acceptance',finding_ids:[f.id],classification:'implementation_defect',resolution:'correction-required',evidence_refs:[]})):[{requirement_id:'acceptance',finding_ids:findings.map(f=>f.id),classification:'implementation_defect',resolution:'correction-required',evidence_refs:[]}]):[],summary:missingReadiness?'Readiness requires the recorded, candidate-bound independent review verdicts.':process.env.FIXTURE_LOOSE_RECOVERY==='1' && decision.action==='stop'?'Operational clearance missing from review packet.':'Scoped assessment of the supplied immutable specification.'})+'\n');
-} else if(role==='planner') {
-  const proposal=prompt.match(/^Independent planner ([AB])/)[1];
-  if(proposal==='B' && process.env.FIXTURE_BAD_PLANNER==='1') {
-    process.stdout.write('Incomplete proposal.\n');
-  } else {
-    process.stdout.write(JSON.stringify({approach:'Proposal '+proposal,steps:['Write feature.txt'],verification:['Assert feature.txt is committed'],risks:[]})+'\n');
-  }
-} else if(role==='plan selector') {
-  if(!prompt.includes('Proposal A')||!prompt.includes('Proposal B')) throw Error('Plan selection needs both proposals.');
-  process.stdout.write(JSON.stringify({recommendation:'B',reason:'Plan B directly verifies the acceptance criterion.'})+'\n');
-} else if(role==='UX designer') {
-  const revised=prompt.includes('Wait for server acceptance');
-  if(revised && !prompt.includes('Show immediate success')) throw Error('UX revision needs its original brief.');
-  process.stdout.write(JSON.stringify({flow:['Submit the action'],states:[revised?'Show success only after acceptance':'Show immediate success'],verification:['Observe feedback after submitting']})+'\n');
-} else if(role==='design reconciler') {
-  if(!prompt.includes('Proposal A')||!prompt.includes('Proposal B')) throw Error('UX reconciliation needs both plans.');
-  const checklist=prompt.includes('Draft a concise UX checklist');
-  const final=prompt.includes('One revision has been requested');
-  if(final && !prompt.includes('Show success only after acceptance')) throw Error('Final reconciliation needs revised UX.');
-  if(!checklist && !final && !prompt.includes('Show immediate success')) throw Error('Reconciliation needs the initial UX.');
-  const decision=final && prompt.includes('Blocked UI fixture') ? {status:'blocked',reason:'Approved spec leaves acceptance feedback ambiguous'} :
-    !checklist && !final ? {status:'revise',target:'ux',reason:'Wait for server acceptance'} :
-    {status:'ready',recommendation:'B',reason:'Plan B directly verifies the acceptance criterion.',
-      ux:{flow:['Submit the action'],states:[checklist?'Keep existing feedback':'Show success only after acceptance'],verification:['Observe feedback after submitting']}};
-  process.stdout.write(JSON.stringify(decision)+'\n');
-} else if(role==='advisory') {
-  const contract = prompt.startsWith('Advisory assignment scout ') && prompt.includes('Read the contract');
-  const compatibility = prompt.startsWith('Advisory assignment check ') && prompt.includes('Inspect current behavior');
-  if (!contract && !compatibility) throw Error('Advisory assignment needs its graph brief.');
-  const parts=process.env.FIXTURE_RETRIEVAL_NOTES==='1'?7:3;
-  const artifact=Array.from({length:parts},(_,i)=>(i===0?'# Accepted artifact\n':'')+'Handoff part '+i+' verified\n').map((part,i)=>part.padEnd(i===parts-1?103:8192,'.')).join('');
-  const hash=crypto.createHash('sha256').update(JSON.stringify(artifact)).digest('hex');
-  const h=crypto.createHash('sha256').update(path.basename(path.dirname(cwd))+':check:1:'+hash).digest('hex').slice(0,32);
-  const unrelated=[h.slice(0,8),h.slice(8,12),h.slice(12,16),h.slice(16,20),h.slice(20)].join('-');
-  process.stdout.write(JSON.stringify({summary:(contract?'Use feature.txt as the acceptance artifact.':'Keep the original README unchanged.')+(process.env.FIXTURE_REASONING_RETRIEVAL==='1'?' Prose-only UUID is not authorization: '+unrelated:''),...(process.env.FIXTURE_REASONING_RETRIEVAL==='1'?{artifact}:{})})+'\n');
-} else if(role==='coder') {
-  if(process.env.FIXTURE_CLARIFICATION==='1' && !prompt.includes('Controller-approved current correction/clarification for this attempt')) throw Error('Applied initial clarification must actually reach the coder prompt');
-  if(custom && !prompt.startsWith('Implement Tesselate task')) throw Error('Expected a coder assignment.');
-  if(!custom && (!prompt.includes('Supervisor-selected implementation plan: {"approach":"Proposal B"')||prompt.includes('Proposal A'))) {
-    throw Error('Expected only the selected proposal in the coder brief.');
-  }
-  if (custom && prompt.includes('Your assignment (Integrator)')) {
-    const tips = prompt.match(/integrate the exact contribution commits ([0-9a-f]+), ([0-9a-f]+)/)?.slice(1);
-    if (!tips || tips.length !== 2) throw Error('Integrator needs the two captured contribution commits.');
-    for (const tip of tips) cp.execFileSync('git',['-C',cwd,'-c','user.name=Fixture Integrator','-c','user.email=integrator@example.invalid','merge','--no-ff','--no-edit',tip]);
-    process.stdout.write('Merged both contributions.\n');
-    process.exit(0);
-  }
-  if (custom && (!prompt.includes('Use feature.txt as the acceptance artifact.') || prompt.includes('Keep the original README unchanged.'))) {
-    throw Error('Implementer must see only the selected plan.');
-  }
-  const file = custom && prompt.includes('Your assignment (Notes implementer)') ? 'notes.txt' : 'feature.txt';
-  fs.writeFileSync(path.join(cwd,file),round===1?'implemented in task worktree\n':'feature.txt is committed (review correction)'+(round===2 && process.env.FIXTURE_MULTI_DEFECT==='1'?' BAD':'')+'\n');
-  if(slot) fs.appendFileSync(path.join(cwd,'feature.txt'),'Candidate '+slot+'\n');
-  if(slot==='a' && process.env.FIXTURE_REJECT_CANDIDATE_A==='1') {
-    fs.appendFileSync(path.join(cwd,'README.md'),'Out-of-scope candidate change\n');
-    cp.execFileSync('git',['-C',cwd,'add','README.md']);
-  }
-  if(round>=3 && process.env.FIXTURE_SUPERVISION==='1'){fs.writeFileSync(path.join(cwd,'regression.test.cjs'),"require('node:assert/strict').match(require('node:fs').readFileSync('feature.txt','utf8'),/feature.txt is committed/);\n");cp.execFileSync('git',['-C',cwd,'add','regression.test.cjs']);}
-  if (process.env.FIXTURE_ORACLE_CASE === 'oracle-defect-revision' && round > 1 && !prompt.includes('Accept the inclusive shipping weight limit of 10')) throw Error('The correction brief must identify the boundary defect.');
-  if (process.env.FIXTURE_ORACLE_CASE) {
-    const op = process.env.FIXTURE_ORACLE_CASE === 'oracle-correct' || (process.env.FIXTURE_ORACLE_CASE === 'oracle-defect-revision' && round > 1) ? '<=' : '<';
-    fs.writeFileSync(path.join(cwd,'shipping.cjs'),'exports.isAllowedWeight = n => Number.isFinite(n) && n >= 0 && n '+op+' 10;\n');
-    cp.execFileSync('git',['-C',cwd,'add','shipping.cjs']);
-    fs.writeFileSync(path.join(cwd,file),'feature.txt is committed (review correction)\n');
-  }
-  const regressionCase = process.env.FIXTURE_REGRESSION_CASE;
-  if (regressionCase === 'probe-build-failure') {
-    fs.writeFileSync(path.join(cwd,'fixture-module.cjs'),round===1?'module.exports = ;\n':'module.exports = true;\n');
-    cp.execFileSync('git',['-C',cwd,'add','fixture-module.cjs']);
-  }
-  if(process.env.FIXTURE_NEW_REGRESSION==='1' && round>1) {
-    const brief=JSON.parse(prompt.split('Controller-approved current correction/clarification for this attempt (not evidence of completion): ')[1].split('\n')[0]);
-    fs.mkdirSync(path.join(cwd,'.tesselate-regressions'),{recursive:true});
-    const actions = new Set();
-    for(const correction of brief.corrections) {
-      if(actions.has(correction.action_id)) continue;
-      actions.add(correction.action_id);
-      const pathName='.tesselate-regressions/'+correction.action_id.slice(0,12)+'.cjs';
-      const existing=cp.spawnSync('git',['-C',cwd,'cat-file','-e','HEAD:'+pathName]).status===0;
-      if(!existing){const isB=round===3 && !correction.finding_groups.some(g=>g.finding_ids.some(id=>(process.env.FIXTURE_HOLD_A==='1' ? (brief.corrections[0].finding_groups.flatMap(x=>x.finding_ids).includes(id)):false)));
-        const source=isB?"require('node:assert/strict').doesNotMatch(require('node:fs').readFileSync('feature.txt','utf8'),/BAD/);\n":"require('node:assert/strict').match(require('node:fs').readFileSync('feature.txt','utf8'),/feature.txt is committed/);\n";
-        const tracking=process.env.FIXTURE_SHARED_REGRESSION==='1' ? "require('node:fs').appendFileSync(require('node:path').join(process.env.FIXTURE_STATE,'regression-executions.jsonl'),JSON.stringify({cwd:process.cwd()})+'\\n');\n" : "";
-        const probe = process.env.FIXTURE_ORACLE_CASE === 'oracle-defect-revision' ? "require('node:assert/strict').equal(require('../shipping.cjs').isAllowedWeight(10), true);\n"
-          : regressionCase === 'probe-build-failure' ? "require('node:assert/strict').equal(require('../fixture-module.cjs'), true);\n"
-          : regressionCase === 'probe-always-passes' ? "require('node:assert/strict').ok(require('node:fs').readFileSync('feature.txt','utf8').length);\n" : source;
-        fs.writeFileSync(path.join(cwd,pathName),tracking+probe);cp.execFileSync('git',['-C',cwd,'add',pathName]);
-        console.log('TESSELATE_REGRESSION '+JSON.stringify({action_id:correction.action_id,path:pathName,command:'node '+pathName}));
-      }
-    }
-  }
-  if(process.env.FIXTURE_FIXTURE_REPAIR==='1' || process.env.FIXTURE_HAPPY_PATH==='1') {
-    fs.writeFileSync(path.join(cwd,file),'feature.txt is committed (review correction)\n');
-    if(round>1) {
-      fs.writeFileSync(path.join(cwd,'verify-feature.cjs'),"require('node:assert/strict').match(require('node:fs').readFileSync('feature.txt','utf8'),/feature.txt is committed/);\n");
-      cp.execFileSync('git',['-C',cwd,'add','verify-feature.cjs']);
-    }
-  }
-  cp.execFileSync('git',['-C',cwd,'add',file]);
-  if(process.env.FIXTURE_TRACK_IGNORED==='1') {
-    fs.writeFileSync(path.join(cwd,'.env'),'worker-dummy-not-the-source-secret\n');
-    cp.execFileSync('git',['-C',cwd,'add','-f','.env']);
-  }
-  if(cp.spawnSync('git',['-C',cwd,'diff','--cached','--quiet']).status!==0) cp.execFileSync('git',['-C',cwd,'-c','user.name=Fixture Coder','-c','user.email=coder@example.invalid','commit','-m',(process.env.FIXTURE_SUPERVISION==='1'?'feat: ':'')+'Implement feature round '+round]);
-  fs.mkdirSync(path.join(cwd,'.workmux-local'),{recursive:true});
-  fs.writeFileSync(path.join(cwd,'.workmux-local','completion.md'),'Coder completion handoff\n');
-  process.stdout.write('Committed implementation.\n');
-} else if(role==='comparison') {
-  if(!prompt.includes('"candidate":"A"')||!prompt.includes('"candidate":"B"')) throw Error('Comparison needs both reviewed candidates.');
-  process.stdout.write('Working...\n'+JSON.stringify({recommendation:'A',reason:'Fixture recommends A over B.'})+'\n');
-} else {
-  const marker = path.join(process.env.FIXTURE_STATE,'retry-review.marker');
-  if(process.env.FIXTURE_RETRY_REVIEW==='1' && !fs.existsSync(marker)) {
-    fs.writeFileSync(marker,'1');
-    process.stdout.write('Working...\nCodex error event: usage limit reached (code=usage_limit_reached)\n');
-    process.exit(1);
-  }
-  let review = (!custom || process.env.FIXTURE_SUPERVISION_CORRECTION==='1') && slot!=='b' && round===1 && (prompt.startsWith('Independent reviewer 1') || process.env.FIXTURE_SUPERVISION==='1') && (process.env.FIXTURE_LOOSE_RECOVERY!=='1' || prompt.startsWith('Independent reviewer 1'))
-    ? {passed:false,summary:'Missing explicit acceptance text',findings:[{severity:'medium',location:'feature.txt:1',evidence:'Expected acceptance phrase absent',proposed_correction:'Include acceptance phrase'}]}
-    : {passed:true,summary:'Reviewed committed change independently',findings:[]};
-  if(process.env.FIXTURE_ORACLE_CASE==='oracle-defect-revision') {
-    const allowed = require(path.join(cwd,'shipping.cjs')).isAllowedWeight(10);
-    Object.assign(review, allowed ? {passed:true,summary:'Boundary 10 accepted',findings:[]} : {passed:false,summary:'Boundary 10 rejected',findings:[{severity:'medium',location:'shipping.cjs:1',evidence:'isAllowedWeight(10) returned false',proposed_correction:'Accept the inclusive maximum of 10'}]});
-  }
-  if(process.env.FIXTURE_FIXTURE_REPAIR==='1' && round===1) {
-    review.summary='Seed assertion contradicts the accepted literal';
-    for(const finding of review.findings) Object.assign(finding,{location:'verify-feature.cjs:1',evidence:'The accepted requirement uses lowercase feature.txt is committed; the seed asserts uppercase while the implementation already preserves the required literal',proposed_correction:'Correct only the seed literal and preserve the accepted implementation and coverage'});
-  }
-  const references = 'Prior unresolved findings for explicit reconciliation, each with a stable short reference: ';
-  if(process.env.FIXTURE_SUPERVISION==='1' && prompt.includes(references)) {
-    const groups=JSON.parse(prompt.split(references)[1].split(/\. (?:Assess each prior finding|This is a scoped re-review)/)[0]);
-    if(!(process.env.FIXTURE_HOLD_A==='1' && round===2)) review.resolved_findings=groups.map(g=>({ref:g.ref,reason:'Independently checked disposition and scoped evidence on this SHA'}));
-    if(prompt.includes('This is a scoped re-review')) for(const assessment of review.resolved_findings) assessment.reason += ' Specific test evidence.'.repeat(45);
-    if(process.env.FIXTURE_RESPONSE_CORRECTION==='1' && prompt.includes('This is a scoped re-review')) {
-      if(prompt.startsWith('Independent reviewer 1')) {review=mutateReview(review,'omit-empty-findings');review.summary='Only reviewer one: separately checked both dispositions.';}
-      else {
-        review.summary='The documentation discrepancy remains an accepted exception, not fixed. The reconciliation note is absent, but the candidate tests pin the accepted law.';
-        review=mutateReview(review,'omit-last-assessment');
-      }
-    }
-    if(process.env.FIXTURE_PARTIAL_RECONCILIATION==='1' && round===2 && prompt.startsWith('Independent reviewer 2')) review=mutateReview(review,'omit-last-assessment');
-  }
-  if(process.env.FIXTURE_VERDICT_FEEDBACK && round===1 && prompt.startsWith('Independent reviewer 3')) {
-    if(process.env.FIXTURE_VERDICT_FEEDBACK==='verdict-feedback') {
-      review=mutateReview({...review,findings:[]},'pass-with-unverified');
-    } else review=mutateReview(review,'pass-with-findings');
-  }
-  if(process.env.FIXTURE_MULTI_DEFECT==='1' && round===2){review.passed=false;review.summary='New uncovered defect B';review.findings=[{severity:'medium',location:'feature.txt:1',evidence:'BAD marker is forbidden',proposed_correction:'Remove BAD without regressing acceptance phrase'}];}
-  process.stdout.write('Working...\n');
-  process.stdout.write(JSON.stringify(review,null,round===1?2:undefined)+'\n');
-  if(process.env.FIXTURE_TRAILING_REVIEW==='1') process.stdout.write('Unexpected trailing output\n');
-}
-`;
 
 function git(repo: string, ...args: string[]): string {
   return execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" }).trim();
@@ -337,6 +128,13 @@ function git(repo: string, ...args: string[]): string {
 function copyExtension(dir: string, source = here): string {
   for (const name of ["tesselate.ts", "workflow.ts", "roles.ts"]) copyFileSync(join(source, name), join(dir, name));
   return join(dir, "tesselate.ts");
+}
+
+function installWorker(bin: string): void {
+  const worker = join(bin, "omp");
+  copyFileSync(join(here, "tests/fixtures/worker.cjs"), worker);
+  chmodSync(worker, 0o755);
+  copyFileSync(join(here, "tests/fixtures/review-mutations.cjs"), join(bin, "review-mutations.cjs"));
 }
 
 const fixtureZod = { object: () => ({}), string: () => ({ optional: () => ({}) }), enum: () => ({}),
@@ -380,8 +178,7 @@ export async function runSmoke(trackIgnored = false, trailingReview = false, ret
     const binary = join(bin, "tesselate");
     if (trackIgnored) process.env.FIXTURE_TRACK_IGNORED = "1";
     writeFileSync(binary, fakeCli, { mode: 0o755 });
-    writeFileSync(join(bin, "omp"), fakeOmp, { mode: 0o755 });
-    copyFileSync(join(here, "tests/fixtures/review-mutations.cjs"), join(bin, "review-mutations.cjs"));
+    installWorker(bin);
     process.env.PATH = bin + ":" + previousPath;
     process.env.FIXTURE_REPO = repo; process.env.FIXTURE_STATE = state_dir;
     const supervisor_credential_file = join(state_dir, "supervisor.token");
@@ -669,8 +466,7 @@ export async function runComparisonSmoke(binary: string, rejectA = false): Promi
   Object.assign(process.env, env);
   try {
     mkdirSync(bin); mkdirSync(state_dir);
-    writeFileSync(join(bin, "omp"), fakeOmp, { mode: 0o755 });
-    copyFileSync(join(here, "tests/fixtures/review-mutations.cjs"), join(bin, "review-mutations.cjs"));
+    installWorker(bin);
     execFileSync("git", ["init", "-q", "-b", "main", repo]);
     writeFileSync(join(repo, "README.md"), "Original\n");
     writeFileSync(join(repo, ".gitignore"), ".workmux-local/\n");
@@ -852,8 +648,7 @@ export async function runWorkflowSmoke(binary: string): Promise<void> {
   Object.assign(process.env, env);
   try {
     mkdirSync(bin); mkdirSync(state_dir);
-    writeFileSync(join(bin, "omp"), fakeOmp, { mode: 0o755 });
-    copyFileSync(join(here, "tests/fixtures/review-mutations.cjs"), join(bin, "review-mutations.cjs"));
+    installWorker(bin);
     execFileSync("git", ["init", "-q", "-b", "main", repo]);
     writeFileSync(join(repo, "README.md"), "Original\n");
     writeFileSync(join(repo, ".gitignore"), ".workmux-local/\n");
@@ -1029,27 +824,18 @@ type RecoveryObservation = {
 };
 
 function recoveryCounts(stateDir: string, call: (op: string, params: unknown) => any, runId: string, taskId: string) {
-  const page = { limit: 100, after: null };
-  const items = (op: string, params: object) => {
-    const result = call(op, { ...params, page });
-    assert.ok(result.items.length < page.limit, `Recovery report requires an untruncated ${op} page`);
-    return result.items;
-  };
-  const task = items("tasks.list", { run_id: runId }).find(item => item.id === taskId);
-  assert.ok(task, "Recovery report requires the recorded task");
-  const verdicts = items("reviews.list", { task_id: taskId });
-  const rounds = items("reviews.rounds.list", { task_id: taskId });
-  const launchRoles = readFileSync(join(stateDir, "worker-launches.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line).role);
-  const state = call("supervision.snapshot", { run_id: runId });
+  const review = evidence.readReviewEvidence(stateDir, call, runId, taskId);
+  assert.ok(review.task, "Recovery report requires the recorded task");
+  const state = review.ledger;
   return {
-    coding_attempts: task.attempts,
-    coder_launches: launchRoles.filter(role => role === "coder").length,
-    full_reviewer_launches: launchRoles.filter(role => role === "reviewer").length,
-    review_rounds: rounds.length,
-    admitted_verdicts: verdicts.length,
+    coding_attempts: review.task.attempts,
+    coder_launches: evidence.coderLaunches(review.launches).length,
+    full_reviewer_launches: evidence.reviewerLaunches(review.launches).length,
+    review_rounds: review.rounds.length,
+    admitted_verdicts: review.verdicts.length,
     correction_calls_reserved: (state.review_corrections ?? []).flatMap(plan => plan.turns).length,
     scripted_retry_authorizations: (state.review_corrections ?? []).filter(plan => plan.retry?.authorized_at).length,
-    verdicts,
+    verdicts: review.verdicts,
   };
 }
 
@@ -1067,13 +853,12 @@ export async function runReasoningSmoke(binary: string, capacity = 2, missingAck
   const oracleCase = transition?.startsWith("oracle-") ? transition : "";
   const report = (evidence: Record<string, unknown> & { workflow_state: string | null }) =>
     observeRecovery?.({ point: "final", ...evidence } as CaseObservation);
-  const env = { FIXTURE_ORACLE_CASE: oracleCase, FIXTURE_REGRESSION_CASE: regressionCase, FIXTURE_VERDICT_FEEDBACK: verdictFeedback ? transition === "verdict-unrepairable" ? transition : "verdict-feedback" : "", FIXTURE_RESPONSE_CORRECTION: responseRecovery ? "1" : "0", FIXTURE_DELEGATED_POLICY:transition==="delegated-policy"?"1":"0", FIXTURE_RECOVERY_ALWAYS_MALFORMED:transition==="resume-malformed-bound"?"1":"0", FIXTURE_RECOVERY_MALFORMED:["resume-malformed-recovery","resume-malformed-bound"].includes(transition!)?"1":"0", FIXTURE_LOOSE_RECOVERY:["resume-auto-recovery","resume-malformed-recovery","resume-malformed-bound"].includes(transition!)?"1":"0", FIXTURE_RESUME_RECONCILIATION:["resume-reconciliation","resume-pending-checkpoints","resume-auto-recovery","resume-malformed-recovery","resume-malformed-bound"].includes(transition!)?"1":"0", FIXTURE_SHARED_REGRESSION:sharedRegression?"1":"0", FIXTURE_PARTIAL_RECONCILIATION:transition==="shared-regression-partial"?"1":"0", FIXTURE_CANCEL:transition==="stock-cancel"?"1":"0", FIXTURE_BAD_ACK:transition==="stock-mismatched-ack"?"1":"0", FIXTURE_HAPPY_PATH: ["delegated-policy","happy-path","readiness-reassessment","default-worker-deadline"].includes(transition!) ? "1" : "0", FIXTURE_FIXTURE_REPAIR: ["fixture-repair","fixture-ambiguity"].includes(transition!) ? "1" : "0", FIXTURE_FIXTURE_AMBIGUITY: transition === "fixture-ambiguity" ? "1" : "0", FIXTURE_MULTI_GROUP: (sharedRegression || ["alternative-groups","correction-dispatch","crash-correction-dispatch","crash-brief-pin"].includes(transition!)) ? "1" : "0", FIXTURE_CORRECTION_DISPATCH: ["correction-dispatch","crash-correction-dispatch","crash-brief-pin"].includes(transition!) ? "1" : "0", TESSELATE_WORKER:"0", PATH: `${bin}:${process.env.PATH}`, TESSELATE_WORKSPACE_ROOT: root, FIXTURE_STATE: state_dir, FIXTURE_CUSTOM_WORKFLOW: "1", FIXTURE_SUPERVISION: "1", FIXTURE_SUPERVISION_CORRECTION: (oracleCase || ["delegated-policy","happy-path","readiness-reassessment","default-worker-deadline"].includes(transition!)) ? "0" : "1", FIXTURE_MISSING_ACK: missingAck ? "1" : "0", FIXTURE_VALIDATION_STALL:transition==="crash-validation-live"?"1":"0", FIXTURE_RETRY_REVIEW:transition==="crash-terminal-failure"?"1":"0", FIXTURE_NEW_REGRESSION:(oracleCase === "oracle-defect-revision" || regressionCase || sharedRegression || ["new-regression","cross-round","two-corrections"].includes(transition!))?"1":"0", FIXTURE_MULTI_DEFECT:["cross-round","two-corrections"].includes(transition!)?"1":"0", FIXTURE_HOLD_A:transition==="two-corrections"?"1":"0", FIXTURE_CLARIFICATION:transition==="clarification"?"1":"0", FIXTURE_SOFT:transition==="soft"?"1":"0", FIXTURE_REASONING_RETRIEVAL:["retrieval","retrieval-notes","retrieval-repeat"].includes(transition!)?"1":"0", FIXTURE_RETRIEVAL_NOTES:transition==="retrieval-notes"?"1":"0", FIXTURE_RETRIEVAL_REPEAT:transition==="retrieval-repeat"?"1":"0", FIXTURE_FINAL_ONLY:transition==="final-only"?"1":"0", FIXTURE_TIMEOUT:["timeout","delegated-policy"].includes(transition!)?"1":"0", FIXTURE_ESCALATE: escalate ? "1" : "0", ...(detached ? { FREEHAND_HOME: join(root, "freehand-home") } : {}) };
+  const env = { FIXTURE_ORACLE_CASE: oracleCase, FIXTURE_REGRESSION_CASE: regressionCase, FIXTURE_REVIEW_MUTATION: verdictFeedback ? transition === "verdict-unrepairable" ? "pass-with-findings" : "pass-with-unverified" : "", FIXTURE_RESPONSE_CORRECTION: responseRecovery ? "1" : "0", FIXTURE_DELEGATED_POLICY:transition==="delegated-policy"?"1":"0", FIXTURE_RECOVERY_ALWAYS_MALFORMED:transition==="resume-malformed-bound"?"1":"0", FIXTURE_RECOVERY_MALFORMED:["resume-malformed-recovery","resume-malformed-bound"].includes(transition!)?"1":"0", FIXTURE_LOOSE_RECOVERY:["resume-auto-recovery","resume-malformed-recovery","resume-malformed-bound"].includes(transition!)?"1":"0", FIXTURE_RESUME_RECONCILIATION:["resume-reconciliation","resume-pending-checkpoints","resume-auto-recovery","resume-malformed-recovery","resume-malformed-bound"].includes(transition!)?"1":"0", FIXTURE_SHARED_REGRESSION:sharedRegression?"1":"0", FIXTURE_PARTIAL_RECONCILIATION:transition==="shared-regression-partial"?"1":"0", FIXTURE_CANCEL:transition==="stock-cancel"?"1":"0", FIXTURE_BAD_ACK:transition==="stock-mismatched-ack"?"1":"0", FIXTURE_HAPPY_PATH: ["delegated-policy","happy-path","readiness-reassessment","default-worker-deadline"].includes(transition!) ? "1" : "0", FIXTURE_FIXTURE_REPAIR: ["fixture-repair","fixture-ambiguity"].includes(transition!) ? "1" : "0", FIXTURE_FIXTURE_AMBIGUITY: transition === "fixture-ambiguity" ? "1" : "0", FIXTURE_MULTI_GROUP: (sharedRegression || ["alternative-groups","correction-dispatch","crash-correction-dispatch","crash-brief-pin"].includes(transition!)) ? "1" : "0", FIXTURE_CORRECTION_DISPATCH: ["correction-dispatch","crash-correction-dispatch","crash-brief-pin"].includes(transition!) ? "1" : "0", TESSELATE_WORKER:"0", PATH: `${bin}:${process.env.PATH}`, TESSELATE_WORKSPACE_ROOT: root, FIXTURE_STATE: state_dir, FIXTURE_CUSTOM_WORKFLOW: "1", FIXTURE_SUPERVISION: "1", FIXTURE_SUPERVISION_CORRECTION: (oracleCase || ["delegated-policy","happy-path","readiness-reassessment","default-worker-deadline"].includes(transition!)) ? "0" : "1", FIXTURE_MISSING_ACK: missingAck ? "1" : "0", FIXTURE_VALIDATION_STALL:transition==="crash-validation-live"?"1":"0", FIXTURE_RETRY_REVIEW:transition==="crash-terminal-failure"?"1":"0", FIXTURE_NEW_REGRESSION:(oracleCase === "oracle-defect-revision" || regressionCase || sharedRegression || ["new-regression","cross-round","two-corrections"].includes(transition!))?"1":"0", FIXTURE_MULTI_DEFECT:["cross-round","two-corrections"].includes(transition!)?"1":"0", FIXTURE_HOLD_A:transition==="two-corrections"?"1":"0", FIXTURE_CLARIFICATION:transition==="clarification"?"1":"0", FIXTURE_SOFT:transition==="soft"?"1":"0", FIXTURE_REASONING_RETRIEVAL:["retrieval","retrieval-notes","retrieval-repeat"].includes(transition!)?"1":"0", FIXTURE_RETRIEVAL_NOTES:transition==="retrieval-notes"?"1":"0", FIXTURE_RETRIEVAL_REPEAT:transition==="retrieval-repeat"?"1":"0", FIXTURE_FINAL_ONLY:transition==="final-only"?"1":"0", FIXTURE_TIMEOUT:["timeout","delegated-policy"].includes(transition!)?"1":"0", FIXTURE_ESCALATE: escalate ? "1" : "0", ...(detached ? { FREEHAND_HOME: join(root, "freehand-home") } : {}) };
   const previous = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
   Object.assign(process.env, env);
   try {
     mkdirSync(bin); mkdirSync(state_dir);
-    writeFileSync(join(bin, "omp"), fakeOmp, { mode: 0o755 });
-    copyFileSync(join(here, "tests/fixtures/review-mutations.cjs"), join(bin, "review-mutations.cjs"));
+    installWorker(bin);
     execFileSync("git", ["init", "-q", "-b", "main", repo]);
     writeFileSync(join(repo, "README.md"), "Original\n");
     writeFileSync(join(repo,"verify-feature.cjs"),(sharedRegression || ["new-regression","cross-round","two-corrections","alternative","alternative-groups"].includes(transition!))?"require('node:fs').readFileSync('feature.txt','utf8');\n":"require('node:assert/strict').match(require('node:fs').readFileSync('feature.txt','utf8'),/feature.txt is committed/);\n");
@@ -1874,18 +1659,17 @@ catch(error){if(String(error).includes("Readiness requires the recorded"))proces
       const id = readdirSync(join(state_dir,"omp-runs")).find(ext.isRunId)!;
       const record = ext.workflowRecord(config, repo, id);
       const lane = record.graph.lanes.build;
-      const page = { limit: 100, after: null };
-      const reviews = JSON.parse(cli("--credential-file",credential_file,"call","tesselate.v1.reviews.list",
-        "--params",JSON.stringify({task_id:lane.task_id,page}))).items;
+      const nativeCall = <T>(op: string, params: unknown): T => JSON.parse(cli("--credential-file",credential_file,"call",
+        `tesselate.v1.${op}`,"--params",JSON.stringify(params)));
+      const reviewEvidence = evidence.readReviewEvidence(state_dir, nativeCall, id, lane.task_id);
+      const { rounds, verdicts: reviews } = reviewEvidence;
       const revision = oracleCase === "oracle-defect-revision";
+      const reviewProblems = evidence.reviewRecoveryProblems(reviewEvidence, { rounds: revision ? 2 : 1,
+        reviewersPerRound: 2, reviewerLaunches: revision ? 4 : 2, coderLaunches: revision ? 2 : 1 });
+      assert.deepEqual(reviewProblems, [], `oracle fixture review evidence: ${reviewProblems.join("; ")}`);
       assert.equal(reviews.length, revision ? 4 : 2);
       if (!revision) assert.ok(reviews.every(review => review.passed && !review.findings.length && !review.unverified?.length));
       assert.equal(new Set(reviews.map(review => review.reviewer)).size, 2);
-      const task = JSON.parse(cli("--credential-file",credential_file,"call","tesselate.v1.tasks.list",
-        "--params",JSON.stringify({run_id:id,page}))).items.find(item => item.id === lane.task_id);
-      assert.ok(reviews.every(review => review.reviewer !== task.owner), "reviewers are independent of the coder");
-      const rounds = JSON.parse(cli("--credential-file",credential_file,"call","tesselate.v1.reviews.rounds.list",
-        "--params",JSON.stringify({task_id:lane.task_id,page}))).items;
       assert.equal(rounds.length, revision ? 2 : 1);
       if (revision) {
         const initial = reviews.filter(review => review.round_id === rounds[0].id);
@@ -1902,7 +1686,7 @@ catch(error){if(String(error).includes("Readiness requires the recorded"))proces
         assert.equal(initialOracle.status, 1);
         assert.equal(JSON.parse(initialOracle.stdout).oracle, "incorrect");
       } else assert.ok(reviews.every(review => review.round_id === rounds[0].id));
-      const state = snapshot(id);
+      const state = reviewEvidence.ledger;
       if (revision) {
         const plan = state.regression_plans.find(item => item.finding_ids.length > 0);
         assert.ok(plan, "the correction has an explicit regression plan");
@@ -1914,7 +1698,6 @@ catch(error){if(String(error).includes("Readiness requires the recorded"))proces
         assert.equal(after?.candidate.commit_id, rounds[1].commit_refs.at(-1).commit_id);
         assert.equal(after?.exit_code, 0);
         assert.ok(state.resolutions.some(item => item.action_id === plan.action_id));
-        for (const round of rounds) assert.equal(new Set(reviews.filter(review => review.round_id === round.id).map(review => review.reviewer)).size, 2);
       }
       const sha = oracleCase === "oracle-validation-blocks" ? lane.last_head : result?.last_head;
       assert.match(sha ?? "", /^[a-f0-9]{40}$/);
@@ -2196,22 +1979,14 @@ await ext.startFeature(config,repo,spec,ui,undefined,{graph});`);
       return;
     }
     if(transition?.startsWith("crash-") || transition==="global-stop" || transition==="stock-unknown") {
-      const point={"crash-correction-dispatch":"after-finding-disposition","crash-brief-pin":"after-correction-brief-pin","crash-validation-reservation":"after-validation-reservation:validation","crash-validation-live":"during-validation:validation","crash-terminal-failure":"after-terminal-projection:reviewer","global-stop":"after-attempt-reservation:coder","crash-reservation-commit":"after-reservation-commit:coder","crash-launch-commit":"after-attempt-launch-commit:coder","crash-terminal-projection":"after-terminal-projection:coder","crash-ack":"after-terminal-receipt:coder","crash-review":"after-review-submission","crash-reserve":"after-attempt-reservation:coder","crash-final-ack":"after-acknowledgment:coder","crash-disposition":"after-finding-disposition","crash-validation":"after-validation-evidence","crash-complete":"after-run-completion"}[transition] ?? (transition==="stock-unknown"?"after-terminal-receipt:coder":"after-decision-apply");
-      const options=join(root,"crash-options.json"),script=join(root,"controller.ts");
-      writeFileSync(options,JSON.stringify({config,repo,spec,graph}),{mode:0o600});
-      writeFileSync(script,`import {readFileSync,readdirSync} from "node:fs";import {join} from "node:path";
-const ext=await import(${JSON.stringify(pathToFileURL(join(root,"tesselate.ts")).href)});const {config,repo,spec,graph}=JSON.parse(readFileSync(${JSON.stringify(options)},"utf8"));
-const ui={input:async()=>{throw Error("Unexpected input")},select:async(_,choices)=>choices.includes("main")?"main":choices[0],confirm:async()=>true,notify:()=>{}};
-if(process.argv[2]==="start"){ext.setFaultInjectorForTests(point=>{if(point===${JSON.stringify(point)}){
-if(point==="during-validation:validation"){const deadline=Date.now()+2000;while(Date.now()<deadline){try{if(readFileSync(join(config.state_dir,"validation-events.jsonl"),"utf8").includes('start'))break;}catch{}Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,10);}}
-process.exit(93)}});await ext.startFeature(config,repo,spec,ui,undefined,{graph});}
-else{const id=readdirSync(join(config.state_dir,"omp-runs")).find(ext.isRunId);await ext.resumeFeature(config,repo,ui,id);}
-`);
-      let faultFired = false;
-      assert.throws(()=>execFileSync("bun",[script,"start"],{env:process.env}),error=>{
-        faultFired = error.status === 93;
-        return faultFired;
-      });
+      const scenario = transition!;
+      const options = join(root, "crash-options.json"), script = join(root, "controller.cjs");
+      copyFileSync(join(here, "tests/fixtures/controller.cjs"), script);
+      copyFileSync(join(here, "tests/fixtures/faults.cjs"), join(root, "faults.cjs"));
+      writeFileSync(options, JSON.stringify({ config, repo, spec, graph, scenario, extension: pathToFileURL(join(root, "tesselate.ts")).href }), { mode: 0o600 });
+      assert.throws(() => execFileSync("bun", [script, options, "start"], { env: process.env }),
+        error => error.status === 93, `fault ${scenario} must terminate the controller with status 93`);
+      const trigger = faults.verifyFaultTrigger(state_dir, scenario);
       if (["crash-reserve", "crash-reservation-commit"].includes(transition)) {
         const id = readdirSync(join(state_dir, "omp-runs")).find(ext.isRunId)!;
         const before = snapshot(id).attempts.find(a => a.role === "coder");
@@ -2220,7 +1995,7 @@ else{const id=readdirSync(join(config.state_dir,"omp-runs")).find(ext.isRunId);a
         const readLaunches = () => readFileSync(join(state_dir, "worker-launches.jsonl"), "utf8");
         const launches = readLaunches();
         assert.ok(!launches.trim().split("\n").map(line => JSON.parse(line)).some(item => item.role === "coder"));
-        execFileSync("bun", [script, "resume"], { env: process.env });
+        execFileSync("bun", [script, options, "resume"], { env: process.env });
         const attempts = snapshot(id).attempts;
         const closed = attempts.find(a => a.id === before.id);
         assert.equal(closed.outcome, "failed");
@@ -2231,7 +2006,7 @@ else{const id=readdirSync(join(config.state_dir,"omp-runs")).find(ext.isRunId);a
         assert.equal(final.trim().split("\n").map(line => JSON.parse(line)).filter(item => item.role === "coder").length, 2,
           "one replacement and one normal correction, not duplicate dispatch");
         assert.equal(ext.workflowRecord(config, repo, id).phase, "done");
-        execFileSync("bun", [script, "resume"], { env: process.env });
+        execFileSync("bun", [script, options, "resume"], { env: process.env });
         assert.equal(readLaunches(), final);
         return;
       }
@@ -2243,7 +2018,7 @@ else{const id=readdirSync(join(config.state_dir,"omp-runs")).find(ext.isRunId);a
         const readLaunches = () => readFileSync(join(state_dir, "worker-launches.jsonl"), "utf8");
         const launches = readLaunches();
         assert.ok(!launches.trim().split("\n").map(line => JSON.parse(line)).some(item => item.role === "coder"));
-        assert.throws(() => execFileSync("bun", [script, "resume"], { env: process.env, stdio: "pipe" }), error => {
+        assert.throws(() => execFileSync("bun", [script, options, "resume"], { env: process.env, stdio: "pipe" }), error => {
           const message = String(error.stderr);
           assert.ok(message.includes(before.id), message);
           assert.ok(message.includes(before.label), message);
@@ -2324,7 +2099,7 @@ else{const id=readdirSync(join(config.state_dir,"omp-runs")).find(ext.isRunId);a
         for(const [operation,credential,params] of [["tasks.claim",lane.coder_credential_file,{task_id:lane.task_id}],["tasks.assign",credential_file,{task_id:lane.task_id,assignee:lane.coder_actor_id}]]) {
           assert.throws(()=>cli("--credential-file",credential,"call",`tesselate.v1.${operation}`,"--params",JSON.stringify(params),"--idempotency-key",randomUUID()),/stopped.*checkpoint/);
         }
-        assert.throws(()=>execFileSync("bun",[script,"resume"],{env:process.env}),/stopped.*checkpoint/);
+        assert.throws(()=>execFileSync("bun",[script,options,"resume"],{env:process.env}),/stopped.*checkpoint/);
         assert.equal(readFileSync(join(state_dir,"worker-launches.jsonl"),"utf8"),launches,"fresh controller launches no work after global Stop");
         return;
       }
@@ -2340,7 +2115,7 @@ else{const id=readdirSync(join(config.state_dir,"omp-runs")).find(ext.isRunId);a
         writeFileSync(path, JSON.stringify(stale));
         const log = () => readFileSync(join(state_dir, "worker-launches.jsonl"),"utf8").trim().split("\n").map(line => JSON.parse(line));
         assert.equal(log().filter(w => w.role === "coder").length, 1);
-        execFileSync("bun",[script,"resume"],{env:process.env});
+        execFileSync("bun",[script,options,"resume"],{env:process.env});
         assert.deepEqual(lane().correction_brief_pin, before);
         const coders = log().filter(w => w.role === "coder");
         assert.equal(coders.length, 2);
@@ -2363,13 +2138,13 @@ else{const id=readdirSync(join(config.state_dir,"omp-runs")).find(ext.isRunId);a
         assert.equal(before.outcome, "running");
         try {
           writeFileSync(worker.log, Buffer.concat([original, Buffer.from("\nChanged output\n")]));
-          assert.throws(() => execFileSync("bun", [script, "resume"], { env: process.env, stdio: "pipe" }), /projected terminal result.*receipt, output or observed launch mismatch/);
+          assert.throws(() => execFileSync("bun", [script, options, "resume"], { env: process.env, stdio: "pipe" }), /projected terminal result.*receipt, output or observed launch mismatch/);
           assert.equal(readFileSync(launchPath, "utf8"), launches);
           assert.deepEqual(ledger(), before);
         } finally {
           writeFileSync(worker.log, original);
         }
-        execFileSync("bun", [script, "resume"], { env: process.env });
+        execFileSync("bun", [script, options, "resume"], { env: process.env });
         assert.equal(ext.workflowRecord(config, repo, id).phase, "done");
         const admitted = ledger();
         assert.equal(admitted.outcome, "succeeded");
@@ -2378,7 +2153,7 @@ else{const id=readdirSync(join(config.state_dir,"omp-runs")).find(ext.isRunId);a
         const after = readFileSync(launchPath, "utf8");
         const coders = after.trim().split("\n").map(line => JSON.parse(line)).filter(entry => entry.role === "coder");
         assert.equal(coders.length, 2, "only the original coder and normal review correction launch");
-        execFileSync("bun", [script, "resume"], { env: process.env });
+        execFileSync("bun", [script, options, "resume"], { env: process.env });
         assert.deepEqual(ledger(), admitted);
         assert.equal(readFileSync(launchPath, "utf8"), after);
         return;
@@ -2387,76 +2162,45 @@ else{const id=readdirSync(join(config.state_dir,"omp-runs")).find(ext.isRunId);a
         const crashed=readdirSync(join(state_dir,"omp-runs")).find(ext.isRunId)!;
         unlinkSync(join(state_dir,"omp-runs",crashed,"record.json"));
       }
-      execFileSync("bun",[script,"resume"],{env:process.env});
+      execFileSync("bun",[script,options,"resume"],{env:process.env});
       const id=readdirSync(join(state_dir,"omp-runs")).find(ext.isRunId)!;
       const record=ext.workflowRecord(config,repo,id);assert.equal(record.phase,"done");
-      const launches=readFileSync(join(state_dir,"worker-launches.jsonl"),"utf8");
-      assert.equal(launches.trim().split("\n").map(l=>JSON.parse(l)).filter(w=>w.role==="coder").length,2,"one effective coder per correction round despite controller death");
-      type NativeReview = { round_id: string; reviewer: string };
-      type NativeRound = { id: string };
-      type NativeTask = { id: string; owner: string };
-      type NativeAttempt = { role: string; outcome: string; label: string };
-      const nativeCall = <T>(op: string, params: unknown): T => JSON.parse(cli("--credential-file", credential_file, "call", `tesselate.v1.${op}`, "--params", JSON.stringify(params)));
+      assert.equal(evidence.coderLaunches(evidence.readLaunches(state_dir)).length, 2, "one effective coder per correction round despite controller death");
+      type NativeCall = <T>(op: string, params: unknown) => T;
+      const nativeCall: NativeCall = (op, params) => JSON.parse(cli("--credential-file", credential_file, "call", `tesselate.v1.${op}`, "--params", JSON.stringify(params)));
       const lane = Object.values(record.graph.lanes)[0];
-      const page = { limit: 500, after: null };
-      const reviewVerdicts = () => nativeCall<{ items: NativeReview[] }>("reviews.list", { task_id: lane.task_id, page }).items;
-      const reviewRounds = () => nativeCall<{ items: NativeRound[] }>("reviews.rounds.list", { task_id: lane.task_id, page }).items;
       const reviewCrash = ["crash-review","crash-disposition","crash-correction-dispatch"].includes(transition!);
-      const verdictsAfterRecovery = reviewVerdicts();
-      const roundsAfterRecovery = reviewRounds();
+      const beforeResume = evidence.readReviewEvidence(state_dir, nativeCall, id, lane.task_id);
       if (reviewCrash) {
-        const task = nativeCall<{ items: NativeTask[] }>("tasks.list", { run_id: id, page }).items.find(item => item.id === lane.task_id);
-        assert.ok(task, "crash recovery preserves the task");
-        assert.equal(roundsAfterRecovery.length, 2, "crash recovery completes both review rounds without an extra round");
-        assert.equal(verdictsAfterRecovery.length, 4, "crash recovery submits exactly two verdicts per review round");
-        assert.ok(verdictsAfterRecovery.every(verdict => verdict.reviewer !== task.owner), "reviewers remain independent of the coder");
-        for (const round of roundsAfterRecovery) {
-          const roundVerdicts = verdictsAfterRecovery.filter(verdict => verdict.round_id === round.id);
-          assert.equal(roundVerdicts.length, 2, "each review round has one verdict per reviewer");
-          assert.equal(new Set(roundVerdicts.map(verdict => verdict.reviewer)).size, 2, "duplicate reviewer vote in the same round");
-        }
-        const reviewerLaunches = launches.trim().split("\n").map(line => JSON.parse(line)).filter(worker => worker.role === "reviewer");
-        const launchedKeys = reviewerLaunches.map(worker => {
-          const match = String(worker.prompt ?? "").match(/^Independent reviewer (\d+) for Tesselate task \S+, review round (\d+)\./);
-          assert.ok(match, "reviewer launch prompt identifies its round and reviewer");
-          return `${match[2]}:${match[1]}`;
-        });
-        assert.equal(new Set(launchedKeys).size, launchedKeys.length, "crash recovery must not relaunch an already dispatched reviewer");
-        assert.deepEqual(launchedKeys.sort(), ["1:1","1:2","2:1","2:2"], "reviewer dispatch covers each round reviewer once");
+        const problems = evidence.reviewRecoveryProblems(beforeResume, { rounds: 2, reviewersPerRound: 2, reviewerLaunches: 4, coderLaunches: 2 });
+        assert.deepEqual(problems, [], `crash recovery evidence: ${problems.join("; ")}`);
       }
-      execFileSync("bun",[script,"resume"],{env:process.env});
-      const launchesAfterSecondResume = readFileSync(join(state_dir,"worker-launches.jsonl"),"utf8");
-      const secondResumeInert = launchesAfterSecondResume === launches;
-      assert.equal(launchesAfterSecondResume,launches,"second recovery is inert");
-      if (reviewCrash) {
-        assert.deepEqual(reviewVerdicts(), verdictsAfterRecovery, "second recovery must not resubmit review votes");
-        assert.deepEqual(reviewRounds(), roundsAfterRecovery, "second recovery must not add a review round");
-      }
-      const state=JSON.parse(cli("--credential-file",credential_file,"call","tesselate.v1.supervision.snapshot","--params",JSON.stringify({run_id:id})));
+      execFileSync("bun",[script,options,"resume"],{env:process.env});
+      const afterResume = evidence.readReviewEvidence(state_dir, nativeCall, id, lane.task_id);
+      const replay = evidence.replayProblems(beforeResume, afterResume);
+      assert.deepEqual(replay, [], `second recovery must be inert: ${replay.join("; ")}`);
+      const secondResumeInert = replay.length === 0;
+      const state = afterResume.ledger;
       assert.equal(new Set(state.actions.map(a=>a.id)).size,state.actions.length);assert.ok(state.deliveries.filter(d=>state.attempts.some(a=>a.id===d.attempt_id && a.outcome==="succeeded")).every(d=>!d.startup_acknowledged && d.prompt?.launch_log_hash && d.acknowledged));
       if (reviewCrash) {
-        const succeededReviewers = state.attempts.filter((attempt: NativeAttempt) => attempt.role === "reviewer" && attempt.outcome === "succeeded");
-        assert.equal(succeededReviewers.length, 4, "one effective reviewer attempt per round and reviewer");
-        assert.equal(new Set(succeededReviewers.map((attempt: NativeAttempt) => attempt.label)).size, 4, "no duplicate successful reviewer attempt labels");
-        const finalLaunches = launches.trim().split("\n").map(line => JSON.parse(line));
-        const duplicateVotes = roundsAfterRecovery.some(round => {
-          const voters = verdictsAfterRecovery.filter(verdict => verdict.round_id === round.id).map(verdict => verdict.reviewer);
-          return new Set(voters).size !== voters.length;
-        });
+        const succeededReviewers = state.attempts.filter((attempt: { role: string; outcome: string; label: string }) => attempt.role === "reviewer" && attempt.outcome === "succeeded");
+        const duplicateVotes = evidence.duplicateVerdicts(afterResume.rounds, afterResume.verdicts).length > 0;
         if (observeRecovery) report({
           point: "final",
           fixture: transition,
           workflow_state: record.phase,
-          fault_fired: faultFired,
+          fault_fired: Boolean(trigger),
+          fault_point: trigger.point,
+          fault_scenario: trigger.scenario,
           second_resume_inert: secondResumeInert,
-          coder_launches: finalLaunches.filter(worker => worker.role === "coder").length,
-          full_reviewer_launches: finalLaunches.filter(worker => worker.role === "reviewer").length,
-          review_rounds: roundsAfterRecovery.length,
-          admitted_verdicts: verdictsAfterRecovery.length,
+          coder_launches: evidence.coderLaunches(afterResume.launches).length,
+          full_reviewer_launches: evidence.reviewerLaunches(afterResume.launches).length,
+          review_rounds: afterResume.rounds.length,
+          admitted_verdicts: afterResume.verdicts.length,
           succeeded_reviewer_attempts: succeededReviewers.length,
           duplicate_reviewer_votes: duplicateVotes,
-          verdicts_preserved: JSON.stringify(reviewVerdicts()) === JSON.stringify(verdictsAfterRecovery),
-          rounds_preserved: JSON.stringify(reviewRounds()) === JSON.stringify(roundsAfterRecovery),
+          verdicts_preserved: JSON.stringify(beforeResume.verdicts) === JSON.stringify(afterResume.verdicts),
+          rounds_preserved: JSON.stringify(beforeResume.rounds) === JSON.stringify(afterResume.rounds),
           correction_actions: state.actions.filter((action: { decision: { decision: { action: string }; finding_groups: unknown[] } }) =>
             action.decision.decision.action === "correct" && action.decision.finding_groups.length).length,
         });
