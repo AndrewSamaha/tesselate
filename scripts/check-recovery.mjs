@@ -107,7 +107,7 @@ function reportIdentity(target, binary) {
   const head = spawnSync('git', ['rev-parse', '--verify', 'HEAD'], { cwd: target, encoding: 'utf8' });
   return {
     revision: head.status === 0 ? head.stdout.trim() : null,
-    fixture_sha256: digest([join(root, 'omp/tesselate.test.ts')]),
+    fixture_sha256: digest([join(root, 'omp/tesselate.test.ts'), join(root, 'omp/tests/fixtures/review-mutations.cjs')]),
     binary_sha256: createHash('sha256').update(readFileSync(binary)).digest('hex'),
     workflow_modules_sha256: digest(['tesselate.ts', 'workflow.ts', 'roles.ts'].map(name => join(target, 'omp', name))),
     node_version: process.version,

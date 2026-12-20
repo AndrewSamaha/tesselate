@@ -297,6 +297,16 @@ what each actually proves before marking an outcome covered. The original
 two-minute target is a possible budget for a future extended suite, not a
 requirement for the first release.
 
+## Shared response mutations
+
+The mock reviewer uses `omp/tests/fixtures/review-mutations.cjs` for the
+recurring omitted-array, missing-assessment and contradictory-verdict cases.
+The helper copies the response, rejects mismatched inputs, and does not supply
+expected coordinator outcomes. The quick-check fixture digest covers the helper
+as well as the workflow fixture, so a benchmark report identifies both inputs.
+Run `bun omp/tests/review-mutations.test.ts` for the local mutation checks and
+the relevant recovery scenarios for coordinator behavior.
+
 ## Expand only when the simpler approach falls short
 
 | Trigger | Next investment |

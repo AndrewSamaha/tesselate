@@ -121,6 +121,7 @@ else throw Error('unsupported fixture operation '+command+' '+a.join(' '));
 const fakeOmp = String.raw`#!/usr/bin/env node
 if(process.argv.includes('--help')){console.log('Fixture stock CLI: -p --cwd --session-dir --tools');process.exit(0);}
 const fs=require('node:fs'),cp=require('node:child_process'),path=require('node:path'),crypto=require('node:crypto');
+const {mutateReview}=require(path.join(__dirname,'review-mutations.cjs'));
 const a=process.argv.slice(2),cwd=a[a.indexOf('--cwd')+1],prompt=a[a.length-1];
 const role=prompt.startsWith('Independent planner')?'planner':prompt.startsWith('Select a Tesselate plan')?'plan selector':
   prompt.startsWith('Independent UI/UX designer')?'UX designer':prompt.startsWith('Reconcile Tesselate architecture')?'design reconciler':
@@ -292,7 +293,7 @@ if(role==='supervisor') {
     process.stdout.write('Working...\nCodex error event: usage limit reached (code=usage_limit_reached)\n');
     process.exit(1);
   }
-  const review = (!custom || process.env.FIXTURE_SUPERVISION_CORRECTION==='1') && slot!=='b' && round===1 && (prompt.startsWith('Independent reviewer 1') || process.env.FIXTURE_SUPERVISION==='1') && (process.env.FIXTURE_LOOSE_RECOVERY!=='1' || prompt.startsWith('Independent reviewer 1'))
+  let review = (!custom || process.env.FIXTURE_SUPERVISION_CORRECTION==='1') && slot!=='b' && round===1 && (prompt.startsWith('Independent reviewer 1') || process.env.FIXTURE_SUPERVISION==='1') && (process.env.FIXTURE_LOOSE_RECOVERY!=='1' || prompt.startsWith('Independent reviewer 1'))
     ? {passed:false,summary:'Missing explicit acceptance text',findings:[{severity:'medium',location:'feature.txt:1',evidence:'Expected acceptance phrase absent',proposed_correction:'Include acceptance phrase'}]}
     : {passed:true,summary:'Reviewed committed change independently',findings:[]};
   if(process.env.FIXTURE_ORACLE_CASE==='oracle-defect-revision') {
@@ -309,18 +310,18 @@ if(role==='supervisor') {
     if(!(process.env.FIXTURE_HOLD_A==='1' && round===2)) review.resolved_findings=groups.map(g=>({ref:g.ref,reason:'Independently checked disposition and scoped evidence on this SHA'}));
     if(prompt.includes('This is a scoped re-review')) for(const assessment of review.resolved_findings) assessment.reason += ' Specific test evidence.'.repeat(45);
     if(process.env.FIXTURE_RESPONSE_CORRECTION==='1' && prompt.includes('This is a scoped re-review')) {
-      if(prompt.startsWith('Independent reviewer 1')) {delete review.findings;review.summary='Only reviewer one: separately checked both dispositions.';}
+      if(prompt.startsWith('Independent reviewer 1')) {review=mutateReview(review,'omit-empty-findings');review.summary='Only reviewer one: separately checked both dispositions.';}
       else {
         review.summary='The documentation discrepancy remains an accepted exception, not fixed. The reconciliation note is absent, but the candidate tests pin the accepted law.';
-        review.resolved_findings.pop();
+        review=mutateReview(review,'omit-last-assessment');
       }
     }
-    if(process.env.FIXTURE_PARTIAL_RECONCILIATION==='1' && round===2 && prompt.startsWith('Independent reviewer 2')) review.resolved_findings.pop();
+    if(process.env.FIXTURE_PARTIAL_RECONCILIATION==='1' && round===2 && prompt.startsWith('Independent reviewer 2')) review=mutateReview(review,'omit-last-assessment');
   }
   if(process.env.FIXTURE_VERDICT_FEEDBACK && round===1 && prompt.startsWith('Independent reviewer 3')) {
     if(process.env.FIXTURE_VERDICT_FEEDBACK==='verdict-feedback') {
-      Object.assign(review,{passed:true,findings:[],unverified:['Browser not checked','Timing not checked','Live behavior not checked']});
-    } else Object.assign(review,{passed:true});
+      review=mutateReview({...review,findings:[]},'pass-with-unverified');
+    } else review=mutateReview(review,'pass-with-findings');
   }
   if(process.env.FIXTURE_MULTI_DEFECT==='1' && round===2){review.passed=false;review.summary='New uncovered defect B';review.findings=[{severity:'medium',location:'feature.txt:1',evidence:'BAD marker is forbidden',proposed_correction:'Remove BAD without regressing acceptance phrase'}];}
   process.stdout.write('Working...\n');
@@ -380,6 +381,7 @@ export async function runSmoke(trackIgnored = false, trailingReview = false, ret
     if (trackIgnored) process.env.FIXTURE_TRACK_IGNORED = "1";
     writeFileSync(binary, fakeCli, { mode: 0o755 });
     writeFileSync(join(bin, "omp"), fakeOmp, { mode: 0o755 });
+    copyFileSync(join(here, "tests/fixtures/review-mutations.cjs"), join(bin, "review-mutations.cjs"));
     process.env.PATH = bin + ":" + previousPath;
     process.env.FIXTURE_REPO = repo; process.env.FIXTURE_STATE = state_dir;
     const supervisor_credential_file = join(state_dir, "supervisor.token");
@@ -668,6 +670,7 @@ export async function runComparisonSmoke(binary: string, rejectA = false): Promi
   try {
     mkdirSync(bin); mkdirSync(state_dir);
     writeFileSync(join(bin, "omp"), fakeOmp, { mode: 0o755 });
+    copyFileSync(join(here, "tests/fixtures/review-mutations.cjs"), join(bin, "review-mutations.cjs"));
     execFileSync("git", ["init", "-q", "-b", "main", repo]);
     writeFileSync(join(repo, "README.md"), "Original\n");
     writeFileSync(join(repo, ".gitignore"), ".workmux-local/\n");
@@ -850,6 +853,7 @@ export async function runWorkflowSmoke(binary: string): Promise<void> {
   try {
     mkdirSync(bin); mkdirSync(state_dir);
     writeFileSync(join(bin, "omp"), fakeOmp, { mode: 0o755 });
+    copyFileSync(join(here, "tests/fixtures/review-mutations.cjs"), join(bin, "review-mutations.cjs"));
     execFileSync("git", ["init", "-q", "-b", "main", repo]);
     writeFileSync(join(repo, "README.md"), "Original\n");
     writeFileSync(join(repo, ".gitignore"), ".workmux-local/\n");
@@ -1060,6 +1064,7 @@ export async function runReasoningSmoke(binary: string, capacity = 2, missingAck
   try {
     mkdirSync(bin); mkdirSync(state_dir);
     writeFileSync(join(bin, "omp"), fakeOmp, { mode: 0o755 });
+    copyFileSync(join(here, "tests/fixtures/review-mutations.cjs"), join(bin, "review-mutations.cjs"));
     execFileSync("git", ["init", "-q", "-b", "main", repo]);
     writeFileSync(join(repo, "README.md"), "Original\n");
     writeFileSync(join(repo,"verify-feature.cjs"),(sharedRegression || ["new-regression","cross-round","two-corrections","alternative","alternative-groups"].includes(transition!))?"require('node:fs').readFileSync('feature.txt','utf8');\n":"require('node:assert/strict').match(require('node:fs').readFileSync('feature.txt','utf8'),/feature.txt is committed/);\n");
