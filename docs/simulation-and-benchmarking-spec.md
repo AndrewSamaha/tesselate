@@ -1,8 +1,8 @@
 # Tesselate simulation and benchmarking
 
-Status: the two-case quick check, JSON Lines report, opt-in eight-outcome
-extended selection and opt-in Movers comparison are implemented. No new
-production CLI feature is required.
+Status: the two-case quick check, schema-v2 JSON Lines report, opt-in
+eight-outcome extended selection and opt-in Movers comparison are implemented.
+No new production CLI feature is required.
 
 ## Start with two tests, not a platform
 
@@ -136,6 +136,196 @@ Rerun from the same directory: node '/path/to/tesselate/scripts/check-recovery.m
 
 The rerun command reproduces the failure from the same checkout.
 
+## Report schema v2
+
+`--json` writes exactly one JSON Lines record per attempted case to stdout,
+including cases that fail before final evidence. Fixture diagnostics go to
+stderr, so stdout remains parseable even when a case does not. Every record is
+validated against the schema before it is printed.
+
+### Sample record
+
+Abridged `response-auto` record. `…` stands in for omitted values; the real
+line contains every field described below.
+
+```json
+{
+  "schema_version": 2,
+  "case": "response-auto",
+  "group": "malformed-review",
+  "revision": "a25be9b…",
+  "fixture": "response-auto",
+  "fixture_sha256": "a2ba…",
+  "fixture_files_sha256": {
+    "omp/tesselate.test.ts": "0e70…",
+    "omp/tests/fixtures/worker.cjs": "…",
+    "omp/oracles/evaluate-readiness.cjs": "…"
+  },
+  "binary_sha256": "…",
+  "workflow_modules_sha256": "…",
+  "node_version": "v24.22.1",
+  "runtime": { "node": "v24.22.1", "platform": "linux", "arch": "x64" },
+  "passed": true,
+  "elapsed_ms": 11299,
+  "expected_outcome": "finished",
+  "observed_outcome": "finished",
+  "observation_status": "final",
+  "required_observations": ["workflow reaches finished", "one bounded provider call", "…"],
+  "counters": {
+    "coder_launches": 2,
+    "reviewer_launches": 6,
+    "task_attempts": 2,
+    "review_rounds": 3,
+    "admitted_verdicts": 6,
+    "correction_reservations": 1,
+    "mock_provider_calls": 1
+  },
+  "receipt_replay_delta": {
+    "coder_launches": 0,
+    "coding_attempts": 0,
+    "full_reviewer_launches": 0,
+    "review_rounds": 0,
+    "admitted_verdicts": 1,
+    "correction_calls_reserved": 0,
+    "mock_provider_calls": 0
+  },
+  "second_resume_delta": null,
+  "evidence": {
+    "workflow": { "workflow_state": "finished", "phase": null, "recovery_outcome": null },
+    "admission": { "admitted_verdicts": 6, "conflicting_reviewer_verdicts": null, "correction_calls_reserved": 1, "correction_actions": null, "scripted_retry_authorizations": 0 },
+    "review": { "review_rounds": 3, "full_reviewer_launches": 6, "coder_launches": 2, "coding_attempts": 2, "independent_reviewers": null, "final_passes": null, "final_reviews": null, "initial_reviews": null, "initial_rejections": null, "succeeded_reviewer_attempts": null, "duplicate_reviewer_votes": null, "verdicts_preserved": null, "rounds_preserved": null },
+    "validation": { "validation_passed": null, "validation_outcome": null, "validation_sha": null },
+    "readiness": { "ready_checkpoint": null },
+    "correctness": { "oracle": null, "oracle_evaluation": null, "oracle_readiness": null, "oracle_status": null, "oracle_signal": null, "oracle_error": null, "oracle_workflow": null },
+    "recovery": { "fault_fired": null, "…": "other recovery fields are null for this case" },
+    "compile": { "…": "all compile fields are null for this case" }
+  },
+  "shas": { "delivered": null, "validation": null, "reviewed": null, "before": null, "after": null, "evaluated": null },
+  "observations": [{ "point": "final", "workflow_state": "finished", "…": "fixture points in arrival order" }],
+  "error": null,
+  "failure": null
+}
+```
+
+### Field semantics
+
+| Field | Meaning |
+| --- | --- |
+| `schema_version` | `2`. See the migration note below. |
+| `case`, `group` | Stable case ID and extended group, or `null` for the quick pair and the Movers comparison. |
+| `revision` | Target checkout `HEAD` at report time; `null` if Git cannot resolve it. |
+| `fixture` | Fixture label from the final observation, or the case ID when no final observation exists. |
+| `fixture_sha256` | Combined digest of `omp/tesselate.test.ts`, every `omp/tests/fixtures/*.{cjs,ts}` helper and every `omp/oracles/*.cjs` input. Computed from the harness checkout, not `--target`. |
+| `fixture_files_sha256` | Per-file fixture and oracle digests, so a changed helper is identifiable. |
+| `binary_sha256` | Target `target/debug/tesselate` digest. |
+| `workflow_modules_sha256` | Combined digest of the target `omp/tesselate.ts`, `workflow.ts` and `roles.ts`. |
+| `node_version`, `runtime` | Node version plus platform and architecture. `node_version` remains for v1 readers. |
+| `passed` | Fixture assertions passed, the observed outcome matched `expected_outcome`, and every required observation was met. This is test success, not feature correctness. |
+| `elapsed_ms` | Child lifetime from spawn to exit and cleanup, measured monotonically. Compilation and runner startup are excluded; the runner never builds. |
+| `expected_outcome`, `observed_outcome` | Workflow outcome only. Movers records may use `admitted` or `stopped`; `observed_outcome` is `null` without final evidence. |
+| `observation_status` | `final`, `partial` (some points arrived) or `none`. Partial observations are preserved in `observations`. |
+| `counters` | See the counter mapping below. `null` means unknown or inapplicable for that case, never zero. |
+| `receipt_replay_delta` | Counter changes across receipt replay, keeping the pre-v2 raw field names. `null` when no replay baseline exists. |
+| `second_resume_delta` | Counter changes across a crash case's second resume, using `counters` names. `null` when not applicable. |
+| `evidence` | Categorized evidence; see the category table below. |
+| `shas` | Delivered, validation, reviewed, before and after SHAs, plus `evaluated`. `evaluated` is the validation SHA when recorded, else the delivered SHA; null if neither exists. |
+| `observations` | Every fixture point received in order, including `before_scoped_review`, `after_first_transport_failure`, `before_receipt_replay`, `before_second_resume` and `final`. |
+| `error`, `failure` | `failure` is `{kind, detail}` or `null`; `error` equals the sanitized detail for v1 readers. |
+
+Counter mapping (these are observed counts, not estimates):
+
+| Report counter | Raw observation field |
+| --- | --- |
+| `coder_launches` | `coder_launches` |
+| `reviewer_launches` | `full_reviewer_launches` |
+| `task_attempts` | `coding_attempts` |
+| `review_rounds` | `review_rounds` |
+| `admitted_verdicts` | `admitted_verdicts` |
+| `correction_reservations` | `correction_calls_reserved` |
+| `mock_provider_calls` | `mock_provider_calls` |
+
+`mock_provider_calls` counts received loopback requests. It is not a model-cost
+measure and no cost field is inferred from it.
+
+Evidence categories keep separate decisions separate:
+
+| Category | What it records |
+| --- | --- |
+| `workflow` | Persisted workflow state, phase and recovery outcome. |
+| `admission` | Admitted verdicts, conflicting-reviewer votes, correction reservations and scripted retry authorizations. |
+| `review` | Review rounds, coder and reviewer launches, task attempts, independent reviewer count, passes, duplicate votes and replay preservation. |
+| `validation` | Project validation pass/fail, outcome and exact SHA. |
+| `readiness` | Whether the before-readiness checkpoint was applied. Not evidence of correctness. |
+| `correctness` | Independent oracle result, readiness verdict, clean exit/crash status and evaluated workflow. |
+| `recovery` | Injected fault trigger, second-resume inertness, truncation receipts, budget stop details and provider calls after restart. |
+| `compile` | Pre-fix and post-fix regression probe exits, assertion/build classification, inconclusiveness, finding resolutions and rejected unsupported claims. |
+
+A record can be green while reporting a correctness failure. In
+`oracle-missed-defect`, the test passes because it detected false readiness:
+`passed: true`, readiness applied, `validation.validation_passed: true`, and
+`correctness.oracle_evaluation: "fail"` with `oracle_status: 1`. A crashed or
+timed-out oracle is `inconclusive`, not detection, and fails the test before a
+final observation.
+
+### Failure kinds and hygiene
+
+| `failure.kind` | Meaning |
+| --- | --- |
+| `timeout` | Case watchdog expired. |
+| `interrupted` | Runner received `SIGINT` or `SIGTERM`. |
+| `crash` | Fixture child terminated by a signal. |
+| `exit` | Child exited nonzero without a fixture error message. |
+| `fixture` | Fixture reported an error before exiting nonzero. |
+| `harness` | Assertions, a final observation or another required harness condition was missing. |
+| `outcome` | Fixture reached a different workflow outcome than expected. |
+| `observation` | A required observation was unmet. |
+
+Failure detail is sanitized before it reaches either stream: sandbox, checkout
+and target paths become `<sandbox>`, `<checkout>` and `<target>`; fixture temp
+roots become `<fixture-root>`; bearer credentials, common token shapes and
+`*TOKEN`/`*KEY`/`*SECRET`/`*PASSWORD` assignments are redacted; control
+characters are stripped; detail is capped at 500 characters. Observations hold
+counts, SHAs, booleans and fixed fixture labels, not prompts, credentials or
+raw repository content.
+
+### Validating records and exit codes
+
+```sh
+node scripts/check-recovery.mjs --extended --json > recovery-extended.jsonl
+node scripts/check-recovery.mjs --validate-report recovery-extended.jsonl
+```
+
+`--validate-report` checks every nonblank line against schema v2 and prints a
+summary without re-running cases. It exits nonzero for a malformed or
+incomplete record. A complete extended JSON run produced twelve parseable
+records, one per constituent case, and
+`VALID recovery-extended.jsonl: 12 passed, 0 failed, 12 attempted, 8 groups`.
+`bun test omp/tests/recovery-report.test.ts` validates representative records
+for normal readiness, expected refusal, exhausted budget, detected false
+readiness, crash/replay with no duplicate spend and harness failure before final
+evidence. It also checks path and token redaction, null-versus-zero counters and
+rejection of malformed records. The deliberately failing Movers invocation
+above wrote one failed record and exited `1`.
+
+| Exit code | Meaning |
+| ---: | --- |
+| `0` | Every selected case passed, or `--help` succeeded, or the report validated. |
+| `1` | A case failed, the run was interrupted, or report validation failed. |
+| `2` | Invalid invocation or missing prerequisite: unknown case/group, bad option, missing binary/module, or unreadable report. |
+
+A JSON run still writes one record for a failed case and returns `1`; an
+invalid invocation writes no record and returns `2`.
+
+### Migration from schema version 1
+
+Version 2 adds `fixture`, `runtime`, `observation_status`, `counters`,
+`second_resume_delta`, `evidence`, `shas`, `failure`, and crash-case
+`before_second_resume` points. Existing field names and meanings are unchanged,
+except `error` is now sanitized as described above. Readers should branch on
+`schema_version`: treat v1 records as lacking the new fields and as carrying the
+old unsanitized `error`. Saved v1 JSON Lines do not need rewriting; the runner
+emits v2 only.
+
 ## Small releases, each with a decision it enables
 
 ### 1. Make the quick check routine
@@ -161,19 +351,16 @@ versioned JSON Lines record per attempted case:
 node scripts/check-recovery.mjs --json > recovery.jsonl
 ```
 
-Each row records the checkout revision and content digests for the fixture,
-Rust binary and TypeScript workflow modules. It keeps test pass/fail separate
-from the expected and observed workflow outcomes. A failure still exits
-nonzero and preserves observations collected before the failure; without a
-final observation the workflow outcome is `null`. Diagnostics go to stderr.
+Each row keeps test pass/fail separate from the expected and observed workflow
+outcomes, preserves observations collected before a failure, and records the
+categorized evidence described in [Report schema v2](#report-schema-v2). A
+failure still exits nonzero; without a final observation the workflow outcome
+and every counter that depends on it are `null`, not zero.
 
-The fixture counts coder and full reviewer launches from its mock worker log,
-task attempts, review rounds and admitted verdicts from persisted state,
-correction reservations from the native ledger, and received requests from the
-loopback provider. No provider is started by `verdict-unrepairable`, so its
-provider count is `null`, while the ledger confirms zero reservations. The
-refusal reports the preserved peer verdicts and the number admitted for the
-conflicting reviewer separately.
+No provider is started by `verdict-unrepairable`, so its provider count is
+`null`, while the ledger confirms zero reservations. The refusal reports the
+preserved peer verdicts and the number admitted for the conflicting reviewer
+separately.
 
 For `response-auto`, the observations distinguish the two required scoped
 reviewer launches from receipt replay. `receipt_replay_delta` subtracts counts
@@ -429,11 +616,12 @@ durable identifier exists, adding a generic scenario DSL, changing the
 production CLI, adding a mock platform, calling live models, or using installed
 bridges and real project state.
 
-The JSON report's `fixture_sha256` covers the test module, every
-`omp/tests/fixtures/*.{cjs,ts}` helper and every `omp/oracles/*.cjs` input;
-`fixture_files_sha256` lists each file separately. Workflow modules remain
-identified by `workflow_modules_sha256`, so fixture and target changes stay
-distinguishable.
+The [schema-v2 report](#report-schema-v2)'s `fixture_sha256` covers the test
+module, every `omp/tests/fixtures/*.{cjs,ts}` helper and every
+`omp/oracles/*.cjs` input; `fixture_files_sha256` lists each file separately.
+Workflow modules remain identified by `workflow_modules_sha256`, so fixture and
+target changes stay distinguishable. Validate a saved run with
+`node scripts/check-recovery.mjs --validate-report <report.jsonl>`.
 
 ## Expand only when the simpler approach falls short
 
