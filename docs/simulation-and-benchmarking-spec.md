@@ -187,6 +187,23 @@ permission. The first two recover the assignment without duplicate work; the
 third stays blocked without a receipt. Run `reasoning-crash-reservation-commit`,
 `reasoning-crash-reserve`, and `reasoning-crash-launch-commit` with the same runner.
 
+The `reasoning-scoped-recheck` fixture covers the retrospective's silently
+shortened review evidence using synthetic, non-sensitive long assessments. It
+checks the full recorded text against the review artifact, verifies its hash
+and readiness-packet reference, and confirms the unchanged reviewed candidate
+reaches validation. This recreates the evidence shape, not the original private
+review text or historical ledger. Run `bun omp/run-tests.ts
+reasoning-scoped-recheck` after building.
+
+The native completion-gate fixture also reproduces the retrospective's missing
+finding dispositions: it checks that the refusal identifies the task and only
+the undispositioned finding IDs, and names the authorized disposition operation.
+A second test checks deterministic, bounded output for larger finding sets.
+Run `cargo test --lib disposition` for the focused tests. The scoped recheck
+unit fixture separately checks that incomplete legacy review history identifies
+missing IDs without claiming that an automatic repair is available; run
+`cargo test --lib scoped_recheck_preserves` for that path.
+
 The `reasoning-response-bound` fixture exhausts both correction calls with
 invalid patches, restarts, and verifies that no further call is spent. Detailed
 status reports the affected attempt and the used and allowed call counts; it
@@ -257,6 +274,14 @@ for case in oracle-correct oracle-missed-defect oracle-validation-blocks; do
 done
 ```
 
+The `reasoning-oracle-defect-revision` scenario exercises the full correction
+cycle: mock reviewers execute the inclusive-boundary check against the first
+commit and reject it, the coder changes the function, and two independent
+reviewers assess the new commit. The controller records a failing pre-fix
+assertion and passing post-fix regression check. The external oracle rejects
+the first SHA and passes the exact reviewed and validated final SHA. Run
+`bun omp/run-tests.ts reasoning-oracle-defect-revision` after building.
+
 The correct implementation reaches readiness and passes the oracle. With a
 strict-less-than bug, weak project validation and both reviewers missing it,
 Tesselate reaches readiness but the oracle reports `evaluation: "fail"`. The
@@ -274,6 +299,16 @@ Look first at `happy-path`, `response-auto`, `response-bound`, `response-recover
 what each actually proves before marking an outcome covered. The original
 two-minute target is a possible budget for a future extended suite, not a
 requirement for the first release.
+
+## Shared response mutations
+
+The mock reviewer uses `omp/tests/fixtures/review-mutations.cjs` for the
+recurring omitted-array, missing-assessment and contradictory-verdict cases.
+The helper copies the response, rejects mismatched inputs, and does not supply
+expected coordinator outcomes. The quick-check fixture digest covers the helper
+as well as the workflow fixture, so a benchmark report identifies both inputs.
+Run `bun omp/tests/review-mutations.test.ts` for the local mutation checks and
+the relevant recovery scenarios for coordinator behavior.
 
 ## Expand only when the simpler approach falls short
 

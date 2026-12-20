@@ -541,6 +541,7 @@ fn completion_requires_minimum_reviewers_and_disposition_of_every_finding() {
         evidence: "broken behavior".into(),
         proposed_correction: "fix it".into(),
     };
+    let second_finding = ReviewFinding { id: FindingId::new(), ..finding.clone() };
     reviews
         .submit_review(
             &fixture.reviewer_contexts[0],
@@ -550,16 +551,50 @@ fn completion_requires_minimum_reviewers_and_disposition_of_every_finding() {
                 round_id: round.id,
                 passed: false,
                 summary: "one finding".into(),
-                findings: vec![finding],
+                findings: vec![finding.clone(), second_finding.clone()],
             },
             IdempotencyKey("findings".into()),
         )
         .unwrap();
     fixture.submit_pass(&reviews, round.id, 1, "finding-second-reviewer");
-    assert!(matches!(
-        reviews.ensure_task_complete(fixture.task.id),
-        Err(CoreError::Recoverable(_))
-    ));
+    let error = reviews.ensure_task_complete(fixture.task.id).unwrap_err().to_string();
+    assert!(error.contains(&fixture.task.id.0.to_string()), "{error}");
+    assert!(error.contains(&finding.id.0.to_string()), "{error}");
+    assert!(error.contains(&second_finding.id.0.to_string()), "{error}");
+    assert!(error.contains("reviews.disposition"), "{error}");
+    reviews.disposition_findings(&fixture.supervisor, DispositionFindings {
+        task_id: fixture.task.id,
+        dispositions: vec![FindingDisposition { finding_id: finding.id, disposition: DispositionKind::Accepted, reason: "reviewed exception".into() }],
+    }, IdempotencyKey("one-disposition".into()), &tasks).unwrap();
+    let error = reviews.ensure_task_complete(fixture.task.id).unwrap_err().to_string();
+    assert!(error.contains(&second_finding.id.0.to_string()), "{error}");
+    assert!(!error.contains(&finding.id.0.to_string()), "{error}");
+}
+
+#[test]
+fn missing_disposition_diagnostic_is_bounded_and_stable() {
+    let (fixture, reviews, tasks) = Fixture::new(2, HashSet::new());
+    let round = reviews.request_review(&fixture.supervisor,
+        fixture.request(vec![fixture.initial_commit.clone()], vec![]),
+        IdempotencyKey("round".into()), &tasks).unwrap().value;
+    let findings: Vec<_> = (0..25).map(|_| ReviewFinding {
+        id: FindingId::new(), severity: FindingSeverity::Medium,
+        location: "src/main.rs:1".into(), evidence: "broken".into(),
+        proposed_correction: "fix".into(),
+    }).collect();
+    reviews.submit_review(&fixture.reviewer_contexts[0], SubmitReview {
+        round_id: round.id, passed: false, summary: "findings".into(),
+        findings: findings.clone(), resolved_findings: vec![], unverified: vec![],
+    }, IdempotencyKey("findings".into())).unwrap();
+    fixture.submit_pass(&reviews, round.id, 1, "pass");
+    let error = reviews.ensure_task_complete(fixture.task.id).unwrap_err().to_string();
+    assert!(error.contains("25 review finding(s)"), "{error}");
+    assert!(error.contains("additional IDs omitted"), "{error}");
+    let mut ids: Vec<_> = findings.iter().map(|finding| finding.id.0.to_string()).collect();
+    ids.sort_unstable();
+    for id in &ids[..20] { assert!(error.contains(id), "{error}"); }
+    for id in &ids[20..] { assert!(!error.contains(id), "{error}"); }
+    assert_eq!(error, reviews.ensure_task_complete(fixture.task.id).unwrap_err().to_string());
 }
 
 #[test]
@@ -844,6 +879,13 @@ fn scoped_recheck_preserves_submission_and_needs_fresh_explicit_assessments() {
         key("second"), &tasks).unwrap().value;
     fixture.submit_pass(&reviews, second.id, 0, "second-a");
     fixture.submit_pass(&reviews, second.id, 1, "second-b");
+    let (run, _) = reviews.load_run(revised.run_id).unwrap();
+    let error = reviews.recheck_scope(&run, &second, &[fixed, accepted]).unwrap_err().to_string();
+    assert!(error.contains(&revised.id.0.to_string()), "{error}");
+    assert!(error.contains(&fixed.0.to_string()), "{error}");
+    assert!(error.contains(&accepted.0.to_string()), "{error}");
+    assert!(error.contains("no automatic repair"), "{error}");
+    assert!(reviews.dispositions_for_task(revised.id).unwrap().is_empty());
     let disposition = |finding_id, disposition| FindingDisposition {
         finding_id, disposition, reason: "inspected, not independently assessed".into(),
     };

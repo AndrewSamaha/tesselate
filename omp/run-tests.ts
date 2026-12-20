@@ -15,6 +15,7 @@ delete process.env.TESSELATE_WORKER;
 
 const binary = join(dirname(fileURLToPath(import.meta.url)), "..", "target", "debug", "tesselate");
 const cases: Array<[string, () => Promise<void>]> = [
+  ["reasoning-scoped-recheck", () => runReasoningSmoke(binary,2,false,false,false,"scoped-recheck")],
   ["reasoning-response-bound", () => runReasoningSmoke(binary,2,false,false,false,"response-bound")],
   ["reasoning-delegated-policy", () => runReasoningSmoke(binary,2,false,false,false,"delegated-policy")],
   ["reasoning-resume-malformed-bound", () => runReasoningSmoke(binary,2,false,false,false,"resume-malformed-bound")],
@@ -39,6 +40,7 @@ const cases: Array<[string, () => Promise<void>]> = [
   ["stock-cancel", () => runReasoningSmoke(binary,2,false,false,false,"stock-cancel")],
   ["stock-squad", () => runReasoningSmoke(binary,2,false,false,false,"stock-squad")],
   ["stock-mismatched-ack", () => runReasoningSmoke(binary,2,false,false,false,"stock-mismatched-ack")],
+  ["reasoning-oracle-defect-revision", () => runReasoningSmoke(binary,2,false,false,false,"oracle-defect-revision")],
   ["reasoning-oracle-correct", () => runReasoningSmoke(binary,2,false,false,false,"oracle-correct")],
   ["reasoning-oracle-missed-defect", () => runReasoningSmoke(binary,2,false,false,false,"oracle-missed-defect")],
   ["reasoning-oracle-validation-blocks", () => runReasoningSmoke(binary,2,false,false,false,"oracle-validation-blocks")],
