@@ -52,7 +52,6 @@ function record({
     elapsedMs,
     expectedOutcome: expected,
     observations: observations ?? (final ? [{ point: "final", fixture: name, ...final }] : []),
-    requiredObservations: ["representative observation"],
     redactions,
     failure,
   });

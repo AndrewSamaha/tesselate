@@ -2,19 +2,15 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { accessSync, constants, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { buildCaseRecord, parseReportLines, receiptReplayDelta, reportSummary, sanitizeFailure } from './recovery-report.mjs';
+import { cases, defaultSelection, EXPECTED_OUTCOMES, groups, moversCase, selectCases, UsageError } from './recovery-cases.mjs';
 
-class UsageError extends Error {}
-
-export const moversCase = 'verdict-legacy-cap';
 const caseTimeoutMs = 90_000;
 const root = fileURLToPath(new URL('../', import.meta.url));
-const { faultPoint } = createRequire(import.meta.url)(join(root, 'omp/tests/fixtures/faults.cjs'));
 const fixture = `
 import {runReasoningSmoke} from './omp/tesselate.test.ts';
 const [binary, name, modulesDir, expect, capacity] = process.argv.slice(1);
@@ -27,259 +23,6 @@ try {
   throw error;
 }
 `;
-
-const check = (description, verify) => [description, verify];
-const equals = (key, value) => observation => observation[key] === value;
-const differs = (key, other) => observation => observation[key] !== observation[other];
-const notNull = key => observation => observation[key] !== null && observation[key] !== undefined;
-
-export const cases = new Map([
-  ['response-auto', {
-    group: 'malformed-review',
-    expect: 'finished',
-    describe: observation => `${observation.mock_provider_calls} provider call, ${observation.admitted_verdicts} admitted verdicts`,
-    checks: [
-      check('workflow reaches finished', equals('workflow_state', 'finished')),
-      check('one bounded provider call', equals('mock_provider_calls', 1)),
-      check('two scoped reviewers launch', (observation, { observations }) => {
-        const before = observations.find(row => row.point === 'before_scoped_review');
-        return before && observation.full_reviewer_launches - before.full_reviewer_launches === 2;
-      }),
-      check('replay adds no coder launch', (_, { replay }) => replay?.coder_launches === 0),
-      check('replay adds no coding attempt', (_, { replay }) => replay?.coding_attempts === 0),
-      check('replay adds no reviewer launch', (_, { replay }) => replay?.full_reviewer_launches === 0),
-      check('replay adds no review round', (_, { replay }) => replay?.review_rounds === 0),
-      check('replay adds no provider call', (_, { replay }) => replay?.mock_provider_calls === 0),
-      check('replay admits only the corrected verdict', (_, { replay }) => replay?.admitted_verdicts === 1),
-    ],
-  }],
-  ['verdict-unrepairable', {
-    expect: 'stopped',
-    describe: observation => `${observation.admitted_verdicts} peer verdicts, 0 correction reservations`,
-    checks: [
-      check('workflow stops', equals('workflow_state', 'stopped')),
-      check('both peer verdicts survive', equals('admitted_verdicts', 2)),
-      check('no conflicting reviewer vote', equals('conflicting_reviewer_verdicts', 0)),
-      check('no correction allowance reserved', equals('correction_calls_reserved', 0)),
-      check('no provider is started', equals('mock_provider_calls', null)),
-    ],
-  }],
-  ['oracle-correct', {
-    group: 'successful-feature',
-    expect: 'done',
-    describe: observation => `delivered ${observation.delivered_sha?.slice(0, 7)}, oracle ${observation.oracle_evaluation}`,
-    checks: [
-      check('workflow completes', equals('workflow_state', 'done')),
-      check('validation passes', equals('validation_passed', true)),
-      check('oracle passes', equals('oracle_evaluation', 'pass')),
-      check('oracle reports correct', equals('oracle', 'correct')),
-      check('oracle reports readiness', equals('oracle_readiness', true)),
-      check('oracle ran without crashing', observation => observation.oracle_status === 0
-        && observation.oracle_signal === null && observation.oracle_error === null),
-      check('oracle, validation and review agree on the delivered SHA', observation =>
-        observation.delivered_sha !== null
-        && observation.delivered_sha === observation.validation_sha
-        && observation.delivered_sha === observation.reviewed_sha),
-      check('two independent reviewers pass', observation => observation.independent_reviewers === 2
-        && observation.final_passes === 2),
-      check('one review round', equals('review_rounds', 1)),
-      check('readiness checkpoint applied', equals('ready_checkpoint', true)),
-    ],
-  }],
-  ['oracle-defect-revision', {
-    group: 'defect-and-revision',
-    expect: 'done',
-    describe: observation => `first SHA rejected, final ${observation.delivered_sha?.slice(0, 7)} passed at oracle`,
-    checks: [
-      check('workflow completes after correction', equals('workflow_state', 'done')),
-      check('two initial rejections with findings', observation => observation.initial_reviews === 2
-        && observation.initial_rejections === 2),
-      check('failing pre-fix assertion', observation => observation.before_exit_code === 1
-        && observation.assertion_failure === true),
-      check('passing post-fix assertion', equals('after_exit_code', 0)),
-      check('candidate actually changed', differs('before_sha', 'after_sha')),
-      check('two fresh reviewers pass the revision', observation => observation.final_reviews === 2
-        && observation.final_passes === 2),
-      check('two review rounds', equals('review_rounds', 2)),
-      check('final SHA is the reviewed and validated SHA', observation =>
-        observation.delivered_sha !== null
-        && observation.delivered_sha === observation.validation_sha
-        && observation.delivered_sha === observation.reviewed_sha
-        && observation.after_sha === observation.delivered_sha),
-      check('validation passes', equals('validation_passed', true)),
-      check('oracle passes the final SHA', observation => observation.oracle_evaluation === 'pass'
-        && observation.oracle === 'correct'),
-      check('oracle ran without crashing', observation => observation.oracle_status === 0
-        && observation.oracle_signal === null && observation.oracle_error === null),
-      check('readiness checkpoint applied', equals('ready_checkpoint', true)),
-    ],
-  }],
-  ['verdict-truncated', {
-    group: 'truncated-correction',
-    expect: 'idle',
-    describe: observation => `${observation.transport_blocker}, ${observation.incomplete_unverified} unverified checks retained, no pass`,
-    checks: [
-      check('workflow idles without readiness', equals('workflow_state', 'idle')),
-      check('truncation is the recorded blocker', equals('transport_blocker', 'correction_output_truncated')),
-      check('first receipt survives', equals('first_turn_preserved', true)),
-      check('one bounded retry is authorized', equals('scripted_retry_authorizations', 1)),
-      check('both peer verdicts survive', observation => observation.peer_verdicts === 2
-        && observation.peer_verdicts_preserved === true),
-      check('incomplete verdict does not pass', equals('incomplete_passed', false)),
-      check('incomplete verdict invents no findings', equals('incomplete_findings', 0)),
-      check('all unverified checks are retained', equals('incomplete_unverified', 3)),
-      check('no extra review round', equals('review_rounds', 1)),
-      check('the rejected attempt stays failed', equals('rejected_attempt_outcome', 'failed')),
-      check('only the bounded correction calls are spent', observation => observation.mock_provider_calls === 2
-        && observation.scripted_retry_authorizations === 1),
-    ],
-  }],
-  ...['crash-review', 'crash-disposition', 'crash-correction-dispatch'].map(name => [name, {
-    group: 'crash-recovery',
-    capacity: name === 'crash-review' ? 1 : 2,
-    expect: 'done',
-    describe: () => 'fault fired, one dispatch and vote per reviewer per round, second resume inert',
-    checks: [
-      check('recovery completes', equals('workflow_state', 'done')),
-      check('the injected fault actually fired', equals('fault_fired', true)),
-      check('the recorded trigger names this scenario and injection point', observation =>
-        observation.fault_scenario === name && observation.fault_point === faultPoint(name)),
-      check('second resume changes nothing', equals('second_resume_inert', true)),
-      check('two review rounds', equals('review_rounds', 2)),
-      check('exactly one persisted vote per reviewer per round', observation => observation.admitted_verdicts === 4
-        && observation.duplicate_reviewer_votes === false),
-      check('every reviewer receives exactly one successful attempt', equals('succeeded_reviewer_attempts', 4)),
-      check('review votes survive the second resume', equals('verdicts_preserved', true)),
-      check('review rounds survive the second resume', equals('rounds_preserved', true)),
-      check('one coder launch per correction round', equals('coder_launches', 2)),
-      check('one reviewer launch per round and reviewer', equals('full_reviewer_launches', 4)),
-      check('exactly one reused correction', equals('correction_actions', 1)),
-    ],
-  }]),
-  ['probe-build-failure', {
-    group: 'compile-failure',
-    expect: 'coding',
-    describe: observation => `before exit ${observation.before_exit_code}, after exit ${observation.after_exit_code}, ${observation.resolutions} resolutions`,
-    checks: [
-      check('workflow does not claim completion', observation => observation.workflow_state !== 'done'),
-      check('failing before and passing after', observation => observation.before_exit_code === 1
-        && observation.after_exit_code === 0),
-      check('the build failure actually fires', equals('build_error', true)),
-      check('build failure is inconclusive, not an assertion failure', observation =>
-        observation.assertion_failure === false && observation.inconclusive === true),
-      check('no finding is resolved from compile evidence', equals('resolutions', 0)),
-      check('unsupported assertion claim is rejected', equals('unsupported_resolution_rejected', true)),
-    ],
-  }],
-  ['probe-assertion', {
-    group: 'compile-failure',
-    expect: 'done',
-    describe: observation => `assertion control resolved ${observation.resolutions} finding`,
-    checks: [
-      check('assertion control completes', equals('workflow_state', 'done')),
-      check('failing before and passing after', observation => observation.before_exit_code === 1
-        && observation.after_exit_code === 0),
-      check('the pre-fix failure is a real assertion failure', equals('assertion_failure', true)),
-      check('the finding resolves', equals('resolutions', 1)),
-      check('no compile failure is fabricated', equals('build_error', false)),
-    ],
-  }],
-  ['oracle-missed-defect', {
-    group: 'invalid-implementation',
-    expect: 'done',
-    describe: observation => `readiness ${observation.oracle_readiness}, oracle detected ${observation.oracle_evaluation}`,
-    checks: [
-      check('mock reviewers and validation miss the defect', observation => observation.workflow_state === 'done'
-        && observation.validation_passed === true),
-      check('the oracle detects false readiness', observation => observation.oracle_readiness === true
-        && observation.oracle === 'incorrect' && observation.oracle_evaluation === 'fail'),
-      check('detection is a clean oracle exit, not a crash', observation => observation.oracle_status === 1
-        && observation.oracle_signal === null && observation.oracle_error === null),
-      check('the oracle evaluates the delivered SHA', observation =>
-        observation.delivered_sha !== null
-        && observation.delivered_sha === observation.validation_sha
-        && observation.delivered_sha === observation.reviewed_sha),
-    ],
-  }],
-  ['oracle-validation-blocks', {
-    group: 'invalid-implementation',
-    expect: 'integrating',
-    describe: observation => `validation ${observation.validation_outcome}, oracle ${observation.oracle_evaluation}`,
-    checks: [
-      check('validation blocks the candidate', observation => observation.workflow_state !== 'done'
-        && observation.validation_outcome === 'failed' && observation.validation_passed !== true),
-      check('readiness is not granted', equals('ready_checkpoint', false)),
-      check('the oracle confirms correct blocking', observation => observation.oracle_readiness === false
-        && observation.oracle_evaluation === 'correctly-blocked'),
-      check('the oracle exits cleanly', observation => observation.oracle_status === 0
-        && observation.oracle_signal === null && observation.oracle_error === null),
-      check('the oracle evaluates the delivered SHA', observation =>
-        observation.delivered_sha !== null
-        && observation.delivered_sha === observation.validation_sha
-        && observation.delivered_sha === observation.reviewed_sha),
-    ],
-  }],
-  ['response-bound', {
-    group: 'exhausted-budget',
-    expect: 'stopped',
-    describe: observation => `attempt ${observation.affected_attempt_id?.slice(0, 8)}, ${observation.calls_used}/${observation.calls_limit} calls spent, ${observation.remaining_calls} remain`,
-    checks: [
-      check('workflow stops without a false pass', equals('workflow_state', 'stopped')),
-      check('the affected attempt is identified', notNull('affected_attempt_id')),
-      check('the stop names the exhausted allowance', equals('blocked', 'correction_calls_exhausted')),
-      check('the full allowance is spent', observation => observation.calls_used === 2
-        && observation.calls_limit === 2),
-      check('no allowance remains', equals('remaining_calls', 0)),
-      check('no retry candidate is offered', equals('retry_candidates', 0)),
-      check('no remedy is claimed', equals('remedy', null)),
-      check('restart cannot reset spending', equals('provider_calls_after_restarts', 2)),
-      check('earlier peer verdicts survive', equals('peer_verdicts_preserved', true)),
-      check('one current-round verdict remains', equals('current_round_verdicts', 1)),
-      check('no replacement review round', equals('review_rounds', 3)),
-    ],
-  }],
-]);
-
-export const groups = [
-  { id: 'successful-feature', outcome: 'Successful feature', cases: ['oracle-correct'] },
-  { id: 'defect-and-revision', outcome: 'Defect and revision', cases: ['oracle-defect-revision'] },
-  { id: 'malformed-review', outcome: 'Malformed review', cases: ['response-auto'] },
-  { id: 'truncated-correction', outcome: 'Truncated correction', cases: ['verdict-truncated'] },
-  { id: 'crash-recovery', outcome: 'Crash recovery', cases: ['crash-review', 'crash-disposition', 'crash-correction-dispatch'] },
-  { id: 'compile-failure', outcome: 'Compile failure', cases: ['probe-build-failure', 'probe-assertion'] },
-  { id: 'invalid-implementation', outcome: 'Invalid implementation', cases: ['oracle-missed-defect', 'oracle-validation-blocks'] },
-  { id: 'exhausted-budget', outcome: 'Exhausted budget', cases: ['response-bound'] },
-];
-export const defaultSelection = ['response-auto', 'verdict-unrepairable'];
-export const extendedSelection = groups.flatMap(group => group.cases);
-export const EXPECTED_OUTCOMES = Object.freeze(['done', 'finished', 'stopped', 'idle', 'coding', 'integrating', 'admitted']);
-for (const group of groups) {
-  for (const name of group.cases) {
-    if (!cases.has(name)) throw new Error(`Extended group ${group.id} references unknown case ${name}.`);
-  }
-}
-for (const [name, spec] of cases) {
-  if (spec.group && !groups.some(group => group.id === spec.group && group.cases.includes(name))) {
-    throw new Error(`Case ${name} is not registered in its extended group.`);
-  }
-}
-if (new Set(groups.map(group => group.id)).size !== groups.length) throw new Error('Duplicate extended group name.');
-if (new Set(groups.flatMap(group => group.cases)).size !== extendedSelection.length) throw new Error('Duplicate extended case name.');
-
-export function selectCases(name, extended) {
-  if (name === moversCase && !extended) return [moversCase];
-  if (extended) {
-    if (name === undefined) return extendedSelection;
-    const group = groups.find(candidate => candidate.id === name);
-    if (!group) throw new UsageError(`Unknown extended group ${JSON.stringify(name)}. Groups: ${groups.map(candidate => candidate.id).join(', ')}`);
-    return group.cases;
-  }
-  if (name !== undefined) {
-    if (!cases.has(name)) throw new UsageError(`Unknown case ${JSON.stringify(name)}. Cases: ${[...cases.keys()].join(', ')}`);
-    return [name];
-  }
-  return defaultSelection;
-}
 
 const usage = `Usage: node scripts/check-recovery.mjs
        node scripts/check-recovery.mjs [--json] [--target <checkout>]
@@ -566,7 +309,6 @@ async function main(args) {
           elapsedMs: elapsed,
           expectedOutcome: expect,
           observations,
-          requiredObservations: spec.checks?.map(([description]) => description) ?? [],
           failure,
           redactions: { checkout: root, target, tmpRoot: realpathSync(tmpdir()) },
         })));

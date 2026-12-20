@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { cases, EXPECTED_OUTCOMES, moversCase, selectCases } from './check-recovery.mjs';
+import { cases, EXPECTED_OUTCOMES, moversCase, selectCases, UsageError } from './recovery-cases.mjs';
 import { sanitizeFailure } from './recovery-report.mjs';
 import {
   buildComparisonRecord,
@@ -13,8 +13,6 @@ import {
   groupCaseRecords,
   parseCaseRecords,
 } from './recovery-compare.mjs';
-
-class UsageError extends Error {}
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const checkScript = join(root, 'scripts/check-recovery.mjs');
@@ -331,12 +329,7 @@ async function main(args) {
     trials = Number(values.trials);
   }
 
-  let selected;
-  try {
-    selected = selectCases(name, Boolean(values.extended));
-  } catch (error) {
-    throw new UsageError(error.message);
-  }
+  const selected = selectCases(name, Boolean(values.extended));
   if (!selected.length) throw new UsageError(`Empty selection. ${usage}`);
 
   let baselinePath;

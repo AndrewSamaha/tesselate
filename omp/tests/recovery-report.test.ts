@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { requiredObservations } from "../../scripts/recovery-cases.mjs";
 import {
   REPORT_SCHEMA_VERSION,
   buildCaseRecord,
@@ -8,6 +9,7 @@ import {
   sanitizeFailure,
   validateCaseRecord,
 } from "../../scripts/recovery-report.mjs";
+import { buildComparisonRecord, parseCaseRecords } from "../../scripts/recovery-compare.mjs";
 
 const identity = {
   revision: "a".repeat(40),
@@ -37,7 +39,6 @@ const build = (caseName: string, group: string | null, final: Record<string, unk
     elapsedMs: 1234,
     expectedOutcome: final ? final.recovery_outcome ?? final.workflow_state ?? null : "done",
     observations: final ? [final] : [],
-    requiredObservations: ["representative observation"],
     redactions,
     ...options,
   });
@@ -183,6 +184,11 @@ const crashAfter = {
   fault_scenario: "crash-review",
   fault_point: "after-review-submission",
   second_resume_inert: true,
+  duplicate_reviewer_votes: false,
+  succeeded_reviewer_attempts: 4,
+  verdicts_preserved: true,
+  rounds_preserved: true,
+  correction_actions: 1,
   coder_launches: 2,
   full_reviewer_launches: 4,
   coding_attempts: 2,
@@ -199,7 +205,6 @@ const crash = buildCaseRecord({
   elapsedMs: 4321,
   expectedOutcome: "done",
   observations: [crashBefore, crashAfter],
-  requiredObservations: ["fault fired", "second resume inert"],
   redactions,
 });
 assert.deepEqual(crash.second_resume_delta, {
@@ -226,6 +231,10 @@ const replayBefore = {
   correction_calls_reserved: 0,
   mock_provider_calls: 1,
 };
+const replayScoped = {
+  point: "before_scoped_review",
+  full_reviewer_launches: 0,
+};
 const replayAfter = {
   point: "final",
   workflow_state: "finished",
@@ -244,8 +253,7 @@ const replay = buildCaseRecord({
   passed: true,
   elapsedMs: 900,
   expectedOutcome: "finished",
-  observations: [replayBefore, replayAfter],
-  requiredObservations: ["replay adds no provider call"],
+  observations: [replayScoped, replayBefore, replayAfter],
   redactions,
 });
 assert.deepEqual(receiptReplayDelta([replayBefore, replayAfter], replayAfter), {
@@ -301,7 +309,7 @@ const lines = `${JSON.stringify(readyRecord)}\n\n${JSON.stringify(harness)}\n`;
 const parsed = parseReportLines(lines, "sample.jsonl");
 assert.equal(parsed.length, 2);
 assert.equal(reportSummary(parsed, 5_000), "1 passed, 1 failed, 2 attempted, 1 group in 5000 ms");
-assert.throws(() => parseReportLines('{"case":"incomplete"}\n', "bad.jsonl"), /bad\.jsonl line 1: record lacks schema_version/);
+assert.throws(() => parseReportLines('{"case":"incomplete"}\n', "bad.jsonl"), /bad\.jsonl line 1 \(case incomplete\): record lacks schema_version/);
 assert.throws(() => parseReportLines("", "empty.jsonl"), /contains no JSON Lines records/);
 
 assert.throws(() => validateCaseRecord({ ...readyRecord, schema_version: 1 }), /schema_version/);
@@ -319,5 +327,132 @@ assert.throws(() => validateCaseRecord({
   failure: { kind: "guess", detail: "x" },
 }), /failure\.kind/);
 assert.throws(() => validateCaseRecord({ ...harness, error: "raw sandbox /tmp/secret" }), /does not match/);
+
+// Movers keeps both historical expectations: a declared stop and a declared
+// admission are valid outcomes for the same ungrouped case.
+const moversStopped = build("verdict-legacy-cap", null, {
+  point: "final",
+  workflow_state: "stopped",
+  recovery_outcome: "stopped",
+  admitted_verdicts: 2,
+  conflicting_reviewer_verdicts: 0,
+  correction_calls_reserved: 0,
+});
+assert.equal(moversStopped.passed, true);
+assert.equal(moversStopped.observed_outcome, "stopped");
+validateCaseRecord(moversStopped);
+const moversAdmitted = build("verdict-legacy-cap", null, {
+  point: "final",
+  workflow_state: "stopped",
+  recovery_outcome: "admitted",
+  admitted_verdicts: 3,
+  conflicting_reviewer_verdicts: 0,
+  correction_calls_reserved: 0,
+});
+assert.equal(moversAdmitted.passed, true);
+assert.equal(moversAdmitted.observed_outcome, "admitted");
+validateCaseRecord(moversAdmitted);
+
+// A failed record with final evidence can still be well-formed when it names
+// the registered observation that was unmet.
+const unmet = build("oracle-correct", "successful-feature", { ...ready, independent_reviewers: 1, final_passes: 1 }, {
+  passed: false,
+  failure: { kind: "observation", detail: "required observation not met: two independent reviewers pass" },
+});
+assert.equal(unmet.observation_status, "final");
+assert.equal(unmet.observed_outcome, "done");
+validateCaseRecord(unmet);
+
+// Derived fields are re-read from the observations, so a saved report cannot
+// contradict its own evidence or invent measurements.
+assert.equal(readyRecord.required_observations.length, requiredObservations("oracle-correct").length);
+assert.deepEqual(readyRecord.required_observations, requiredObservations("oracle-correct"));
+assert.deepEqual(parseReportLines(
+  [readyRecord, refusal, exhausted, falseReady, crash, replay, moversStopped, moversAdmitted, unmet]
+    .map(record => JSON.stringify(record)).join("\n"),
+  "round-trip.jsonl",
+).length, 9);
+assert.throws(() => validateCaseRecord({ ...unmet, failure: { kind: "outcome", detail: unmet.failure.detail } }),
+  /record\.failure\.kind is outcome without an observed outcome that differs from the expectation/);
+
+assert.throws(() => validateCaseRecord({ ...harness, passed: true, error: null, failure: null }),
+  /record\.passed is true without a final observation/);
+assert.throws(() => validateCaseRecord({ ...readyRecord, expected_outcome: "stopped" }),
+  /record\.observed_outcome does not match the declared expectation/);
+
+const alteredReadiness = structuredClone(readyRecord);
+alteredReadiness.evidence.readiness.ready_checkpoint = false;
+assert.throws(() => validateCaseRecord(alteredReadiness),
+  /record\.evidence\.readiness\.ready_checkpoint does not match the final observation/);
+
+const alteredOracle = structuredClone(falseReady);
+alteredOracle.evidence.correctness.oracle_evaluation = "pass";
+assert.throws(() => validateCaseRecord(alteredOracle),
+  /record\.evidence\.correctness\.oracle_evaluation does not match the final observation/);
+
+const alteredSha = structuredClone(readyRecord);
+alteredSha.shas.delivered = "4".repeat(40);
+assert.throws(() => validateCaseRecord(alteredSha),
+  /record\.shas\.delivered does not match the final observation/);
+
+const zeroReceiptDelta = {
+  coder_launches: 0,
+  coding_attempts: 0,
+  full_reviewer_launches: 0,
+  review_rounds: 0,
+  admitted_verdicts: 0,
+  correction_calls_reserved: 0,
+  mock_provider_calls: 0,
+};
+const forgedReplay = structuredClone(readyRecord);
+forgedReplay.receipt_replay_delta = zeroReceiptDelta;
+assert.throws(() => validateCaseRecord(forgedReplay),
+  /record\.receipt_replay_delta is not null without the source observations/);
+
+const forgedSecondResume = structuredClone(readyRecord);
+forgedSecondResume.second_resume_delta = {
+  coder_launches: 0,
+  reviewer_launches: 0,
+  task_attempts: 0,
+  review_rounds: 0,
+  admitted_verdicts: 0,
+  correction_reservations: 0,
+  mock_provider_calls: 0,
+};
+assert.throws(() => validateCaseRecord(forgedSecondResume),
+  /record\.second_resume_delta is not null without the source observations/);
+
+const forgedDelta = structuredClone(crash);
+forgedDelta.second_resume_delta.coder_launches = 1;
+assert.throws(() => validateCaseRecord(forgedDelta),
+  /record\.second_resume_delta\.coder_launches does not match the source observations/);
+
+const tamperedEvidenceList = structuredClone(readyRecord);
+tamperedEvidenceList.required_observations = [];
+assert.throws(() => validateCaseRecord(tamperedEvidenceList),
+  /record\.required_observations does not match the registered case evidence/);
+
+const underReviewed = structuredClone(readyRecord);
+const underReviewedFinal = underReviewed.observations[0] as Record<string, unknown>;
+underReviewedFinal.independent_reviewers = 1;
+underReviewedFinal.final_passes = 1;
+underReviewed.evidence.review.independent_reviewers = 1;
+underReviewed.evidence.review.final_passes = 1;
+assert.throws(() => validateCaseRecord(underReviewed),
+  /record\.required_observations not met by the final observation: two independent reviewers pass/);
+
+// The same contradiction is rejected by saved-report validation and by paired ingestion.
+assert.throws(() => parseReportLines(`${JSON.stringify(alteredSha)}\n`, "tampered.jsonl"),
+  /tampered\.jsonl line 1 \(case oracle-correct\): record\.shas\.delivered does not match the final observation/);
+const pairedParse = parseCaseRecords(`${JSON.stringify(alteredReadiness)}\n`, "candidate.jsonl");
+assert.equal(pairedParse.records.length, 0);
+assert.match(pairedParse.errors[0],
+  /candidate\.jsonl line 1 \(case oracle-correct\): record\.evidence\.readiness\.ready_checkpoint does not match the final observation/);
+assert.throws(() => buildComparisonRecord({
+  caseName: "oracle-correct",
+  baselineTrials: [readyRecord],
+  candidateTrials: [alteredSha],
+  compareElapsedMs: 10,
+}), /sides\.candidate\.trials\[0\] record\.shas\.delivered does not match the final observation/);
 
 console.log("PASS recovery reports keep outcome categories, counters and replay deltas distinct");
