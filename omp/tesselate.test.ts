@@ -2219,10 +2219,17 @@ catch(error){if(String(error).includes("Readiness requires the recorded"))proces
         });
       }
       execFileSync("bun",[script,options,"resume"],{env:process.env});
+      const afterResumeRecord = ext.workflowRecord(config, repo, id);
+      assert.equal(afterResumeRecord.phase, record.phase, "second resume leaves the workflow phase unchanged");
       const afterResume = evidence.readReviewEvidence(state_dir, nativeCall, id, lane.task_id);
       const replay = evidence.replayProblems(beforeResume, afterResume);
       assert.deepEqual(replay, [], `second recovery must be inert: ${replay.join("; ")}`);
-      const secondResumeInert = replay.length === 0;
+      const afterProblems = reviewCrash
+        ? evidence.reviewRecoveryProblems(afterResume, { rounds: 2, reviewersPerRound: 2, reviewerLaunches: 4, coderLaunches: 2 })
+        : [];
+      assert.deepEqual(afterProblems, [], `crash recovery evidence after resume: ${afterProblems.join("; ")}`);
+      const secondResumeInert = replay.length === 0 && afterProblems.length === 0
+        && afterResumeRecord.phase === record.phase && afterResumeRecord.phase === "done";
       const state = afterResume.ledger;
       assert.equal(new Set(state.actions.map(a=>a.id)).size,state.actions.length);assert.ok(state.deliveries.filter(d=>state.attempts.some(a=>a.id===d.attempt_id && a.outcome==="succeeded")).every(d=>!d.startup_acknowledged && d.prompt?.launch_log_hash && d.acknowledged));
       if (reviewCrash) {
@@ -2231,7 +2238,7 @@ catch(error){if(String(error).includes("Readiness requires the recorded"))proces
         if (observeRecovery) report({
           point: "final",
           fixture: transition,
-          workflow_state: record.phase,
+          workflow_state: afterResumeRecord.phase,
           fault_fired: Boolean(trigger),
           fault_point: trigger.point,
           fault_scenario: trigger.scenario,
@@ -2242,6 +2249,7 @@ catch(error){if(String(error).includes("Readiness requires the recorded"))proces
           admitted_verdicts: afterResume.verdicts.length,
           coding_attempts: afterResume.task.attempts,
           correction_calls_reserved: (state.review_corrections ?? []).flatMap((plan: { turns?: unknown[] }) => plan.turns ?? []).length,
+          mock_provider_calls: null,
           succeeded_reviewer_attempts: succeededReviewers.length,
           duplicate_reviewer_votes: duplicateVotes,
           verdicts_preserved: JSON.stringify(beforeResume.verdicts) === JSON.stringify(afterResume.verdicts),

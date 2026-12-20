@@ -129,6 +129,13 @@ export const cases = new Map([
       check('the recorded trigger names this scenario and injection point', observation =>
         observation.fault_scenario === name && observation.fault_point === faultPoint(name)),
       check('second resume changes nothing', equals('second_resume_inert', true)),
+      check('second resume adds no work or spend', (observation, { observations }) => {
+        const before = observations.find(row => row.point === 'before_second_resume');
+        if (!before) return false;
+        return ['coding_attempts', 'coder_launches', 'full_reviewer_launches', 'review_rounds',
+          'admitted_verdicts', 'correction_calls_reserved'].every(key => observation[key] === before[key])
+          && observation.mock_provider_calls === before.mock_provider_calls;
+      }),
       check('two review rounds', equals('review_rounds', 2)),
       check('exactly one persisted vote per reviewer per round', observation => observation.admitted_verdicts === 4
         && observation.duplicate_reviewer_votes === false),

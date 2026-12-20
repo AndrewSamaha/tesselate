@@ -75,7 +75,7 @@ node scripts/check-recovery.mjs --extended --json > recovery-extended.jsonl
 | `defect-and-revision` | Defect and revision | `oracle-defect-revision` | Initial rejections with the boundary finding, failing pre-fix and passing post-fix assertions, two fresh passes in a second round, correct final SHA and a passing oracle. |
 | `malformed-review` | Malformed review | `response-auto` | The original submission is recovered with one bounded provider call; replay adds no coder launch, coding attempt, reviewer launch, review round or provider call. |
 | `truncated-correction` | Truncated correction | `verdict-truncated` | The first receipt and both peer verdicts survive, one bounded retry is authorized, all three unverified checks remain, and the incomplete verdict never passes. |
-| `crash-recovery` | Coordinator crash | `crash-review`, `crash-disposition`, `crash-correction-dispatch` | The injected fault fires; each round has one coder launch and two reviewer launches, with exactly one persisted vote per reviewer per round; a second resume changes neither launches nor votes. |
+| `crash-recovery` | Coordinator crash | `crash-review`, `crash-disposition`, `crash-correction-dispatch` | The injected fault fires; each round has one coder launch and two reviewer launches, with exactly one persisted vote per reviewer per round; a second resume preserves launches, votes, task attempts, correction reservations and receipts, and applied actions and acknowledgments. |
 | `compile-failure` | Compile failure | `probe-build-failure`, `probe-assertion` | A real build error is inconclusive and resolves no finding even though the post-fix assertion passes; the assertion control does resolve its finding. |
 | `invalid-implementation` | Invalid implementation | `oracle-missed-defect`, `oracle-validation-blocks` | The first detects false readiness with a clean nonzero oracle exit rather than a crash; the second blocks validation before readiness and the oracle confirms correct blocking. |
 | `exhausted-budget` | Exhausted budget | `response-bound` | The stop identifies the affected attempt and `correction_calls_exhausted`, reports 2 of 2 calls spent and no remaining call, offers no remedy or retry candidate, and restarting spends nothing more. |
@@ -624,9 +624,10 @@ have exactly one final observation, an observed outcome matching
 `expected_outcome`, and every evidence check registered for its case met by the
 observations; null evidence is never treated as zero. A well-formed failed
 record keeps its partial or empty observations. The schema is unchanged, so
-existing schema-v2 reports need no migration. A complete
-extended JSON run produced twelve parseable
-records, one per constituent case, and
+existing schema-v2 records need no format migration; validation re-runs the
+current case registry, so a record that predates a change to its case's required
+observations must be regenerated. A complete extended JSON run produced twelve
+parseable records, one per constituent case, and
 `VALID recovery-extended.jsonl: 12 passed, 0 failed, 12 attempted, 8 groups`.
 `bun test omp/tests/recovery-report.test.ts` validates representative records
 for normal readiness, expected refusal, exhausted budget, detected false
@@ -935,8 +936,12 @@ recorded.
 verdicts and the supervision ledger. Its checks return explicit problems for
 duplicate votes, missing or duplicate reviewer launches, missing successful
 ledger attempts, non-independent reviewers, the wrong number of rounds and
-replayed work. Crash reports include the scenario and point that actually
-fired, not just a boolean.
+replayed work. Replay comparison keys attempts, corrections, actions, deliveries,
+instructions and grants by identity, so a replacement is detected even when the
+count does not change; attempts, correction reservations and receipts,
+authorizations, applied actions and acknowledgments must survive a second
+resume unchanged, while incidental read timestamps do not participate. Crash
+reports include the scenario and point that actually fired, not just a boolean.
 
 Run `bun test omp/tests` for the helper and mutation checks; the relevant
 recovery scenarios still exercise coordinator behavior.
@@ -959,7 +964,8 @@ recovery scenarios still exercise coordinator behavior.
    Required evidence is the trigger scenario and point, both launch and ledger
    identity, one dispatch and one persisted vote per reviewer per round,
    independent reviewers, the exact number of rounds, and unchanged launches,
-   verdicts and rounds after a second resume or receipt replay.
+   verdicts, rounds, task attempts, correction reservations and receipts,
+   applied actions and acknowledgments after a second resume or receipt replay.
 5. Add a negative control for any new check. `bun omp/tests/simulation-helpers.test.ts`
    must keep missing triggers, cross-scenario triggers, wrong occurrences,
    duplicate votes, missing or reused launches and replayed evidence failing.
