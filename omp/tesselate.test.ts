@@ -1465,6 +1465,16 @@ process.stdout.write(JSON.stringify({type:'result',status:'done',summary,model:'
             assert.match(feedback.issue.message,/2 of 2/);
             assert.match(feedback.issue.message,/no further correction calls/);
             assert.equal(feedback.remedy,undefined);
+            assert.equal(status.state,"stopped");
+            assert.equal(status.status.state,"stopped");
+            assert.equal(status.status.blocked.condition,"a worker submission was not accepted");
+            assert.equal(status.status.blocked.object,`${feedback.assignment}: ${feedback.issue.message}`);
+            assert.equal(status.status.blocked.remedy,"no automatic response correction is currently available");
+            assert.deepEqual(status.status.remedies,[]);
+            assert.equal(status.attention.event,"attention.stopped");
+            assert.equal(status.attention.condition,status.status.blocked.condition);
+            assert.equal(status.attention.object,status.status.blocked.object);
+            assert.deepEqual(status.attention.remedies,[]);
             assert.equal(status.response_corrections.retry_candidates.length,0);
             assert.equal(calls.length,2,"status inspection must not spend another call");
             assert.equal(call("reviews.rounds.list",{task_id,page}).items.length,3);
