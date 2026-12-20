@@ -1,0 +1,104 @@
+name: Simulation recovery check
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      selection:
+        description: Simulation selection to run
+        required: true
+        default: extended
+        type: choice
+        options:
+          - extended
+          - quick
+
+permissions:
+  contents: read
+
+concurrency:
+  group: simulation-recovery-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  simulation-recovery:
+    name: simulation-recovery
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      CARGO_TERM_COLOR: never
+      RUST_BACKTRACE: "1"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24.10.0"
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.5.0"
+
+      - name: Verify toolchain
+        run: |
+          set -euo pipefail
+          git --version
+          node --version
+          bun --version
+          cargo --version
+
+      - name: Determine simulation selection
+        id: selection
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.sha }}
+          MANUAL_SELECTION: ${{ github.event.inputs.selection }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            node scripts/ci-recovery.mjs select --mode "$MANUAL_SELECTION" --github-output "$GITHUB_OUTPUT"
+          else
+            node scripts/ci-recovery.mjs select --mode auto --base "$BASE_SHA" --head "$HEAD_SHA" --github-output "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run focused simulation tests
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          bun test \
+            omp/tests/simulation-helpers.test.ts \
+            omp/tests/recovery-report.test.ts \
+            omp/tests/compare-recovery.test.ts \
+            omp/tests/recovery-compare.test.ts \
+            omp/tests/target-preflight.test.ts \
+            omp/tests/ci-recovery.test.ts
+
+      - name: Build coordinator
+        timeout-minutes: 15
+        run: cargo build --locked
+
+      - name: Run and validate simulation
+        timeout-minutes: 30
+        env:
+          SELECTION: ${{ steps.selection.outputs.selection }}
+          CI_ARTIFACTS: ${{ runner.temp }}/simulation-recovery
+        run: |
+          set -euo pipefail
+          node scripts/ci-recovery.mjs run --selection "$SELECTION" --artifacts "$CI_ARTIFACTS"
+
+      - name: Upload sanitized failure summary
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: simulation-recovery-failure
+          path: ${{ runner.temp }}/simulation-recovery/failure-summary.md
+          if-no-files-found: warn
+          retention-days: 7

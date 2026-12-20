@@ -701,6 +701,24 @@ except `error` is now sanitized as described above. Readers should branch on
 old unsanitized `error`. Saved v1 JSON Lines do not need rewriting; the runner
 emits v2 only.
 
+## Pull-request check
+
+The `simulation-recovery` GitHub Actions check runs the focused simulation
+helper, report and comparison tests, a locked Rust build and the default quick
+pair. Pull requests that change the coordinator, workflow modules, harness,
+reports, fixtures or oracles run the extended selection instead. Manual dispatch
+runs the full check by default. The job validates schema-v2 JSON Lines, exact
+case coverage, same-target paired parity and negative controls for invalid
+reports and false savings. It fails on missing cases, invalid evidence,
+unexpected outcomes, timeouts and command failures, and never gates on wall
+time or mock provider cost.
+
+On failure it retains only a sanitized summary with case names and rerun
+commands; raw JSON Lines and sandbox state are not uploaded. The workflow uses
+read-only permissions, no secrets, a non-persisted checkout and SHA-pinned
+actions. See [the CI check guide](ci-recovery-check.md) for triggers,
+prerequisites, local reproduction and branch-protection setup.
+
 ## Small releases, each with a decision it enables
 
 ### 1. Make the quick check routine
