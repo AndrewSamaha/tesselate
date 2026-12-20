@@ -148,10 +148,24 @@ git worktree add --detach "$candidate" <rev-b>
 (cd "$candidate" && cargo build --locked --offline)
 ```
 
+The module preflight runs before the first target import in the same disposable
+environment as a case: its own temporary working directory, `HOME`, `TMPDIR` and
+XDG paths, an allowlisted tool `PATH`, and system Git configuration disabled. It
+imports only the selected target's `omp/tesselate.ts`, which loads that
+checkout's `workflow.ts` and `roles.ts`, and checks the hooks the selection uses.
+Errors are sanitized, the probe is bounded to 15 seconds, and its sandbox and
+process group are removed on success, failure, timeout and interruption.
+
 A missing executable, missing module, unloadable module, or missing hook used by
 the selected case exits `2` before any case runs. There is no fallback to the
 invoking checkout, even when it has the same file, and no such failure can be
 reported as a correct workflow refusal.
+
+The preflight environment is an access-narrowing allowlist, not an OS sandbox.
+Target modules are ordinary local code running with the caller's user
+permissions: they can still open absolute paths, reach the network and spawn
+processes. Point `--target` only at checkouts you trust; use an OS-level sandbox
+or container for arbitrary untrusted code.
 
 `--json` separates target identity from fixture identity:
 
