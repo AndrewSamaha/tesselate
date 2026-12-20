@@ -118,11 +118,172 @@ function reviewRecoveryProblems(evidence, { rounds: expectedRounds, reviewersPer
   return problems;
 }
 
+// Compare durable state by identity so a replacement with an unchanged count is
+// still a replay problem. Incidental read timestamps and array position are not
+// evidence that a second resume did work, so the projections below omit them.
+function canonical(value) {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  if (value !== null && typeof value === "object") {
+    return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical(value[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value ?? null);
+}
+
+function stableFields(label, before, after) {
+  const changed = Object.keys(before).filter(field => canonical(before[field]) !== canonical(after[field]));
+  if (!changed.length) return [];
+  const describe = value => {
+    const text = canonical(value);
+    return text.length > 96 ? `${text.slice(0, 93)}...` : text;
+  };
+  return [`${label} changed on replay: ${changed.map(field =>
+    `${field} ${describe(before[field])} -> ${describe(after[field])}`).join(", ")}`];
+}
+
+function stableCollection(label, beforeItems, afterItems, keyOf, project) {
+  const problems = [];
+  const before = new Map((beforeItems ?? []).map(item => [keyOf(item), item]));
+  const after = new Map((afterItems ?? []).map(item => [keyOf(item), item]));
+  for (const [key, item] of before) {
+    const current = after.get(key);
+    if (!current) {
+      problems.push(`${label} ${key} disappeared on replay`);
+      continue;
+    }
+    problems.push(...stableFields(`${label} ${key}`, project(item), project(current)));
+  }
+  for (const key of after.keys()) {
+    if (!before.has(key)) problems.push(`${label} ${key} appeared on replay`);
+  }
+  return problems;
+}
+
+function taskState(task) {
+  return {
+    attempts: task.attempts ?? null,
+    status: task.status ?? null,
+    owner: task.owner ?? null,
+    submitted_commits: task.submitted_commits ?? [],
+    result: task.result ?? null,
+  };
+}
+
+function attemptState(attempt) {
+  return {
+    label: attempt.label ?? null,
+    role: attempt.role ?? null,
+    task_id: attempt.task_id ?? null,
+    outcome: attempt.outcome ?? null,
+    launch_fenced: attempt.launch_fenced ?? false,
+    receipt: attempt.receipt ?? null,
+    retry_authorized: attempt.retry_authorized ?? null,
+  };
+}
+
+function correctionState(plan) {
+  return {
+    task_id: plan.task_id ?? null,
+    round_id: plan.round_id ?? null,
+    reviewer: plan.reviewer ?? null,
+    spec_revision: plan.spec_revision ?? null,
+    scope_hash: plan.scope_hash ?? null,
+    response_hash: plan.response_hash ?? null,
+    budget: plan.budget ?? null,
+    blocked: plan.blocked ?? null,
+    retry: plan.retry ? {
+      cause: plan.retry.cause ?? null,
+      ordinal: plan.retry.ordinal ?? null,
+      output_tokens: plan.retry.output_tokens ?? null,
+      prior_deadline: plan.retry.prior_deadline ?? null,
+      prior_receipt_hash: plan.retry.prior_receipt_hash ?? null,
+      reason: plan.retry.reason ?? null,
+      requested_by: plan.retry.requested_by ?? null,
+    } : null,
+    turns: (plan.turns ?? []).map(turn => ({
+      ordinal: turn.ordinal ?? null,
+      request_hash: turn.request_hash ?? null,
+      receipt_hash: turn.receipt_hash ?? null,
+      result: turn.result ?? null,
+      usage: turn.usage ?? null,
+      provider: turn.provider ?? null,
+    })),
+  };
+}
+
+function actionState(action) {
+  return {
+    applied_event: action.applied_event ?? null,
+    checkpoint_id: action.checkpoint_id ?? null,
+    spec_revision: action.spec_revision ?? null,
+    task_id: action.task_id ?? null,
+    task_revision: action.task_revision ?? null,
+    candidate: action.candidate ?? null,
+    decision: action.decision ?? null,
+  };
+}
+
+function deliveryState(delivery) {
+  return {
+    stock: delivery.stock ?? false,
+    task_id: delivery.task_id ?? null,
+    actor: delivery.actor ?? null,
+    spec_revision: delivery.spec_revision ?? null,
+    candidate: delivery.candidate ?? null,
+    role: delivery.role ?? null,
+    instruction_ids: delivery.instruction_ids ?? [],
+    manifest_hash: delivery.manifest_hash ?? null,
+    acknowledged: delivery.acknowledged ?? false,
+    blocked: delivery.blocked ?? false,
+    action_id: delivery.action_id ?? "",
+    startup_acknowledged: delivery.startup_acknowledged ?? false,
+    prompt: delivery.prompt ? {
+      hash: delivery.prompt.hash ?? null,
+      launch_log_hash: delivery.prompt.launch_log_hash ?? null,
+    } : null,
+  };
+}
+
+function instructionState(instruction) {
+  return {
+    task_id: instruction.task_id ?? null,
+    attempt_id: instruction.attempt_id ?? null,
+    spec_revision: instruction.spec_revision ?? null,
+    kind: instruction.kind ?? null,
+    hash: instruction.hash ?? null,
+    acknowledged: instruction.acknowledged ?? false,
+  };
+}
+
+function grantState(grant) {
+  return {
+    scope: grant.scope ?? null,
+    one_shot: grant.one_shot ?? false,
+    consumed: Boolean(grant.consumed_at),
+    revoked: Boolean(grant.revoked_at),
+    expires_at: grant.expires_at ?? null,
+    human_source: grant.human_source ?? null,
+    reason: grant.reason ?? null,
+  };
+}
+
 function replayProblems(before, after) {
   const problems = [];
   for (const key of ["launches", "verdicts", "rounds"]) {
-    if (JSON.stringify(before[key]) !== JSON.stringify(after[key])) problems.push(`${key} changed on replay`);
+    if (canonical(before[key] ?? []) !== canonical(after[key] ?? [])) problems.push(`${key} changed on replay`);
   }
+  const prior = before.ledger ?? {};
+  const current = after.ledger ?? {};
+  problems.push(...stableFields("task", taskState(before.task ?? {}), taskState(after.task ?? {})));
+  problems.push(...stableCollection("attempt", prior.attempts, current.attempts, attempt => attempt.id, attemptState));
+  problems.push(...stableCollection("review correction", prior.review_corrections, current.review_corrections,
+    plan => plan.attempt_id, correctionState));
+  problems.push(...stableCollection("action", prior.actions, current.actions, action => action.id, actionState));
+  problems.push(...stableCollection("delivery", prior.deliveries, current.deliveries,
+    delivery => delivery.attempt_id, deliveryState));
+  problems.push(...stableCollection("instruction", prior.instructions, current.instructions,
+    instruction => instruction.id, instructionState));
+  problems.push(...stableCollection("authorization grant", prior.authorization_grants, current.authorization_grants,
+    grant => grant.id, grantState));
   return problems;
 }
 
