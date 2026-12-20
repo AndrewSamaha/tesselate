@@ -72,6 +72,15 @@ function compare(caseName, baselineTrials, candidateTrials, options = {}) {
   });
 }
 
+function assertNoSavingsClaim(pair) {
+  assert.equal(pair.comparison.work.savings.eligible, false);
+  assert.equal(pair.comparison.work.savings.claimed, false);
+  const summary = formatPairSummary(pair);
+  assert.match(summary, /savings none \(/);
+  assert.doesNotMatch(summary, /savings claimed/);
+  validateComparisonRecord(pair);
+}
+
 const working = {
   workflow_state: "done",
   validation_passed: true,
@@ -139,6 +148,7 @@ assert.equal(movers.status, "expected-change");
 assert.equal(movers.passed, true);
 assert.equal(movers.comparison.outcome.changed, true);
 assert.equal(movers.comparison.outcome.expected_change, true);
+assert.equal(movers.comparison.work.savings.eligible, false);
 assert.equal(movers.comparison.work.savings.claimed, false);
 assert.equal(movers.comparison.work.savings.reason, "observed outcome changed");
 assert.equal(movers.comparison.work.metrics.mock_provider_calls.delta, 1);
@@ -198,6 +208,8 @@ assert.equal(mismatched.comparison.work.savings.claimed, false);
 const missingSide = compare("sample", [record({ final: working })], []);
 assert.equal(missingSide.status, "invalid");
 assert.equal(missingSide.passed, false);
+assert.equal(missingSide.comparison.work.savings.eligible, false);
+assert.equal(missingSide.comparison.work.savings.claimed, false);
 assert.ok(missingSide.problems.some(problem => problem.code === "missing-side"));
 assert.equal(missingSide.sides.baseline.trials.length, 1);
 assert.equal(missingSide.sides.candidate.trials.length, 0);
@@ -218,6 +230,7 @@ assert.ok(unevenTrials.problems.some(problem => problem.code === "trial-count-mi
 const cheaper = record({ final: { ...working, full_reviewer_launches: 1 } });
 const savings = compare("sample", [record({ final: { ...working, full_reviewer_launches: 3 } })], [cheaper]);
 assert.equal(savings.status, "parity");
+assert.equal(savings.comparison.work.savings.eligible, true);
 assert.equal(savings.comparison.work.savings.claimed, true);
 assert.deepEqual(savings.comparison.work.reduced, ["reviewer_launches"]);
 assert.match(formatPairSummary(savings), /savings claimed: reviewer_launches/);
@@ -257,6 +270,70 @@ assert.equal(lostCorrectness.passed, false);
 assert.ok(lostCorrectness.problems.some(problem => problem.code === "correctness-regression"));
 assert.equal(lostCorrectness.comparison.work.savings.claimed, false);
 
+// The pair verdict is authoritative: a cheaper candidate cannot claim savings
+// when the comparison is invalid or has lost evidence.
+const cheaperWork = { ...working, full_reviewer_launches: 1 };
+const cheaperCandidate = overrides => record({ final: { ...cheaperWork, ...overrides } });
+
+const cheaperMismatch = compare("sample", [record({ final: working })], [record({
+  final: cheaperWork,
+  identityOverrides: { fixture_sha256: "9".repeat(64) },
+})]);
+assertNoSavingsClaim(cheaperMismatch);
+assert.equal(cheaperMismatch.status, "invalid");
+assert.equal(cheaperMismatch.comparison.work.metrics.reviewer_launches.delta, -1);
+assert.equal(cheaperMismatch.comparison.work.savings.reason, "pair is invalid: fixture-identity-mismatch");
+assert.match(formatPairSummary(cheaperMismatch), /savings none \(pair is invalid: fixture-identity-mismatch\)/);
+assert.match(formatPairSummary(cheaperMismatch), /fixture_sha256 differs between sides/);
+
+const cheaperLostValidation = compare(
+  "sample",
+  [record({ final: working })],
+  [cheaperCandidate({ validation_passed: false, validation_outcome: "failed" })],
+);
+assertNoSavingsClaim(cheaperLostValidation);
+assert.equal(cheaperLostValidation.status, "regression");
+assert.equal(cheaperLostValidation.comparison.work.metrics.reviewer_launches.delta, -1);
+assert.equal(cheaperLostValidation.comparison.work.savings.reason, "pair regressed: validation-regression");
+assert.match(formatPairSummary(cheaperLostValidation), /savings none \(pair regressed: validation-regression\)/);
+
+const cheaperLostReadiness = compare(
+  "sample",
+  [record({ final: working })],
+  [cheaperCandidate({ ready_checkpoint: false })],
+);
+assertNoSavingsClaim(cheaperLostReadiness);
+assert.equal(cheaperLostReadiness.status, "regression");
+assert.equal(cheaperLostReadiness.comparison.work.metrics.reviewer_launches.delta, -1);
+assert.equal(cheaperLostReadiness.comparison.work.savings.reason, "pair regressed: readiness-regression");
+assert.match(formatPairSummary(cheaperLostReadiness), /savings none \(pair regressed: readiness-regression\)/);
+
+const cheaperLostCorrectness = compare(
+  "sample",
+  [record({ final: working })],
+  [cheaperCandidate({ oracle: "incorrect", oracle_evaluation: "fail" })],
+);
+assertNoSavingsClaim(cheaperLostCorrectness);
+assert.equal(cheaperLostCorrectness.status, "regression");
+assert.equal(cheaperLostCorrectness.comparison.work.metrics.reviewer_launches.delta, -1);
+assert.equal(cheaperLostCorrectness.comparison.work.savings.reason, "pair regressed: correctness-regression");
+assert.match(formatPairSummary(cheaperLostCorrectness), /savings none \(pair regressed: correctness-regression\)/);
+
+const cheaperRunFailure = compare("sample", [record({ final: working })], [cheaperCandidate()], {
+  problems: [{
+    code: "side-command-failed",
+    severity: "fatal",
+    side: "candidate",
+    detail: "candidate side could not run",
+  }],
+});
+assertNoSavingsClaim(cheaperRunFailure);
+assert.equal(cheaperRunFailure.status, "invalid");
+assert.equal(cheaperRunFailure.comparison.work.metrics.reviewer_launches.delta, -1);
+assert.equal(cheaperRunFailure.comparison.work.savings.reason, "pair is invalid: side-command-failed");
+assert.match(formatPairSummary(cheaperRunFailure), /savings none \(pair is invalid: side-command-failed\)/);
+assert.match(formatPairSummary(cheaperRunFailure), /problem: candidate side could not run/);
+
 // Repeated paired trials report sample count and variability without inventing a speed claim.
 const baselineTrials = [record({ final: working, elapsedMs: 100 }), record({ final: working, elapsedMs: 110 })];
 const candidateTrials = [record({ final: working, elapsedMs: 120 }), record({ final: working, elapsedMs: 130 })];
@@ -294,6 +371,17 @@ assert.throws(() => validateComparisonRecord({ ...parity, passed: false }), /pas
 const forgedSide = structuredClone(parity);
 forgedSide.sides.baseline.trials[0].schema_version = 1;
 assert.throws(() => validateComparisonRecord(forgedSide), /schema_version/);
+const contradictory = structuredClone(savings);
+contradictory.status = "invalid";
+contradictory.passed = false;
+contradictory.comparison.work.savings.eligible = false;
+contradictory.problems = [{
+  code: "fixture-identity-mismatch", severity: "fatal", side: "comparison",
+  detail: "fixture_sha256 differs between sides",
+}];
+assert.throws(() => validateComparisonRecord(contradictory), /savings\.claimed.*not parity/);
+contradictory.comparison.work.savings.eligible = true;
+assert.throws(() => validateComparisonRecord(contradictory), /savings\.eligible.*not parity/);
 
 assert.match(formatPairSummary(parity), /PARITY sample/);
 assert.match(comparisonSummary([parity, movers, earlierStop, mismatched]), /1 parity, 1 expected change, 1 regression, 1 invalid/);

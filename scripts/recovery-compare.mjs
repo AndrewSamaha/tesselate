@@ -229,7 +229,7 @@ function compareWork(base, cand) {
     unknown,
     inapplicable,
     same_outcome: sameOutcome,
-    savings: { eligible, claimed, reason },
+    savings: { eligible, claimed, reason: claimed ? `work reduced: ${reduced.join(', ')}` : reason },
   };
 }
 
@@ -283,6 +283,20 @@ function compareSides(base, cand) {
     });
   }
   return { outcome, validation, readiness, correctness, work, problems, warnings };
+}
+
+// The pair verdict is authoritative: a non-parity pair cannot be eligible for
+// or claim savings, whatever the individual side records and counters say.
+function applyPairVerdict(comparison, status, fatal) {
+  if (status === 'parity') return;
+  const savings = comparison.work.savings;
+  savings.eligible = false;
+  savings.claimed = false;
+  if (status === 'expected-change') return;
+  const codes = [...new Set(fatal
+    .filter(problem => status === 'regression' ? REGRESSION_CODES.has(problem.code) : !REGRESSION_CODES.has(problem.code))
+    .map(problem => problem.code))];
+  savings.reason = `${status === 'regression' ? 'pair regressed' : 'pair is invalid'}: ${codes.join(', ') || 'unspecified'}`;
 }
 
 function stabilityKey(record) {
@@ -595,6 +609,7 @@ export function buildComparisonRecord({
     : hasRegression ? 'regression'
       : comparison.outcome.expected_change ? 'expected-change' : 'parity';
   const passed = status === 'parity' || status === 'expected-change';
+  applyPairVerdict(comparison, status, fatal);
   const record = {
     schema_version: COMPARISON_SCHEMA_VERSION,
     kind: 'recovery-comparison',
@@ -782,8 +797,36 @@ export function validateComparisonRecord(record) {
     if (!isPlainObject(record.comparison[key])) invalid(`record.comparison.${key}`, 'is not an object');
   }
   if (!isPlainObject(record.comparison.work.savings)) invalid('record.comparison.work.savings', 'is not an object');
-  if (typeof record.comparison.work.savings.claimed !== 'boolean') {
+  const savings = record.comparison.work.savings;
+  if (typeof savings.eligible !== 'boolean') {
+    invalid('record.comparison.work.savings.eligible', 'is not a boolean');
+  }
+  if (typeof savings.claimed !== 'boolean') {
     invalid('record.comparison.work.savings.claimed', 'is not a boolean');
+  }
+  if (typeof savings.reason !== 'string' || !savings.reason) {
+    invalid('record.comparison.work.savings.reason', 'is not a non-empty string');
+  }
+  for (const key of ['reduced', 'increased', 'unknown']) {
+    if (!Array.isArray(record.comparison.work[key])) invalid(`record.comparison.work.${key}`, 'is not an array');
+  }
+  if (savings.eligible && record.status !== 'parity') {
+    invalid('record.comparison.work.savings.eligible', 'is true for a comparison that is not parity');
+  }
+  if (savings.claimed) {
+    if (record.status !== 'parity') {
+      invalid('record.comparison.work.savings.claimed', 'is true for a comparison that is not parity');
+    }
+    if (!savings.eligible) invalid('record.comparison.work.savings.claimed', 'is true while savings are not eligible');
+    if (!record.comparison.work.reduced.length) {
+      invalid('record.comparison.work.savings.claimed', 'is true without a reduced counter');
+    }
+    if (record.comparison.work.increased.length) {
+      invalid('record.comparison.work.savings.claimed', 'is true while work increased');
+    }
+    if (record.comparison.work.unknown.length) {
+      invalid('record.comparison.work.savings.claimed', 'is true with unknown work counts');
+    }
   }
   if (!isPlainObject(record.timing)) invalid('record.timing', 'is not an object');
   if (!['descriptive-only', 'paired-samples-descriptive', 'none'].includes(record.timing.claim)) {

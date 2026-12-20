@@ -337,12 +337,21 @@ The comparator fails closed on incomparable evidence:
 
 Savings are claimed only when both sides passed, both have final evidence, both
 observed the same outcome, every compared counter is known on both sides, at
-least one counter decreased, and none increased. Otherwise
-`comparison.work.savings.claimed` is false and `reason` names the blocker
-(`a side failed`, `missing final evidence`, `observed outcome changed`,
-`unknown work counts`, `work increased`, or `no work difference`). Per-counter
-deltas are still reported. A fix that recovers work after an earlier stop is
-not a savings claim when the outcomes differ.
+least one counter decreased, and none increased. The pair's final `status` is
+authoritative: any `invalid`, `regression` or `expected-change` pair makes
+`savings.eligible` and `savings.claimed` false even when a counter fell.
+Otherwise `comparison.work.savings.claimed` is false and `reason` names the
+blocker (`a side failed`, `missing final evidence`, `observed outcome changed`,
+`unknown work counts`, `work increased`, or `no work difference`); for a pair
+verdict it names the deciding problems, such as
+`pair is invalid: fixture-identity-mismatch` or
+`pair regressed: correctness-regression`. Per-counter metrics, `reduced`,
+`increased` and `unknown` are still reported. A fix that recovers work after an
+earlier stop is not a savings claim when the outcomes differ.
+
+`validateComparisonRecord` rejects contradictory saved records that claim
+savings for an invalid, regression or expected-change pair, claim savings
+without eligibility, or claim savings while work increased or stayed unknown.
 
 ### Timing
 
