@@ -2288,10 +2288,51 @@ else{const id=readdirSync(join(config.state_dir,"omp-runs")).find(ext.isRunId);a
       const record=ext.workflowRecord(config,repo,id);assert.equal(record.phase,"done");
       const launches=readFileSync(join(state_dir,"worker-launches.jsonl"),"utf8");
       assert.equal(launches.trim().split("\n").map(l=>JSON.parse(l)).filter(w=>w.role==="coder").length,2,"one effective coder per correction round despite controller death");
+      type NativeReview = { round_id: string; reviewer: string };
+      type NativeRound = { id: string };
+      type NativeTask = { id: string; owner: string };
+      type NativeAttempt = { role: string; outcome: string; label: string };
+      const nativeCall = <T>(op: string, params: unknown): T => JSON.parse(cli("--credential-file", credential_file, "call", `tesselate.v1.${op}`, "--params", JSON.stringify(params)));
+      const lane = Object.values(record.graph.lanes)[0];
+      const page = { limit: 500, after: null };
+      const reviewVerdicts = () => nativeCall<{ items: NativeReview[] }>("reviews.list", { task_id: lane.task_id, page }).items;
+      const reviewRounds = () => nativeCall<{ items: NativeRound[] }>("reviews.rounds.list", { task_id: lane.task_id, page }).items;
+      const reviewCrash = ["crash-review","crash-disposition","crash-correction-dispatch"].includes(transition!);
+      const verdictsAfterRecovery = reviewVerdicts();
+      const roundsAfterRecovery = reviewRounds();
+      if (reviewCrash) {
+        const task = nativeCall<{ items: NativeTask[] }>("tasks.list", { run_id: id, page }).items.find(item => item.id === lane.task_id);
+        assert.ok(task, "crash recovery preserves the task");
+        assert.equal(roundsAfterRecovery.length, 2, "crash recovery completes both review rounds without an extra round");
+        assert.equal(verdictsAfterRecovery.length, 4, "crash recovery submits exactly two verdicts per review round");
+        assert.ok(verdictsAfterRecovery.every(verdict => verdict.reviewer !== task.owner), "reviewers remain independent of the coder");
+        for (const round of roundsAfterRecovery) {
+          const roundVerdicts = verdictsAfterRecovery.filter(verdict => verdict.round_id === round.id);
+          assert.equal(roundVerdicts.length, 2, "each review round has one verdict per reviewer");
+          assert.equal(new Set(roundVerdicts.map(verdict => verdict.reviewer)).size, 2, "duplicate reviewer vote in the same round");
+        }
+        const reviewerLaunches = launches.trim().split("\n").map(line => JSON.parse(line)).filter(worker => worker.role === "reviewer");
+        const launchedKeys = reviewerLaunches.map(worker => {
+          const match = String(worker.prompt ?? "").match(/^Independent reviewer (\d+) for Tesselate task \S+, review round (\d+)\./);
+          assert.ok(match, "reviewer launch prompt identifies its round and reviewer");
+          return `${match[2]}:${match[1]}`;
+        });
+        assert.equal(new Set(launchedKeys).size, launchedKeys.length, "crash recovery must not relaunch an already dispatched reviewer");
+        assert.deepEqual(launchedKeys.sort(), ["1:1","1:2","2:1","2:2"], "reviewer dispatch covers each round reviewer once");
+      }
       execFileSync("bun",[script,"resume"],{env:process.env});
       assert.equal(readFileSync(join(state_dir,"worker-launches.jsonl"),"utf8"),launches,"second recovery is inert");
+      if (reviewCrash) {
+        assert.deepEqual(reviewVerdicts(), verdictsAfterRecovery, "second recovery must not resubmit review votes");
+        assert.deepEqual(reviewRounds(), roundsAfterRecovery, "second recovery must not add a review round");
+      }
       const state=JSON.parse(cli("--credential-file",credential_file,"call","tesselate.v1.supervision.snapshot","--params",JSON.stringify({run_id:id})));
       assert.equal(new Set(state.actions.map(a=>a.id)).size,state.actions.length);assert.ok(state.deliveries.filter(d=>state.attempts.some(a=>a.id===d.attempt_id && a.outcome==="succeeded")).every(d=>!d.startup_acknowledged && d.prompt?.launch_log_hash && d.acknowledged));
+      if (reviewCrash) {
+        const succeededReviewers = state.attempts.filter((attempt: NativeAttempt) => attempt.role === "reviewer" && attempt.outcome === "succeeded");
+        assert.equal(succeededReviewers.length, 4, "one effective reviewer attempt per round and reviewer");
+        assert.equal(new Set(succeededReviewers.map((attempt: NativeAttempt) => attempt.label)).size, 4, "no duplicate successful reviewer attempt labels");
+      }
       if(transition==="crash-terminal-failure") assert.ok(state.attempts.some(a=>a.outcome==="failed"),"failed attempt is terminal without inventing its final acknowledgment");
       return;
     }
