@@ -44,6 +44,10 @@ pub struct SupervisionTerms {
     pub max_worker_seconds: Option<u32>,
     #[serde(default)]
     pub review_soft_seconds: Option<u32>,
+    /// Fraction of an attempt allowance without meaningful progress before the
+    /// runner surfaces a warning. It never cancels work or spends budget.
+    #[serde(default)]
+    pub stall_warning_fraction: Option<f64>,
     #[serde(default)]
     pub retrieval_limits: Option<retrieval::RetrievalLimits>,
 }
@@ -60,6 +64,13 @@ impl SupervisionTerms {
                 if !(1..=ceiling).contains(&seconds) {
                     return Err(invalid(format!("{name} must be 1..={ceiling} seconds")));
                 }
+            }
+        }
+        if let Some(fraction) = self.stall_warning_fraction {
+            if !(0.1..=0.75).contains(&fraction) {
+                return Err(invalid(
+                    "stall_warning_fraction must be between 0.1 and 0.75 of the attempt allowance",
+                ));
             }
         }
         if let Some(limits) = &self.retrieval_limits {
@@ -1955,6 +1966,7 @@ pub fn execute(
                     i.task_id == *task_id
                         && i.spec_revision == state.current().revision
                         && i.attempt_id.is_none_or(|a| a == *attempt_id)
+                        && !i.acknowledged
                 })
                 .map(|i| i.id)
                 .collect();
@@ -2030,17 +2042,29 @@ pub fn execute(
             manifest_hash,
         } => {
             let current = state.current().revision;
-            let d = state
-                .deliveries
+            let instruction_ids = {
+                let d = state
+                    .deliveries
+                    .iter_mut()
+                    .find(|d| d.attempt_id == *attempt_id)
+                    .ok_or(CoreError::NotFound)?;
+                if d.manifest_hash != *manifest_hash || d.spec_revision != current || d.blocked {
+                    return Err(invalid(
+                        "instruction acknowledgment mismatch or delivery-blocked",
+                    ));
+                }
+                d.acknowledged = true;
+                d.instruction_ids.clone()
+            };
+            // A bounded guidance brief is delivered once: after this attempt
+            // acknowledges its manifest, a later invocation does not replay it.
+            for instruction in state
+                .instructions
                 .iter_mut()
-                .find(|d| d.attempt_id == *attempt_id)
-                .ok_or(CoreError::NotFound)?;
-            if d.manifest_hash != *manifest_hash || d.spec_revision != current || d.blocked {
-                return Err(invalid(
-                    "instruction acknowledgment mismatch or delivery-blocked",
-                ));
+                .filter(|i| instruction_ids.contains(&i.id))
+            {
+                instruction.acknowledged = true;
             }
-            d.acknowledged = true;
         }
         Command::Evidence { evidence } => {
             if evidence.assertion_failure {
