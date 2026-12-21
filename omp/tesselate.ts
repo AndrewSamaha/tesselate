@@ -36,6 +36,7 @@ const INTAKE_GOAL_BYTES = 4000;
 const INTAKE_ACCEPTANCE_BYTES = 8000;
 const INTAKE_VERIFICATION_BYTES = 4000;
 const INTAKE_SPEC_BYTES = 16 * 1024;
+const INTAKE_GOAL_SUMMARY_BYTES = 160;
 const INTAKE_SCOPE = "Only the approved workflow graph; no policy, behavior, or verification changes without a recorded human decision.";
 const PLANNING_ONLY_RESTRICTIONS = ["read-only planning", "planning only", "no code changes", "do not edit or commit", "do not modify any files"];
 export class IntakeRejected extends Error {
@@ -48,11 +49,52 @@ export class IntakeRejected extends Error {
     this.no_run = facts.noRun;
   }
 }
-function boundedIntake(text: string, maximum: number, name: string): void {
-  const bytes = Buffer.byteLength(text, "utf8");
-  if (!text.trim() || bytes > maximum || text.includes("\0")) {
-    throw new IntakeRejected(`Invalid ${name}: it must be nonempty, NUL-free, and at most ${maximum} UTF-8 bytes; received ${bytes} bytes.`);
+function intakeValueType(value: unknown): string {
+  if (value === null) return "null";
+  if (Array.isArray(value)) return "a JSON array";
+  return `a JSON ${typeof value}`;
+}
+function intakeText(value: unknown, name: string, maximum: number): void {
+  if (value === undefined) {
+    throw new IntakeRejected(`Missing ${name}: expected one nonempty string of at most ${maximum} UTF-8 bytes.`);
   }
+  if (typeof value !== "string") {
+    throw new IntakeRejected(`Invalid ${name}: expected one string but received ${intakeValueType(value)}. Send the text as a single JSON string; the value is not echoed.`);
+  }
+  const bytes = Buffer.byteLength(value, "utf8");
+  if (!value.trim()) {
+    throw new IntakeRejected(`Blank ${name}: expected one nonempty string of at most ${maximum} UTF-8 bytes; received ${bytes} bytes containing only whitespace.`);
+  }
+  if (value.includes("\0")) {
+    throw new IntakeRejected(`Invalid ${name}: expected a string without NUL characters; received ${bytes} UTF-8 bytes.`);
+  }
+  if (bytes > maximum) {
+    throw new IntakeRejected(`Oversized ${name}: expected at most ${maximum} UTF-8 bytes; received ${bytes} bytes (${bytes - maximum} over). For a large committed specification, reference it by immutable commit SHA instead: commit it on a separate docs branch, then ask workers to read it with git show <sha>:<path>.`);
+  }
+}
+function optionalIntakeText(value: unknown, name: string): void {
+  if (value === undefined) return;
+  if (typeof value !== "string") {
+    throw new IntakeRejected(`Invalid ${name}: expected one string but received ${intakeValueType(value)}. Send the text as a single JSON string; the value is not echoed.`);
+  }
+  if (value.includes("\0")) {
+    throw new IntakeRejected(`Invalid ${name}: expected a string without NUL characters; received ${Buffer.byteLength(value, "utf8")} UTF-8 bytes.`);
+  }
+}
+// A bounded, control-character-free summary for an operator message. This is the
+// only place a stored goal may reach a guard error, so private text is not echoed
+// whole and a newline cannot forge a separate instruction line.
+export function boundedGoalSummary(goal: string, maximum = INTAKE_GOAL_SUMMARY_BYTES): string {
+  const text = goal.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!text) return "(no goal text)";
+  const ellipsis = "…";
+  const limit = Math.max(1, maximum - Buffer.byteLength(ellipsis, "utf8"));
+  let out = "";
+  for (const character of text) {
+    if (Buffer.byteLength(out + character, "utf8") > limit) return `${out.trimEnd()}${ellipsis}`;
+    out += character;
+  }
+  return out;
 }
 export function intakeSpecification(spec: Spec, repository_id: string, base: string): IntakeSpecification {
   return {
@@ -66,8 +108,17 @@ export function intakeSpecification(spec: Spec, repository_id: string, base: str
     supervision: null,
   };
 }
-export function validateIntakeFields(spec: Spec): void {
-  boundedIntake(spec.goal, INTAKE_GOAL_BYTES, "goal");
+export function validateIntakeFields(spec: unknown): void {
+  if (!spec || typeof spec !== "object" || Array.isArray(spec)) {
+    throw new IntakeRejected(`Invalid start request: expected one JSON object with goal, acceptance_criteria, constraints, validation_command, and base_branch; received ${intakeValueType(spec)}.`);
+  }
+  const fields = spec as Record<string, unknown>;
+  intakeText(fields.goal, "goal", INTAKE_GOAL_BYTES);
+  intakeText(fields.acceptance_criteria, "acceptance criteria", INTAKE_ACCEPTANCE_BYTES);
+  intakeText(fields.validation_command, "verification command", INTAKE_VERIFICATION_BYTES);
+  optionalIntakeText(fields.constraints, "constraints");
+}
+export function validateSupervisionIntake(spec: Spec): void {
   const fraction = spec.supervision?.stall_warning_fraction;
   if (fraction !== undefined && (!Number.isFinite(fraction) || fraction < 0.1 || fraction > 0.75)) {
     throw new IntakeRejected("stall_warning_fraction must be between 0.1 and 0.75 of the attempt allowance.");
@@ -79,15 +130,36 @@ export function validateIntakeFields(spec: Spec): void {
   if (restriction) {
     throw new IntakeRejected(`The implementation constraints retain the planning-only restriction "${restriction}". Remove it or start in planning phase.`);
   }
-  boundedIntake(spec.validation_command, INTAKE_VERIFICATION_BYTES, "verification command");
-  boundedIntake(spec.acceptance_criteria, INTAKE_ACCEPTANCE_BYTES, "acceptance criteria");
 }
 export function validateIntake(spec: Spec, repository_id: string, base: string): void {
   validateIntakeFields(spec);
+  validateSupervisionIntake(spec);
   const bytes = Buffer.byteLength(JSON.stringify(intakeSpecification(spec, repository_id, base)), "utf8");
   if (bytes > INTAKE_SPEC_BYTES) {
-    throw new IntakeRejected(`The specification is ${bytes} UTF-8 bytes; the coordinator limit is ${INTAKE_SPEC_BYTES}. Shorten the goal, acceptance criteria, constraints, or verification command.`);
+    throw new IntakeRejected(`Oversized specification: expected at most ${INTAKE_SPEC_BYTES} UTF-8 bytes; received ${bytes} bytes (${bytes - INTAKE_SPEC_BYTES} over). Shorten the goal, acceptance criteria, constraints, or verification command; a large committed specification can be referenced by immutable commit SHA instead.`);
   }
+}
+export function unfinishedRunsError(runs: Array<{ id: string; phase?: string; goal: string }>): string {
+  const shown = runs.slice(0, 10).map(run =>
+    `- ${run.id}${run.phase ? ` · ${run.phase}` : ""} · ${boundedGoalSummary(run.goal)}`);
+  if (runs.length > shown.length) shown.push(`- … ${runs.length - shown.length} more; use feature status to list them.`);
+  return `Existing unfinished work prevents a new supervised run:\n${shown.join("\n")}\n` +
+    `This guard prevents a new intake from silently replenishing another run's budget. Inspect one with "feature status <run_id>", then resume or continue the same run; use "feature adopt" only to change a recorded specification, not to reset budget. ` +
+    `Only when this is genuinely independent work, and not a retry, may a real human explicitly attest it by including "independent_work": true in this exact start request. Never set that field on the person's behalf. No budget was reset.`;
+}
+export function bitwarsBaseGuidance(branch: string, upstream: string, divergence: string): string | undefined {
+  const committedSpec = `A specification committed on another branch can still be referenced by immutable SHA: keep it on a separate docs branch, then ask workers to read "git show <40-hex-sha>:<path>". Task worktrees share the object database, so the SHA resolves without putting docs on main.`;
+  if (branch !== "main") {
+    return `Bitwars runs must base on the local "main" branch; "${branch}" is not an integration base. ${committedSpec} Do not base the run on the docs branch.`;
+  }
+  if (!upstream) {
+    return `Bitwars local "main" has no upstream, so the synced-base guard cannot verify it. Configure main's upstream and run "git fetch" followed by "git pull --ff-only" before starting. ${committedSpec}`;
+  }
+  if (divergence !== "0\t0") {
+    const [ahead, behind] = divergence.split("\t").map(Number);
+    return `Bitwars local "main" is ${ahead} commit(s) ahead and ${behind} behind ${upstream}; the synced-base guard requires zero divergence. Reconcile deliberately (for example, move local commits to a feature branch, then "git pull --ff-only"), and retry only when "git rev-list --left-right --count ${upstream}...main" prints "0\t0". ${committedSpec}`;
+  }
+  return undefined;
 }
 function isIntakeRejection(error: unknown): boolean {
   if (error instanceof IntakeRejected) return true;
@@ -253,10 +325,11 @@ export type RunRecord = TaskLane & ValidationState & {
   finding_verification?: FindingVerificationSummary;
   pending_input?: { kind: string; question: string; choices?: string[] };
   nudge_error?: string;
+  recovery_failure?: string;
   supervisor_contexts?: Record<string, SupervisorCarryForward>;
   supervision_revision?: number;
   controller_revision?: number;
-  supervisor_waiting?: { checkpoint_id: string; spec_revision: number; evidence_version: string; question: unknown };
+  supervisor_waiting?: { checkpoint_id: string; spec_revision: number; evidence_version: string; question: unknown; recovery_failure?: string };
   review_seconds_override?: number;
   review_soft_override?: number;
   review_quorum_override?: number;
@@ -334,6 +407,16 @@ function save(record: RunRecord, config: Config): void {
   const pending = join(dir, `record.${randomUUID()}.tmp`);
   writeFileSync(pending, JSON.stringify(record, null, 2), { mode: 0o600, flag: "wx" });
   renameSync(pending, join(dir, "record.json"));
+}
+function loadLocal(config: Config, id: string): RunRecord | undefined {
+  try {
+    const record = JSON.parse(readFileSync(join(config.state_dir, "omp-runs", id, "record.json"), "utf8")) as RunRecord;
+    if (record.version !== 1 || record.run_id !== id) throw new Error("Unsupported or mismatched controller projection");
+    return record;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
 }
 function load(config: Config, id: string): RunRecord | undefined {
   let derived:RunRecord|undefined;let originalError:unknown;
@@ -455,8 +538,18 @@ async function call<T = Record<string, unknown>>(config: Config, credential: str
   try {
     return await cli<T>(config, credential, ["call", `tesselate.v1.${op}`], params, key);
   } catch (error) {
-    const who = credential.split("/").pop() ?? "credential";
-    throw new Error(`${op} via ${who}: ${cleanError(error)}`);
+    const text = cleanError(error);
+    const role = credentialRoleFor(config, credential);
+    if (/unauthenticated session/i.test(text)) {
+      throw new Error(credentialFailureMessage(op, role, existsSync(credential) ? "expired" : "missing", credential));
+    }
+    if (/role is not authorized/i.test(text)) {
+      throw new Error(credentialFailureMessage(op, role, "forbidden", credential));
+    }
+    if (/no driver attached for this session/i.test(text)) {
+      throw new Error(credentialFailureMessage(op, "driver", "detached", credential));
+    }
+    throw new Error(`${op} via ${basename(credential)}: ${text}`);
   }
 }
 function value<T>(result: { value: T }): T {
@@ -477,8 +570,80 @@ function mutationKey(record: RunRecord, action: string): string { return `omp:${
 async function mutate<T = Record<string, unknown>>(config: Config, record: RunRecord, op: string, params: unknown, action: string, credential = config.supervisor_credential_file): Promise<T> {
   return value(await call<{ value: T }>(config, credential, op, params, mutationKey(record, action)));
 }
+export type CredentialRole = "supervisor" | "driver" | "worker";
+export type CredentialCondition = "ok" | "missing" | "expired" | "wrong-role" | "unreadable" | "forbidden";
+export type CredentialInspection = {
+  role: CredentialRole; state: CredentialCondition; file: string; actor_id?: string;
+  detail: string; recovery: string; remedies: string[];
+};
+export function credentialFailureMessage(op: string, role: CredentialRole, condition: Exclude<CredentialCondition, "ok" | "wrong-role"> | "detached",
+  path: string): string {
+  const file = basename(path || "credential");
+  const coordinator = "This is coordinator authentication, not a model-provider login; signing in to the provider cannot repair it.";
+  if (condition === "unreadable") {
+    return `${op} failed: the ${role} credential ${file} is not a readable owner-only regular file (mode 0600). Restore that file or run \`tesselate install freehand\`. ${coordinator}`;
+  }
+  if (role === "supervisor" && condition === "missing") {
+    return `${op} failed: the Supervisor credential ${file} is missing. Restore it from a private backup, or run \`tesselate install freehand\` if another active Supervisor credential remains in the state directory. The initial bootstrap is single-use, so install cannot create a second Supervisor from nothing. ${coordinator}`;
+  }
+  if (role === "supervisor" && condition === "expired") {
+    return `${op} failed: the Supervisor credential ${file} was rejected as expired or revoked. Run \`tesselate install freehand\`; it renews an expired session from the stored token and preserves run history. A revoked credential cannot be renewed, so restore a private backup or use another active Supervisor. Then reattach the Driver if status shows it detached. ${coordinator}`;
+  }
+  if (role === "driver" && (condition === "missing" || condition === "expired")) {
+    return `${op} failed: the Driver credential ${file} is ${condition === "missing" ? "missing" : "expired or revoked"}. Run \`tesselate install freehand\` to reissue it without changing run history, then \`feature attach --run_id <id> --reason <why>\`. ${coordinator}`;
+  }
+  if (condition === "detached") {
+    return `${op} failed: Driver credentials exist, but this session is not attached to the run. Run \`feature attach --run_id <id> --reason <why>\` with the configured Driver, then retry. If no Driver is configured, \`tesselate install freehand\` reissues one without changing run history. ${coordinator}`;
+  }
+  if (condition === "forbidden") {
+    return `${op} failed: the ${role} credential authenticated but the coordinator does not authorize this operation for that role. This is authorization, not a model-provider login. Use the role that owns the operation, or for Driver decisions attach the configured Driver with \`feature attach\`. Reissuing or widening a credential cannot bypass this check.`;
+  }
+  return `${op} failed: the ${role} credential ${file} is not usable. Run \`tesselate install freehand\` if it is a Supervisor or Driver credential. ${coordinator}`;
+}
+export function credentialRecovery(role: CredentialRole, condition: CredentialCondition): string[] {
+  if (condition === "ok") return [];
+  if (condition === "unreadable") return ["restore an owner-only 0600 credential file", "tesselate install freehand"];
+  if (condition === "wrong-role") return ["tesselate install freehand --credential-file <active Supervisor token>"];
+  if (role === "supervisor" && condition === "missing") {
+    return ["restore the Supervisor credential from a private backup", "tesselate install freehand if another active Supervisor remains"];
+  }
+  if (role === "supervisor") return ["tesselate install freehand", "restore a revoked credential from a private backup"];
+  if (role === "driver") return ["tesselate install freehand", "feature attach --run_id <id> --reason <why>"];
+  if (condition === "forbidden") return ["feature attach --run_id <id> --reason <why>"];
+  return ["resume the run to reissue the worker credential"];
+}
+function credentialRoleFor(config: Config, path: string): CredentialRole {
+  if (config.driver_credential_file === path) return "driver";
+  if (config.supervisor_credential_file === path) return "supervisor";
+  return "worker";
+}
+async function inspectCredential(config: Config, path: string, role: CredentialRole): Promise<CredentialInspection> {
+  const missing = (condition: CredentialCondition, detail: string): CredentialInspection =>
+    ({ role, state: condition, file: basename(path || "credential"), detail, recovery: credentialRecovery(role, condition).join("; "), remedies: credentialRecovery(role, condition) });
+  if (!existsSync(path)) return missing("missing", `The ${role} credential file does not exist.`);
+  try {
+    const metadata = lstatSync(path);
+    if (!metadata.isFile() || (metadata.mode & 0o077) !== 0) return missing("unreadable", `The ${role} credential is not an owner-only regular file.`);
+  } catch (error) {
+    return missing("unreadable", `The ${role} credential cannot be inspected: ${cleanError(error)}`);
+  }
+  try {
+    const identity = await cli<{ actor_id?: string; role?: string }>(config, path, ["credential", "identity"]);
+    if (role !== "worker" && identity.role !== role) {
+      return missing("wrong-role", `The file authenticates as ${identity.role ?? "another role"}, not ${role}.`);
+    }
+    return { role, state: "ok", file: basename(path), ...(identity.actor_id ? { actor_id: identity.actor_id } : {}),
+      detail: `The ${role} credential authenticated.`, recovery: "", remedies: [] };
+  } catch (error) {
+    const text = cleanError(error);
+    if (/unauthenticated session/i.test(text)) return missing("expired", `The coordinator rejected the ${role} credential as expired or revoked.`);
+    if (/role is not authorized/i.test(text)) return missing("forbidden", `The credential authenticated but is not authorized as ${role}.`);
+    if (/permission denied|EACCES/i.test(text)) return missing("unreadable", `The ${role} credential cannot be read.`);
+    return missing("expired", `The ${role} credential could not be authenticated: ${text}`);
+  }
+}
 function driverCredential(config: Config): string {
-  if (!config.driver_credential_file) throw new Error("No driver credential configured; issue --role driver and set driver_credential_file, then explicitly attach the session.");
+  if (!config.driver_credential_file) throw new Error("No Driver credential is configured. Run `tesselate install freehand` to reissue one without changing run history, then `feature attach --run_id <id> --reason <why>`. A model-provider login is unrelated.");
   return config.driver_credential_file;
 }
 export async function attachDriver(config: Config, record: RunRecord, reason: string, attach = true): Promise<RunRecord> {
@@ -709,11 +874,12 @@ async function selectBase(repo: string, ui: UIOps, requested?: string): Promise<
   if (!branch || !branches.includes(branch)) throw new Error("Select an existing local branch as the integration base.");
   const base = await git(repo, "rev-parse", "--verify", `${branch}^{commit}`);
   if (repo.endsWith("/bitwars")) {
-    if (branch !== "main") throw new Error("Bitwars integration must be based on local main. Sync it deliberately before retrying.");
-    const upstream = await git(repo, "rev-parse", "--abbrev-ref", "main@{upstream}").catch(() => "");
-    if (!upstream) throw new Error("Bitwars main has no upstream. Verify/sync main before starting.");
-    const divergence = await git(repo, "rev-list", "--left-right", "--count", `${upstream}...main`);
-    if (divergence !== "0\t0") throw new Error("Bitwars main is ahead/diverged or behind upstream; sync explicitly before starting.");
+    const upstream = branch === "main"
+      ? await git(repo, "rev-parse", "--abbrev-ref", "main@{upstream}").catch(() => "")
+      : "";
+    const divergence = upstream ? await git(repo, "rev-list", "--left-right", "--count", `${upstream}...main`) : "";
+    const guidance = bitwarsBaseGuidance(branch, upstream, divergence);
+    if (guidance) throw new Error(guidance);
   }
   return { branch, base };
 }
@@ -1981,8 +2147,12 @@ async function reconcileResumeCheckpointsOrPause(config: Config, record: RunReco
   try {
     await recover?.();
     await reconcileResumeCheckpoints(config, record);
+    record.recovery_failure = undefined;
   } catch (error) {
-    // Record the current outcome, not the failure that preceded this resume.
+    // Record the current outcome, not the failure that preceded this resume. Keep
+    // the recovery cause separately so a waiting question still shows why the
+    // last supported attempt did not clear the stop.
+    if (!(error instanceof AwaitingInput)) record.recovery_failure = cleanError(error);
     record.error = error instanceof AwaitingInput ? undefined : cleanError(error);
     save(record, config);
     throw error;
@@ -1999,7 +2169,8 @@ async function reconcileResumeCheckpoints(config: Config, record: RunRecord): Pr
   }
   if (plan.waiting) {
     record.supervisor_waiting = {checkpoint_id:plan.waiting.id,spec_revision:plan.waiting.spec_revision,
-      evidence_version:plan.waiting.evidence_version,question:plan.waiting.proposal?.decision.question};
+      evidence_version:plan.waiting.evidence_version,question:plan.waiting.proposal?.decision.question,
+      ...(record.recovery_failure ? { recovery_failure: record.recovery_failure } : {})};
     // An intentional pause is not the previous failure. Without this, status
     // reports the stale crash error as a stopped run while the checkpoint waits.
     record.error = undefined;
@@ -5382,6 +5553,7 @@ export async function createRun(config: Config, repo: string, requested: Spec, w
       ...(inheritedSupervision ? { supervision: inheritedSupervision } : {}),
       base_branch: previous.spec.base_branch || replacement.spec.base_branch };
     // The corrected specification is the authority; validate it before any write.
+    validateIntakeFields(correctedSpec);
     if (correctedSpec.supervision?.enabled) validateIntake(correctedSpec, previous.repository_id, previous.base);
     const corrected: RunIntent = { ...previous, intake: 1, workflow: previous.workflow,
       graph: previous.graph, spec: correctedSpec,
@@ -5429,8 +5601,9 @@ export async function createRun(config: Config, repo: string, requested: Spec, w
       supervisor_credential_file: config.supervisor_credential_file, worker_model: workerModel,
       ...(workflow && "graph" in workflow ? { graph: workflow } : { workflow }) };
     if (intent.project_id !== project_id || intent.repository_id !== repository_id) throw new Error("Pending run intent references another project; inspect before continuing.");
-    if (!previous && intent.spec.supervision?.enabled) {
-      validateIntake(intent.spec, repository_id, intent.base); // No durable intent for a rejected request.
+    if (!previous) {
+      validateIntakeFields(intent.spec); // No durable intent for a rejected request.
+      if (intent.spec.supervision?.enabled) validateIntake(intent.spec, repository_id, intent.base);
     }
   }
   const minimum = ensured.min_independent_reviewers;
@@ -5640,6 +5813,62 @@ export function runState(record: RunRecord): RunState {
   return "idle";
 }
 
+function boundedDetail(text: string, maximum = 240): string {
+  const clean = text.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").replace(/\s+/g, " ").trim();
+  return clean.length <= maximum ? clean : `${clean.slice(0, maximum - 1)}…`;
+}
+export type StoppedGuidance = {
+  condition: string; object: string; unblocked_by: string; remedy: string;
+  remedies: string[]; automatic_recovery: "none";
+};
+// A stopped run is not a decision request. Name the observed condition, the object
+// a person must look at, who can act, and the supported operation. Every branch is
+// explicit that no retry happens on its own.
+export function stoppedGuidance(record: RunRecord): StoppedGuidance {
+  const error = cleanError(record.error ?? "run");
+  const previous = record.recovery_failure ?? record.supervisor_waiting?.recovery_failure;
+  const suffix = previous ? ` The previous recovery attempt failed: ${boundedDetail(previous, 300)}.` : "";
+  const guidance = (condition: string, object: string, who: string, remedy: string, remedies: string[]): StoppedGuidance =>
+    ({ condition, object, unblocked_by: who, remedy: `${remedy}${suffix}`, remedies, automatic_recovery: "none" });
+  if (/reviewer hard execution budget exhausted|assessment is incomplete, not a pass|attempt budget exhausted|timed out/i.test(error)) {
+    return guidance("a review attempt reached its hard time budget", error, "driver or person",
+      "Inspect the named attempt and its log. An attached Driver may raise review_seconds with feature extend and re-authorize the label with retry_timed_out in feature repair; no automatic retry is promised.",
+      ["feature status", "feature extend", "feature repair retry_timed_out", "feature resume"]);
+  }
+  if (/checkpoint packet exceeds|packet ceiling|packet budget/i.test(error)) {
+    return guidance("the checkpoint evidence exceeds its packet ceiling", error, "driver or person",
+      "No automatic recovery: the packet was refused rather than truncated. Reduce or restructure the review evidence (use a response-correction preview when status offers one), then resume; resuming the same packet will be refused again.",
+      ["feature status", "feature repair response_recovery preview"]);
+  }
+  if (/reconciliation-blocked|active or ambiguous worker attempt|reserved attempt|live or ambiguous/i.test(error)) {
+    return guidance("an active or ambiguous attempt blocks recovery", error, "driver",
+      "Use feature reconcile for an exact terminal receipt. If no receipt exists, preserve the attempt and report the ambiguity; never signal a bare PID. No automatic recovery exists.",
+      ["feature status", "feature reconcile"]);
+  }
+  if (/unauthenticated session|expired or revoked/i.test(error)) {
+    return guidance("the coordinator rejected a stored credential", error, "operator",
+      "Run tesselate install freehand for an expired Supervisor; a revoked or missing credential needs a private backup or another active Supervisor. Then feature attach if status shows the Driver detached. A model-provider login is unrelated and cannot repair coordinator authentication. No automatic credential recovery exists.",
+      ["tesselate install freehand", "feature attach", "restore a private credential backup"]);
+  }
+  if (/no driver attached|role is not authorized|not authorized for this operation/i.test(error)) {
+    return guidance("the Driver is not attached or lacks authority", error, "driver",
+      "Run feature attach with the configured Driver, then retry. No automatic attachment or retry occurs.",
+      ["feature attach", "feature status"]);
+  }
+  if (/duration limit was reached|run duration limit/i.test(error)) {
+    return guidance("the run duration limit was reached", error, "driver or person",
+      "An attached Driver may use feature extend with extend_run_hours and run-wide human authorization, then resume separately. No automatic extension exists.",
+      ["feature status", "feature extend"]);
+  }
+  if (/invalid or oversized|invalid request|at most \d+ UTF-8 bytes|missing .*: expected|blank .*: expected/i.test(error)) {
+    return guidance("the recorded specification or request was rejected", error, "person",
+      "Correct the named field and use feature amend or feature adopt with a new specification revision; a plain resume replays the same request. No automatic recovery exists.",
+      ["feature status", "feature amend"]);
+  }
+  return guidance("the run stopped on the recorded error", error, "person or driver",
+    "Inspect the named failure and log, correct it outside the run, then resume. Automatic recovery: none.",
+    ["feature status", "feature resume"]);
+}
 // One answer to what is running, what last completed, what is blocked, who can
 // unblock it and how. The condition and remedy are named, not implied.
 export function statusBlock(record: RunRecord, state: RunState, waiting: unknown, checkpoint?: SupervisionSnapshot["checkpoints"][number],
@@ -5647,25 +5876,27 @@ export function statusBlock(record: RunRecord, state: RunState, waiting: unknown
   const active = Object.entries(record.workers).filter(([, worker]) => !worker.finished && worker.pid && running(worker)).map(([label]) => label);
   const last = (record.graph?.graph.nodes ?? []).filter(node => Object.hasOwn(record.graph!.results, node.id)).at(-1);
   state = deadlineRecovery ? "stopped" : state;
+  const guidance = state === "stopped" && !deadlineRecovery ? stoppedGuidance(record) : undefined;
+  const failedRecovery = record.recovery_failure ?? (waiting as { recovery_failure?: string } | undefined)?.recovery_failure;
   const blocked = deadlineRecovery ? {
     condition: "the run duration limit was reached", object: deadlineRecovery.at ?? record.run_id,
     remedy: deadlineRecovery.driverReady
       ? "Use feature extend with extend_run_hours alone and run-wide human authorization, then resume separately."
       : "Attach an authorized Driver, then use feature extend with run-wide human authorization before resuming.",
-  } : state === "needs-approval" ? { condition: "a person must decide", object: (waiting as { preview_id?: string; checkpoint_id?: string } | undefined)?.preview_id ?? checkpoint?.id ?? "pending question",
-      remedy: "resolve the recorded preview or answer the checkpoint" } :
+  } : guidance ? { condition: guidance.condition, object: guidance.object, remedy: guidance.remedy, automatic_recovery: guidance.automatic_recovery } :
+    state === "needs-approval" ? { condition: "a person must decide", object: (waiting as { preview_id?: string; checkpoint_id?: string } | undefined)?.preview_id ?? checkpoint?.id ?? "pending question",
+      remedy: `resolve the recorded preview or answer the checkpoint${failedRecovery ? ` The previous recovery attempt failed: ${boundedDetail(failedRecovery, 300)}.` : ""}` } :
     state === "needs-driver" ? { condition: "a driver decision is pending", object: (waiting as { node?: string } | undefined)?.node ?? "workflow",
       remedy: "continue the run with the eligible choices and a reason" } :
     state === "needs-retry" ? { condition: "the last attempt failed in a way that may be transient", object: record.error ?? "last employee run",
       remedy: "inspect the named log, then resume with a driver reason" } :
-    state === "stopped" ? { condition: "the run cannot continue without correcting something", object: record.error ?? "run",
-      remedy: "inspect the named failure, correct it outside the run, then resume" } :
     state === "idle" ? { condition: null, object: null, remedy: "resume continues this run; no decision is outstanding" } :
     state === "finished" ? { condition: null, object: null, remedy: record.publish?.status === "needs-approval" ? "approve the publish" : "none" } : null;
   return {
     state, running: active, last_completed: last ? { node: last.id, summary: record.graph!.results[last.id].summary } : null,
-    blocked, unblocked_by: deadlineRecovery ? "attached driver with human authorization" : state === "needs-approval" ? "person" : state === "needs-driver" ? "driver" : state === "idle" ? "no one" : state === "needs-retry" ? "driver" : state === "stopped" ? "person or driver" : null,
-    remedies: deadlineRecovery ? [deadlineRecovery.driverReady ? "feature extend" : "feature attach"] : state === "idle" ? ["resume"] : state === "needs-approval" ? ["resolve", "amend"] : state === "needs-driver" ? ["continue"] : state === "needs-retry" ? ["resume with reason"] : [],
+    blocked, ...(failedRecovery ? { failed_recovery: boundedDetail(failedRecovery, 300) } : {}),
+    unblocked_by: deadlineRecovery ? "attached driver with human authorization" : guidance ? guidance.unblocked_by : state === "needs-approval" ? "person" : state === "needs-driver" ? "driver" : state === "idle" ? "no one" : state === "needs-retry" ? "driver" : null,
+    remedies: deadlineRecovery ? [deadlineRecovery.driverReady ? "feature extend" : "feature attach"] : guidance ? guidance.remedies : state === "idle" ? ["resume"] : state === "needs-approval" ? ["resolve", "amend"] : state === "needs-driver" ? ["continue"] : state === "needs-retry" ? ["resume with reason"] : [],
   };
 }
 // A machine-readable attention signal, derived from the authoritative status rather
@@ -6508,10 +6739,54 @@ export function checkpointSupersessions(state: Pick<SupervisionSnapshot, "checkp
   });
 }
 
-export async function workflowStatus(config: Config, repo: string, id?: string) {
+function isCredentialFailure(error: unknown): boolean {
+  return /unauthenticated session|role is not authorized|no driver attached|credential .*expired|credential .*missing/i.test(cleanError(error));
+}
+async function statusWithoutAuthorization(config: Config, repo: string, id?: string, inspected?: CredentialInspection) {
+  const credential = inspected ?? await inspectCredential(config, config.supervisor_credential_file, "supervisor");
+  const driver = config.driver_credential_file
+    ? await inspectCredential(config, config.driver_credential_file, "driver") : undefined;
+  const root = join(config.state_dir, "omp-runs");
+  const ids = id ? [id] : existsSync(root) ? readdirSync(root).filter(isRunId) : [];
+  const remedies = [...credential.remedies];
+  for (const remedy of driver?.remedies ?? []) if (!remedies.includes(remedy)) remedies.push(remedy);
+  const blocked = {
+    condition: "the coordinator rejected a stored credential",
+    object: credential.file,
+    remedy: `${credential.detail} ${credential.recovery} The run record below is a local projection; it is not live coordinator state until the credential is repaired.`,
+    automatic_recovery: "none" as const,
+  };
+  const runs = ids.flatMap(runId => {
+    const record = loadLocal(config, runId);
+    if (record?.repository !== repo) return [];
+    const recorded = statusBlock(record, runState(record), record.supervisor_waiting ?? record.pending_input ?? record.graph?.waiting);
+    const status = { ...recorded, blocked, unblocked_by: "operator", remedies };
+    return [{ run_id: runId, harness: record.harness ?? "omp", goal: record.spec.goal, status,
+      attention: attentionSignal({ run_id: runId, updated: recordUpdated(config, runId), ...status }),
+      phase: record.phase, state: recorded.state, driver: record.driver,
+      driver_attached: Boolean(record.driver && !record.driver.detached_at),
+      waiting: record.supervisor_waiting ?? record.pending_input ?? record.graph?.waiting,
+      updated: recordUpdated(config, runId), local_projection: true }];
+  }).sort((a, b) => b.updated - a.updated);
+  if (id && !runs.length) throw new Error(`Run ${id} was not found for ${repo}.`);
+  return {
+    repository: repo, credential, ...(driver ? { driver_credential: driver } : {}),
+    ...(runs.length ? {} : { attention: { event: "attention.credential", condition: blocked.condition, object: blocked.object,
+      unblocked_by: "operator", remedies } }),
+    runs,
+  };
+}
+async function workflowStatusFromCoordinator(config: Config, repo: string, id?: string) {
   const root = join(config.state_dir, "omp-runs");
   const entries = existsSync(root) ? readdirSync(root) : [];
   const ids = id ? [id] : entries.filter(isRunId);
+  if (!ids.length) {
+    // No local record can trigger the authoritative read, so inspect the one
+    // credential this command needs. Otherwise an expired installation would
+    // look identical to an empty repository.
+    const credential = await inspectCredential(config, config.supervisor_credential_file, "supervisor");
+    if (credential.state !== "ok") return await statusWithoutAuthorization(config, repo, id, credential);
+  }
   const projects = new Set(ids.map(id => load(config, id)).filter(record => record?.repository === repo).map(record => record!.project_id));
   const canonical = new Map<string, RunSummary>();
   for (const project_id of projects) {
@@ -6668,6 +6943,17 @@ export async function workflowStatus(config: Config, repo: string, id?: string) 
   return { repository: repo, pending_setup: intent ? { run_id: intent.run_id, harness: intent.harness ?? "omp", goal: intent.spec.goal } : undefined, runs };
 }
 
+// A lapsed credential must not turn the one inspection command into an opaque
+// failure. Fall back to local projections and name the supported recovery.
+export async function workflowStatus(config: Config, repo: string, id?: string) {
+  try {
+    return await workflowStatusFromCoordinator(config, repo, id);
+  } catch (error) {
+    if (!isCredentialFailure(error)) throw error;
+    return await statusWithoutAuthorization(config, repo, id);
+  }
+}
+
 export function isRunId(id: string): boolean {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
 }
@@ -6720,11 +7006,10 @@ export function workflowRecord(config: Config, repo: string, id: string): RunRec
 // Exported for a deterministic, no-model smoke fixture. Production uses the same path.
 export async function startFeature(config: Config, cwd: string, spec: Spec, ui: UIOps, workerModel?: string, workflow?: FeatureWorkflow): Promise<RunRecord> {
   const repo = await repoFor(cwd, config);
-  if (!spec.goal.trim() || !spec.acceptance_criteria.trim()) throw new Error("Goal and acceptance criteria are required.");
-  if (!spec.validation_command.trim()) throw new Error("Choose an explicit validation command before starting.");
+  validateIntakeFields(spec);
   if (spec.supervision?.enabled) {
     for (const [name, seconds] of Object.entries(spec.supervision)) if (name.startsWith("max_") && (!Number.isInteger(seconds) || Number(seconds) < 1 || Number(seconds) > 7200)) throw new Error(`Invalid finite ${name} budget.`);
-    validateIntakeFields(spec);
+    validateSupervisionIntake(spec);
   }
   if (spec.supervision?.enabled && (!workflow || !("graph" in workflow))) throw new Error("Reasoning supervision currently requires an explicit workflow graph.");
   checkValidationCommand(spec.validation_command);
@@ -6756,11 +7041,13 @@ export async function startFeature(config: Config, cwd: string, spec: Spec, ui: 
     if(spec.predecessor_run_id) throw new Error("A plan-derived continuation must resume/adopt its existing run and pinned budget; a fresh run cannot replace that lineage.");
     const previous=await runsForRepo(config,repo);
     const acceptance=(text:string)=>text.replace(/^acceptance:\s*/,"").trim();
-    if(previous.some(({record:r})=>r.spec.goal.trim()===spec.goal.trim() && acceptance(r.spec.acceptance_criteria)===acceptance(spec.acceptance_criteria))) {
-      throw new Error("Existing approved work has this goal and acceptance. Resume or explicitly adopt that run; new intake cannot replenish its budgets.");
+    const matches = previous.filter(({record:r})=>r.spec.goal.trim()===spec.goal.trim() && acceptance(r.spec.acceptance_criteria)===acceptance(spec.acceptance_criteria));
+    if (matches.length) {
+      const ids = matches.map(({run}) => run.id).join(", ");
+      throw new Error(`Existing approved work has this goal and acceptance (${ids}). Resume or continue that run; use feature adopt only to record a new specification revision. A new intake cannot replenish its budgets, and no budget was reset.`);
     }
     const unfinished=previous.filter(({run})=>run.status!=="completed" && run.status!=="cancelled");
-    if(unfinished.length && !spec.independent_work) throw new Error(`Existing unfinished work (${unfinished.map(x=>x.run.id).join(", ")}). A real human must identify this as independent work, not a retry, or continue/adopt the existing run. No budget was reset.`);
+    if(unfinished.length && !spec.independent_work) throw new Error(unfinishedRunsError(unfinished.map(({run,record:r}) => ({ id: run.id, phase: r.phase, goal: r.spec.goal }))));
   }
   const existingRun = config.harness ? [] : (await resumableRuns(config, repo)).filter(item => !item.record.harness);
   if (!config.harness && existingRun.length) {
@@ -6912,10 +7199,18 @@ export default function tesselateExtension(pi: ExtensionAPI): void {
       validation_command: pi.zod.string().optional(), validation_override: pi.zod.string().optional(), workflow: pi.zod.string().optional(),
       workflow_graph: pi.zod.string().optional(), accept_provisioning: pi.zod.boolean().optional(),
       publish_branch: pi.zod.string().optional(),
+      independent_work: pi.zod.boolean().optional().describe("Set true only after the person explicitly attests in this conversation that the new run is independent work, not a retry of an unfinished run. The tool still asks the person to confirm."),
     }),
     async execute(_id, params, _signal, _update, ctx) {
       const request = slashRequest?.sourceCwd === ctx.cwd ? slashRequest : undefined;
-      if (!params.goal.trim() || !params.acceptance_criteria.trim()) return { content: [{ type: "text", text: "Goal and acceptance criteria are required." }] };
+      try {
+        // The real verification command is chosen below. A placeholder keeps the
+        // goal/acceptance/constraints checks field-specific before any repo work.
+        validateIntakeFields({ ...params, validation_command: params.validation_override?.trim() || params.validation_command?.trim() || "selected below" });
+      } catch (error) {
+        if (error instanceof IntakeRejected) return { content: [{ type: "text", text: `${error.message} No run started.` }], isError: true };
+        throw error;
+      }
       let config: Config, repo: string, settings: RepoSettings, workflow: FeatureWorkflow;
       try {
         config = configured();
@@ -6940,11 +7235,16 @@ export default function tesselateExtension(pi: ExtensionAPI): void {
         return { content: [{ type: "text", text: `${cleanError(error)} No run started.` }], isError: true };
       }
       slashRequest = undefined;
+      if (params.independent_work === true) {
+        const attested = await ctx.ui.confirm("Attest this new supervised run is genuinely independent work, not a retry of an unfinished run. No existing budget is replenished or reset. Continue?");
+        if (!attested) return { content: [{ type: "text", text: "Independent-work attestation declined. Resume or continue the existing run, or correct the request; no run started." }] };
+      }
       try {
         const result = await startFeature(config, repo, { goal: params.goal, acceptance_criteria: params.acceptance_criteria,
           constraints: params.constraints, validation_command: validation, base_branch: "",
           ...(params.accept_provisioning === true ? { accept_provisioning: true } : {}),
-          ...(params.publish_branch ? { publish_branch: params.publish_branch } : {}) }, ctx.ui, selectedModel(ctx), workflow);
+          ...(params.publish_branch ? { publish_branch: params.publish_branch } : {}),
+          ...(params.independent_work === true ? { independent_work: true } : {}) }, ctx.ui, selectedModel(ctx), workflow);
         if (result.graph) return workflowReply(result);
         return {
           content: [{ type: "text", text: `Tesselate run ${result.run_id}: ${result.phase}. Integration branch ${result.branch}, ${result.integration_dir}. No push or main merge.` }],

@@ -2,7 +2,7 @@ import { readFileSync, writeFileSync, renameSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { promptId as identifyPrompt, AwaitingInput, attachDriver, extendPolicy, approvePublish, awaitRun, continueWorkflow, isRunId, publishRun, reconcileRun, repoFor,
   pruneRun, driverRepair, checkpointRecovery, specificationChange, reviseSupervisorQuestion, resolveSpecificationPreview, resolveSupervisor, resumeFeature, startFeature, steerRun, workflowRecord, workflowSettings, workflowStatus,
-  salvageInventory, restoreRecordSalvage } from "./tesselate.ts";
+  salvageInventory, restoreRecordSalvage, validateIntakeFields } from "./tesselate.ts";
 import type { Config, Spec, UIOps } from "./tesselate.ts";
 import { parseWorkflowGraph } from "./workflow.ts";
 import { ROLE_PRESETS } from "./roles.ts";
@@ -110,6 +110,10 @@ async function main(): Promise<void> {
     notify(message) { process.stderr.write(`${message}\n`); },
   };
   if (action === "start") {
+    // Classify raw JSON before coercion so an array or number is reported as a
+    // wrong type, not as a misleading "nonempty" string.
+    validateIntakeFields({ ...request,
+      validation_command: request.validation_command ?? workflowSettings(config, repo).validation_command ?? "" });
     const template = string(request.template, "template", true);
     if ((request.graph === undefined) === !template) throw new Error("Supply exactly one of graph or template.");
     const settings = workflowSettings(config, repo);
