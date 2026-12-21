@@ -91,7 +91,19 @@ function isIntakeRejection(error: unknown): boolean {
 type Workflow = { candidates: 1 | 2; reviewers_per_candidate: number; comparison_reviewers?: 1; winner_approval?: "human" };
 type AttemptResult = { outcome: "interrupted" | "timed_out" | "unknown" | "succeeded" | "invalid_output" | "exit_failure" | "launch_failure" | "no_final_result"; exit_code?: number; failure_code?: "usage_limit_reached" };
 type AttemptSettlement = { id: string; label: string; outcome: string; receipt?: string | null };
-type WorkerAttempt = { review_diagnostic?: string; prompt_hash?: string; retry_authorized?: boolean; prompt_path?: string; id: string; model?: string; result?: AttemptResult; manifest_hash?: string; acknowledged?: boolean; finished_at?:string; deadline_at?: string; receipt?: string; transport_receipt?:RunnerReceipt };
+export type AttemptLimitKind = "role" | "run" | "checkpoint";
+// The immutable derivation a worker receives with its prompt and a Driver can
+// read from status. `limit_seconds` is the effective allowance after caps;
+// `role_limit_seconds` is what the role would receive without a run/checkpoint cap.
+export type AttemptBudget = {
+  version: 1; attempt_id?: string; label?: string; role: string;
+  started_at: string; deadline_at: string; remaining_seconds_at_dispatch: number;
+  soft_seconds?: number;
+  limit_seconds: number; limit_kind: AttemptLimitKind; limit_source: string;
+  role_limit_seconds: number; role_limit_source: string;
+  run_deadline_at?: string; checkpoint_deadline_at?: string;
+};
+type WorkerAttempt = { review_diagnostic?: string; prompt_hash?: string; retry_authorized?: boolean; prompt_path?: string; budget?: AttemptBudget; budget_path?: string; id: string; model?: string; result?: AttemptResult; manifest_hash?: string; acknowledged?: boolean; finished_at?:string; deadline_at?: string; receipt?: string; transport_receipt?:RunnerReceipt };
 type Worker = { capacity_wait_ms?: number; role: "planner" | "UX designer" | "plan selector" | "design reconciler" | "coder" | "reviewer" | "comparison reviewer" | "advisory" | "decision" | "supervisor"; job_role?: string; cwd: string; credential_file?: string; log: string; session_dir: string; pid?: number; finished?: boolean; assignment?: string; started_at?: string; session_id?: string; attempt?: WorkerAttempt };
 type Heartbeat = { version: 1; run_id: string; agent: string; role: string; assignment: string; status: string; state: "working" | "waiting" | "finished" | "failed" | "stopped"; pid?: number; started_at: string; updated_at: string; working: boolean; error?: string };
 type Review = { resolved_findings?:Array<{finding_id?:string;reason:string;ref?:number}>; unverified?: string[]; passed: boolean; summary: string; findings: Array<{ severity: "low" | "medium" | "high" | "critical"; location: string; evidence: string; proposed_correction: string }> };
@@ -1924,6 +1936,178 @@ export function attemptDeadline(startedAt: string, seconds: number, runDeadline 
   return new Date(Math.min(Date.parse(startedAt) + seconds * 1000, runDeadline, checkpointDeadline)).toISOString();
 }
 
+type AttemptBudgetInput = {
+  role: string;
+  started_at: string;
+  supervision?: Spec["supervision"];
+  run?: Pick<RunSummary, "started_at" | "limits" | "deadline_extensions" | "review_seconds" | "worker_seconds">;
+  review_seconds_override?: number;
+  review_soft_override?: number;
+  checkpoint?: { started_at?: string; assessment_deadline_at?: string };
+  now?: number;
+};
+type RoleAttemptLimit = { seconds: number; source: string };
+
+// The role allowance before the run clock or a checkpoint window caps it. These
+// are the same limits the coordinator validates; keep both sides in step.
+function roleAttemptLimit(role: string, supervision: Spec["supervision"] | undefined,
+                          run: AttemptBudgetInput["run"], reviewOverride?: number): RoleAttemptLimit {
+  const terms = supervision?.enabled ? supervision : undefined;
+  if (!terms) return { seconds: 7200, source: "default two-hour attempt ceiling" };
+  if (role === "supervisor") {
+    return { seconds: terms.max_checkpoint_seconds ?? 120, source: "max_checkpoint_seconds" };
+  }
+  if (role === "reviewer") {
+    const configured = terms.max_review_seconds ?? 1200;
+    let seconds = configured;
+    let source = "max_review_seconds";
+    if (reviewOverride !== undefined && reviewOverride > seconds) { seconds = reviewOverride; source = "review_seconds_override"; }
+    // The controller's run field is authoritative; the bridge's override is a cache
+    // of it. Prefer naming the run field when both state the same raise.
+    if (run?.review_seconds !== undefined && run.review_seconds >= seconds) { seconds = run.review_seconds; source = "run.review_seconds"; }
+    return { seconds, source };
+  }
+  const configured = terms.max_worker_seconds ?? 7200;
+  let seconds = configured;
+  let source = "max_worker_seconds";
+  if (run?.worker_seconds !== undefined && run.worker_seconds > seconds) {
+    seconds = Math.min(7200, run.worker_seconds);
+    source = seconds === run.worker_seconds ? "run.worker_seconds" : "two-hour attempt ceiling";
+  }
+  return { seconds: Math.min(7200, seconds), source };
+}
+
+function reviewSoftSeconds(supervision: Spec["supervision"] | undefined,
+                           run: AttemptBudgetInput["run"], override?: number): number | undefined {
+  if (!supervision?.enabled) return undefined;
+  if (override !== undefined) return override;
+  if (supervision.review_soft_seconds !== undefined) return supervision.review_soft_seconds;
+  const base = run?.review_seconds ?? supervision.max_review_seconds ?? 1200;
+  return Math.min(600, Math.round(base * 0.8));
+}
+
+// One derivation for dispatch, the prompt, the attempt-scoped snapshot and
+// Driver status. A queued invocation starts its clock when it receives the
+// attempt, so waiting for capacity does not silently shorten the allowance.
+export function attemptBudget(input: AttemptBudgetInput): AttemptBudget {
+  const startedMs = Date.parse(input.started_at);
+  if (!Number.isFinite(startedMs)) throw new RangeError(`invalid attempt start ${input.started_at}`);
+  const now = input.now ?? Date.now();
+  const role = roleAttemptLimit(input.role, input.supervision, input.run, input.review_seconds_override);
+  const roleDeadlineMs = startedMs + role.seconds * 1000;
+  const runDeadlineMs = effectiveRunDeadline(input.run);
+  const checkpointStartedMs = input.checkpoint?.started_at ? Date.parse(input.checkpoint.started_at) : NaN;
+  const assessmentMs = input.checkpoint?.assessment_deadline_at ? Date.parse(input.checkpoint.assessment_deadline_at) : NaN;
+  const checkpointDeadlineMs = Math.min(
+    Number.isFinite(checkpointStartedMs) ? checkpointStartedMs + role.seconds * 1000 : Infinity,
+    Number.isFinite(assessmentMs) ? assessmentMs : Infinity);
+  const limits: Array<{ kind: AttemptLimitKind; at: number; source: string }> = [
+    { kind: "checkpoint", at: checkpointDeadlineMs, source: "checkpoint assessment window" },
+    { kind: "run", at: runDeadlineMs, source: "run duration limit" },
+    { kind: "role", at: roleDeadlineMs, source: role.source },
+  ];
+  const limiting = limits.reduce((best, limit) => limit.at < best.at ? limit : best, limits[2]);
+  const deadlineMs = limiting.at;
+  return {
+    version: 1,
+    role: input.role,
+    started_at: new Date(startedMs).toISOString(),
+    deadline_at: new Date(deadlineMs).toISOString(),
+    remaining_seconds_at_dispatch: Math.max(0, Math.floor((deadlineMs - now) / 1000)),
+    ...(input.role === "reviewer" ? { soft_seconds: reviewSoftSeconds(input.supervision, input.run, input.review_soft_override) } : {}),
+    limit_seconds: Math.max(0, Math.floor((deadlineMs - startedMs) / 1000)),
+    limit_kind: limiting.kind,
+    limit_source: limiting.source,
+    role_limit_seconds: role.seconds,
+    role_limit_source: role.source,
+    ...(Number.isFinite(runDeadlineMs) ? { run_deadline_at: new Date(runDeadlineMs).toISOString() } : {}),
+    ...(Number.isFinite(checkpointDeadlineMs) ? { checkpoint_deadline_at: new Date(checkpointDeadlineMs).toISOString() } : {}),
+  };
+}
+
+export function attemptBudgetPrompt(budget: AttemptBudget, snapshotPath: string): string {
+  const limit = budget.limit_kind === "role"
+    ? `${budget.limit_seconds}s from ${budget.limit_source}`
+    : `${budget.limit_seconds}s because the ${budget.limit_kind} bound ends first (${budget.limit_source}; role allowance ${budget.role_limit_seconds}s from ${budget.role_limit_source})`;
+  const soft = budget.soft_seconds === undefined ? "" : ` Soft target ${budget.soft_seconds}s is guidance, not a cutoff.`;
+  return `\nAttempt budget for this invocation: role ${budget.role}; hard deadline ${budget.deadline_at}; ${limit}; ${budget.remaining_seconds_at_dispatch}s remaining when this prompt was written.${soft}\n`
+    + `The runner terminates this process group at the hard deadline and output after it is not accepted. Read the immutable read-only snapshot at ${snapshotPath} while you work. A budget or policy change takes effect only on a later invocation; this attempt's cutoff is not extended or restarted.\n`;
+}
+
+export type DeadlineStatus = {
+  remaining_seconds: number;
+  expired: boolean;
+  limiting_budget: { kind: "run"; seconds: number; source: string };
+  attempts: Array<{ label: string; role: string; attempt_id: string; state: "running" | "reserved";
+    started_at: string; deadline_at: string; remaining_seconds: number; expired: boolean;
+    soft_seconds?: number; limit_seconds: number; limit_kind: string; limit_source: string; immutable: true }>;
+  queued: Array<{ label: string; role: string; since: string; waited_seconds: number;
+    expected_limit_seconds: number; expected_limit_source: string; deadline_if_dispatched_now: string }>;
+  prospective: Record<string, { limit_seconds: number; limit_kind: string; limit_source: string;
+    role_limit_seconds: number; role_limit_source: string; soft_seconds?: number; deadline_if_dispatched_now: string }>;
+  authority: { attachment_required: true; driver_attached: boolean; change_requires: string;
+    serialized: string; applies_to: string };
+};
+
+// Driver-facing facts use the same derivation as dispatch. Stored attempt
+// budgets are authoritative for an in-flight invocation; `prospective` names
+// only what a new invocation would receive.
+export function deadlineStatus(record: RunRecord, run: RunSummary | undefined, now = Date.now()): DeadlineStatus {
+  const input = (role: string, started_at: string) => attemptBudget({ role, started_at,
+    supervision: record.spec.supervision, run,
+    review_seconds_override: record.review_seconds_override,
+    review_soft_override: record.review_soft_override });
+  const runDeadlineMs = effectiveRunDeadline(run);
+  const prospective = Object.fromEntries(["reviewer", "coder", "supervisor"].map(role => {
+    const budget = input(role, new Date(now).toISOString());
+    return [role, { limit_seconds: budget.limit_seconds, limit_kind: budget.limit_kind,
+      limit_source: budget.limit_source, role_limit_seconds: budget.role_limit_seconds,
+      role_limit_source: budget.role_limit_source, soft_seconds: budget.soft_seconds,
+      deadline_if_dispatched_now: budget.deadline_at }];
+  }));
+  const attempts = Object.entries(record.workers).flatMap(([label, worker]) => {
+    const attempt = worker.attempt;
+    if (!attempt?.deadline_at || attempt.result) return [];
+    const deadlineMs = Date.parse(attempt.deadline_at);
+    const startedAt = attempt.budget?.started_at ?? worker.started_at ?? attempt.deadline_at;
+    const startedMs = Date.parse(startedAt);
+    return [{ label, role: worker.role, attempt_id: attempt.id,
+      state: running(worker) ? "running" as const : "reserved" as const,
+      started_at: startedAt, deadline_at: attempt.deadline_at,
+      remaining_seconds: Number.isFinite(deadlineMs) ? Math.max(0, Math.floor((deadlineMs - now) / 1000)) : 0,
+      expired: Number.isFinite(deadlineMs) && deadlineMs <= now,
+      ...(attempt.budget?.soft_seconds === undefined ? {} : { soft_seconds: attempt.budget.soft_seconds }),
+      limit_seconds: attempt.budget?.limit_seconds ?? (Number.isFinite(startedMs) ? Math.max(0, Math.floor((deadlineMs - startedMs) / 1000)) : 0),
+      limit_kind: attempt.budget?.limit_kind ?? "recorded",
+      limit_source: attempt.budget?.limit_source ?? "recorded attempt deadline",
+      immutable: true as const }];
+  });
+  const queued = Object.entries(record.capacity_waits ?? {}).map(([label, wait]) => {
+    const budget = input(wait.role, new Date(now).toISOString());
+    const sinceMs = Date.parse(wait.since);
+    return { label, role: wait.role, since: wait.since,
+      waited_seconds: Number.isFinite(sinceMs) ? Math.max(0, Math.floor((now - sinceMs) / 1000)) : 0,
+      expected_limit_seconds: budget.limit_seconds, expected_limit_source: budget.limit_source,
+      deadline_if_dispatched_now: budget.deadline_at };
+  });
+  const remainingSeconds = Number.isFinite(runDeadlineMs) ? Math.max(0, Math.floor((runDeadlineMs - now) / 1000)) : 0;
+  return {
+    remaining_seconds: remainingSeconds,
+    expired: Number.isFinite(runDeadlineMs) && runDeadlineMs <= now,
+    limiting_budget: { kind: "run", seconds: remainingSeconds,
+      source: (run?.deadline_extensions?.length ?? 0) > 0
+        ? "run duration limit including authorized extensions" : "run duration limit" },
+    attempts, queued, prospective,
+    authority: {
+      attachment_required: true,
+      driver_attached: Boolean(record.driver && !record.driver.detached_at),
+      change_requires: "an attached Driver and a human-sourced grant or inline human instruction",
+      serialized: "budget and policy changes apply through the controller's serialized command path; they do not alter an in-flight attempt",
+      applies_to: "the next invocation only; an extension never rewrites a running attempt, restarts a timed-out process, or accepts its late output",
+    },
+  };
+}
+
 async function launchWorker(record: RunRecord, config: Config, label: string, role: Worker["role"], cwd: string, credential: string | undefined, assignment: string, prompt: string,
                       profile?: Pick<WorkflowNode, "role" | "model">, choices?: string[], tools: WorkerTool[] = [], reviewScope?: ReviewScope): Promise<string> {
   let worker: Worker | undefined = record.workers[label];
@@ -1969,17 +2153,13 @@ async function launchWorker(record: RunRecord, config: Config, label: string, ro
     worker = { role, job_role: profile?.role, cwd, credential_file: credential, log: join(root, `${label}-${randomUUID()}.log`), session_dir, assignment,
       started_at: new Date().toISOString(), attempt: { id: randomUUID(), model: profile?.model ?? record.worker_model } };
     const settings = record.spec.supervision;
-    let seconds = settings ? role === "supervisor" ? settings.max_checkpoint_seconds ?? 120 : role === "reviewer" ? settings.max_review_seconds ?? 1200 : settings.max_worker_seconds ?? 7200 : 7200;
-    if (role === "reviewer" && record.review_seconds_override) seconds = Math.max(seconds, record.review_seconds_override);
-
     const runs = settings ? await listed<RunSummary & {started_at: string}>(config, config.supervisor_credential_file, "runs.list", {project_id:record.project_id}) : [];
     const run = runs.find(r => r.id === record.run_id);
-    if (role === "reviewer" && run?.review_seconds) seconds = Math.max(seconds, run.review_seconds);
-    const runDeadline = effectiveRunDeadline(run);
     const checkpoint = role === "supervisor" ? (await supervisionSnapshot(config,record))?.checkpoints.find(c => label.includes(c.id)) : undefined;
-    const checkpointDeadline = Math.min(checkpoint?.started_at ? Date.parse(checkpoint.started_at)+seconds*1000 : Infinity,
-      checkpoint?.assessment_deadline_at ? Date.parse(checkpoint.assessment_deadline_at) : Infinity);
-    worker.attempt!.deadline_at = attemptDeadline(worker.started_at!, seconds, runDeadline, checkpointDeadline);
+    const budget = attemptBudget({ role, started_at: worker.started_at!, supervision: settings, run,
+      review_seconds_override: record.review_seconds_override, review_soft_override: record.review_soft_override, checkpoint });
+    worker.attempt!.deadline_at = budget.deadline_at;
+    worker.attempt!.budget = { ...budget, attempt_id: worker.attempt!.id, label };
     if (settings) {
       try {
         await supervisionCommand(config, record, {kind:"reserve_attempt", attempt:{id:worker.attempt!.id, label, role, started_at:worker.started_at,
@@ -2013,6 +2193,14 @@ async function launchWorker(record: RunRecord, config: Config, label: string, ro
     if (record.failed_worker_attempts?.[label]) prompt += "\nAn earlier invocation of this assignment ended without an eligible result. Preserve and inspect its existing checkout and commits; verify or correct that work rather than blindly repeating it. This invocation must return its own matching acknowledgment and result.\n";
     const freehand = record.harness === "freehand";
     if (freehand) prompt += "\nDo not start or control other Tesselate runs.\n";
+    if (worker.attempt.budget) {
+      // The reservation and setup calls take time; the prompt states the remaining
+      // seconds when it is actually written, not when the attempt was reserved.
+      worker.attempt.budget.remaining_seconds_at_dispatch = Math.max(0,
+        Math.floor((Date.parse(worker.attempt.budget.deadline_at) - Date.now()) / 1000));
+      worker.attempt.budget_path = `${worker.log}.budget.json`;
+      prompt += attemptBudgetPrompt(worker.attempt.budget, worker.attempt.budget_path);
+    }
     worker.attempt.prompt_hash = createHash("sha256").update(prompt).digest("hex");
     worker.attempt.prompt_path = `${worker.log}.request.json`;
     if (record.spec.supervision?.enabled && worker.attempt.manifest_hash) {
@@ -2042,9 +2230,13 @@ async function launchWorker(record: RunRecord, config: Config, label: string, ro
       const receipt = `${worker.log}.receipt.json`;
       worker.attempt.receipt = receipt;
       const requestPath = `${worker.log}.request.json`;
+      if (worker.attempt.budget && worker.attempt.budget_path) {
+        writeFileSync(worker.attempt.budget_path, JSON.stringify({ ...worker.attempt.budget, immutable: true,
+          note: "Read-only snapshot for this attempt. The runner owns the hard cutoff; policy changes apply only to a later invocation." }, null, 2), {mode:0o600, flag:"wx"});
+      }
       writeFileSync(requestPath, JSON.stringify({binary, args, cwd, prompt, stdin_prompt:freehand,
         prompt_hash:worker.attempt.prompt_hash,id:worker.attempt.id,manifest:worker.attempt.manifest_hash,
-        deadline:worker.attempt.deadline_at,receipt,log:worker.log}), {mode:0o600, flag:"wx"});
+        deadline:worker.attempt.deadline_at,budget:worker.attempt.budget_path ?? null,receipt,log:worker.log}), {mode:0o600, flag:"wx"});
       save(record, config);
       if (record.spec.supervision?.enabled) {
         await supervisionCommand(config, record, { kind: "begin_attempt_launch", attempt_id: id }, `launch-fence:${id}:${randomUUID()}`);
@@ -2736,7 +2928,7 @@ async function performReviews(config: Config, record: RunRecord, lane: TaskLane,
     if (recorded) {
       return { resolved_findings:recorded.resolved_findings, passed: recorded.passed, summary: recorded.summary, findings: recorded.findings, unverified: recorded.unverified };
     }
-    const prompt = `Independent reviewer ${i + 1} for Tesselate task ${lane.task_id}, review round ${lane.round}. Read AGENTS.md and the diff at ${diff}; inspect relevant sources in this detached checkout. Goal: ${record.spec.goal}\nAcceptance: ${record.spec.acceptance_criteria}\nConstraints: ${record.spec.constraints}${brief}\nWhen a brief is present, check the diff against its architecture and any agreed player flow, edge states, and verification. The approved specification takes precedence.\nCoder-reported checks from this round (claims to verify, not evidence): ${lane.coder_summary ? shortText(lane.coder_summary, 1500) : "(none reported)"}\nPrior unresolved findings for explicit reconciliation, each with a stable short reference: ${JSON.stringify(reconciliation.map((group,index)=>({ref:index+1,...group})))}. ${assessment} Use resolved_findings for dispositions you independently verified. Cite their ref numbers, not underlying IDs. Omission is not proof of resolution. New in-scope defects may reject the candidate. Inspect any supplied regression test and required checks, not just its report. Review only this candidate. ${evidenceTools(config)} Send the required acknowledgment on its own line before the JSON. Response contract ${REVIEW_RESPONSE_SCHEMA}. For a pass send all fields as shown (placeholder reasons are not evidence): ${reviewReplyExample(reconciliation.length, Boolean(lane.recheck))}. For a rejection keep the same JSON keys with passed:false and include concrete findings with severity (low, medium, high, or critical), location, evidence and proposed_correction. Tesselate records acceptance separately from the worker process exit. A pass requires empty findings and unverified arrays. If anything is unverified, set passed:false and list each unverified check; this is an incomplete assessment, not necessarily a code defect. A complete failure requires findings. Report concrete in-scope defects; distinguish demonstrated bugs, missing verification and optional suggestions without waiving project policy. Check corrections for regressions, not unrelated redesign. Output size budget: aim for ${REVIEW_BYTE_LIMIT} bytes; the evidence ceiling is ${REVIEW_ARTIFACT_LIMIT} bytes. Quote the smallest decisive snippet per finding; prefer a precise location plus a one-sentence correction over long prose, and never omit a finding to save space. Soft time budget: aim for a verdict within ${record.review_soft_override ?? record.spec.supervision?.review_soft_seconds ?? Math.min(600,(record.review_seconds_override ?? record.spec.supervision?.max_review_seconds ?? 1200)*0.8)} seconds or 20 tool calls; return explicit unverified items rather than exploring indefinitely. Use tighter role-specific or remaining-run budgets where supplied. No runtime reminder is promised. This is an adversarial review, not a summary.`;
+    const prompt = `Independent reviewer ${i + 1} for Tesselate task ${lane.task_id}, review round ${lane.round}. Read AGENTS.md and the diff at ${diff}; inspect relevant sources in this detached checkout. Goal: ${record.spec.goal}\nAcceptance: ${record.spec.acceptance_criteria}\nConstraints: ${record.spec.constraints}${brief}\nWhen a brief is present, check the diff against its architecture and any agreed player flow, edge states, and verification. The approved specification takes precedence.\nCoder-reported checks from this round (claims to verify, not evidence): ${lane.coder_summary ? shortText(lane.coder_summary, 1500) : "(none reported)"}\nPrior unresolved findings for explicit reconciliation, each with a stable short reference: ${JSON.stringify(reconciliation.map((group,index)=>({ref:index+1,...group})))}. ${assessment} Use resolved_findings for dispositions you independently verified. Cite their ref numbers, not underlying IDs. Omission is not proof of resolution. New in-scope defects may reject the candidate. Inspect any supplied regression test and required checks, not just its report. Review only this candidate. ${evidenceTools(config)} Send the required acknowledgment on its own line before the JSON. Response contract ${REVIEW_RESPONSE_SCHEMA}. For a pass send all fields as shown (placeholder reasons are not evidence): ${reviewReplyExample(reconciliation.length, Boolean(lane.recheck))}. For a rejection keep the same JSON keys with passed:false and include concrete findings with severity (low, medium, high, or critical), location, evidence and proposed_correction. Tesselate records acceptance separately from the worker process exit. A pass requires empty findings and unverified arrays. If anything is unverified, set passed:false and list each unverified check; this is an incomplete assessment, not necessarily a code defect. A complete failure requires findings. Report concrete in-scope defects; distinguish demonstrated bugs, missing verification and optional suggestions without waiving project policy. Check corrections for regressions, not unrelated redesign. Output size budget: aim for ${REVIEW_BYTE_LIMIT} bytes; the evidence ceiling is ${REVIEW_ARTIFACT_LIMIT} bytes. Quote the smallest decisive snippet per finding; prefer a precise location plus a one-sentence correction over long prose, and never omit a finding to save space. Soft budget: aim for a verdict within ${record.review_soft_override ?? record.spec.supervision?.review_soft_seconds ?? Math.min(600,(record.review_seconds_override ?? record.spec.supervision?.max_review_seconds ?? 1200)*0.8)} seconds or 20 tool calls; return explicit unverified items rather than exploring indefinitely. Use tighter role-specific or remaining-run budgets where supplied. No runtime reminder is promised. This is an adversarial review, not a summary.`;
     const label = laneKey(lane, `reviewer-${i}-round-${lane.round}`);
     const assignment = `${lane.slot ? `${lane.slot} · ` : ""}review · round ${lane.round} · reviewer ${i + 1}/${count}`;
     const profile = profiles[i];
@@ -5043,6 +5235,7 @@ export async function workflowStatus(config: Config, repo: string, id?: string) 
     const run = canonical.get(id);
     const deadlineAt = effectiveDeadlineAt(run);
     const deadlineBlocked = Boolean(record?.spec.supervision?.enabled && state?.revisions.length && deadlineExtensionNeeded(run));
+    const budget = record?.spec.supervision?.enabled ? deadlineStatus(record, run) : undefined;
     const recorded = record ? runState(record) : undefined;
     const pendingAlternative=state?.verification_alternatives?.at(-1);
     const pendingPreview=state?.previews?.at(-1);
@@ -5057,7 +5250,7 @@ export async function workflowStatus(config: Config, repo: string, id?: string) 
     return record?.repository === repo ? [{ run_id: id, harness: record.harness ?? "omp", goal: record.spec.goal,
       ...(reported ? { status: reported, attention: attentionSignal({ run_id: id, updated: recordUpdated(config, id), ...reported }) } : {}),
       phase: record.phase, state: reported?.state ?? runState(record),
-      ...(deadlineAt ? { deadline: { effective_at: deadlineAt, needs_extension: deadlineBlocked } } : {}), driver: record.driver, driver_attached: Boolean(record.driver && !record.driver.detached_at), waiting: previewWaiting ?? record.supervisor_waiting ?? record.pending_input ?? record.graph?.waiting, supervision: state ? { spec_revision: state.revisions.at(-1)?.revision, previews:state.previews, recovery_previews:state.recovery_previews, driver_repairs:state.driver_repairs, verification_alternatives:state.verification_alternatives, pending_questions:state.checkpoints.filter(c => c.status === "needs-human"), instruction_evidence:"prompt-bound / launch-observed / model-acknowledged; not runtime-certified", startup_acknowledgment:"optional legacy evidence only", attempts:state.attempts, milestones:state.milestones?.slice(-20), milestone_cursor:state.milestones?.at(-1)?.sequence, checkpoints: state.checkpoints.map(c => ({ id: c.id, reason: c.reason, status: c.status, attempts:c.attempts, attempt_limit:c.attempt_limit ?? 2, summary: c.proposal?.summary })), delivery_blocked: state.deliveries.filter(d => d.blocked).map(d => d.attempt_id), live_delivery: "unavailable", guidance_delivery:"next-invocation" } : undefined, error: record.error, branch: record.branch,
+      ...(deadlineAt ? { deadline: { effective_at: deadlineAt, needs_extension: deadlineBlocked, ...budget } } : {}), driver: record.driver, driver_attached: Boolean(record.driver && !record.driver.detached_at), waiting: previewWaiting ?? record.supervisor_waiting ?? record.pending_input ?? record.graph?.waiting, supervision: state ? { spec_revision: state.revisions.at(-1)?.revision, previews:state.previews, recovery_previews:state.recovery_previews, driver_repairs:state.driver_repairs, verification_alternatives:state.verification_alternatives, pending_questions:state.checkpoints.filter(c => c.status === "needs-human"), instruction_evidence:"prompt-bound / launch-observed / model-acknowledged; not runtime-certified", startup_acknowledgment:"optional legacy evidence only", attempts:state.attempts, milestones:state.milestones?.slice(-20), milestone_cursor:state.milestones?.at(-1)?.sequence, checkpoints: state.checkpoints.map(c => ({ id: c.id, reason: c.reason, status: c.status, attempts:c.attempts, attempt_limit:c.attempt_limit ?? 2, summary: c.proposal?.summary })), delivery_blocked: state.deliveries.filter(d => d.blocked).map(d => d.attempt_id), live_delivery: "unavailable", guidance_delivery:"next-invocation" } : undefined, error: record.error, branch: record.branch,
       integration_dir: record.integration_dir, validation_log: record.validation_log, validation_passed: record.validation_passed,
       publish: record.publish, approvals: Object.keys(readApprovals(config, repo)), updated: recordUpdated(config, id) }] : [];
   }).sort((a, b) => b.updated - a.updated);

@@ -23,7 +23,7 @@ const cases: Array<[string, () => Promise<void>]> = [
   ["reasoning-resume-auto-recovery", () => runReasoningSmoke(binary,2,false,false,false,"resume-auto-recovery")],
   ["reasoning-resume-reconciliation", () => runReasoningSmoke(binary,2,false,false,false,"resume-reconciliation")],
   ["reasoning-resume-pending-checkpoints", () => runReasoningSmoke(binary,2,false,false,false,"resume-pending-checkpoints")],
-  ["reasoning-default-worker-deadline", () => runReasoningSmoke(binary,2,false,false,false,"default-worker-deadline")],
+  ["reasoning-default-worker-deadline", () => runReasoningSmoke(binary,1,false,false,false,"default-worker-deadline")],
   ["reasoning-readiness-reassessment", () => runReasoningSmoke(binary,2,false,false,false,"readiness-reassessment")],
   ["reasoning-driver-repair", () => runReasoningSmoke(binary,2,false,false,false,"driver-repair")],
   ["reasoning-correction-dispatch", () => runReasoningSmoke(binary,2,false,false,false,"correction-dispatch")],

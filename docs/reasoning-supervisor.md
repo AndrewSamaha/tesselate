@@ -320,10 +320,25 @@ must put the deadline in the future. It can reactivate a run stopped because
 that deadline elapsed, but not one stopped for any other reason. It does
 not launch work, retry an attempt, resolve a checkpoint, or change previous
 review evidence. Resume the same run separately under the ordinary rules.
-`feature status` shows the effective deadline and the required next action. It
-keeps pending questions visible but does not advertise their resume remedies
-while the clock blocks progress. A direct `feature resume` on the expired run
-explains the extension requirement before trying to dispatch work.
+`feature status` shows the effective deadline, time remaining, each active
+attempt's immutable cutoff and limiting budget, queued launches and their
+prospective allowance, and the limits a later invocation would receive. A budget
+or policy change requires an attached Driver and a human-sourced grant or inline
+instruction; the controller applies it in its serialized command path. It takes
+effect only on a later invocation: an extension never rewrites a running
+attempt, restarts a timed-out process, or accepts its late output.
+
+The status block keeps pending questions visible but does not advertise their
+resume remedies while the clock blocks progress. A direct `feature resume` on the
+expired run explains the extension requirement before trying to dispatch work.
+
+Each supervised invocation receives its role, configured soft target where
+applicable, absolute hard deadline and seconds remaining at dispatch. The same
+immutable facts are written to a read-only, attempt-scoped snapshot named in the
+prompt, so stock Freehand and OMP workers can check the cutoff without a live
+injection channel or controller credential. A queued launch starts its allowance
+when it receives the attempt; a retry is derived again from the currently
+authorized limits.
 
 ### Resume Reconciliation
 

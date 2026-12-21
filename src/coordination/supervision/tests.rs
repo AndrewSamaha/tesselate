@@ -3325,3 +3325,56 @@ fn repeated_repair_issues_a_fresh_grant_after_the_first_is_consumed() {
     assert_ne!(fresh.grant_id, first_grant);
     assert!(fresh.consumed_at.is_none());
 }
+
+#[test]
+fn configured_role_ceilings_bound_attempts_and_authorized_reviewer_extension_applies_to_the_next_attempt() {
+    let f = Fixture::with_duration(1);
+    let mut specification = spec(Phase::Implementation);
+    specification.supervision = Some(SupervisionTerms {
+        enabled: true,
+        max_checkpoint_seconds: Some(30),
+        max_review_seconds: Some(60),
+        max_worker_seconds: Some(120),
+        review_soft_seconds: None,
+        retrieval_limits: None,
+    });
+    f.command(Command::Initialize { specification, source: "approved intake".into() });
+    let reserve = |f: &Fixture, role: &str, seconds: i64| {
+        let now = Utc::now();
+        let state = f.command(Command::ReserveAttempt {
+            attempt: ExecutionAttempt {
+                id: Uuid::new_v4(), label: format!("{role}-{seconds}"), role: role.into(), task_id: None,
+                recovery: None, started_at: now, deadline_at: now + chrono::Duration::seconds(seconds),
+                outcome: AttemptOutcome::Reserved, receipt: None, launch_fenced: false, retry_authorized: None,
+            },
+        });
+        let id = state.attempts.last().unwrap().id;
+        f.command(Command::FinishAttempt { attempt_id: id, outcome: AttemptOutcome::Failed,
+            receipt: "fixture terminal".into(), finished_at: Utc::now() });
+    };
+    let reject = |f: &Fixture, role: &str, seconds: i64| {
+        let now = Utc::now();
+        assert!(f.command_as(&f.ctx, Command::ReserveAttempt {
+            attempt: ExecutionAttempt {
+                id: Uuid::new_v4(), label: format!("{role}-{seconds}-rejected"), role: role.into(), task_id: None,
+                recovery: None, started_at: now, deadline_at: now + chrono::Duration::seconds(seconds),
+                outcome: AttemptOutcome::Reserved, receipt: None, launch_fenced: false, retry_authorized: None,
+            },
+        }).is_err(), "{role} over its configured ceiling was accepted");
+    };
+    reject(&f, "reviewer", 61);
+    reserve(&f, "reviewer", 60);
+    reject(&f, "supervisor", 31);
+    reserve(&f, "supervisor", 30);
+    reject(&f, "coder", 121);
+    reserve(&f, "coder", 120);
+
+    let policy = DelegatedPolicy { grant_id: None, human_source: Some("Human approved four-hour reviews".into()),
+        reason: Some("Reviewers need more time".into()), extend_run_hours: Some(48), review_seconds: Some(14_400),
+        worker_seconds: None, retry_timed_out: vec![], attempts_per_label: None, review_quorum: None,
+        task_id: None, candidate: None, repair: None, max_review_rounds: None, max_task_retries: None,
+        max_concurrent_assignments: None, min_independent_reviewers: None };
+    f.command_as(&f.driver, Command::ExtendPolicy { policy }).unwrap();
+    reserve(&f, "reviewer", 14_400);
+    reject(&f, "coder", 121);
+}

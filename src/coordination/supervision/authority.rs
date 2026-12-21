@@ -50,6 +50,10 @@ pub enum AttemptOutcome {
 }
 /// Default hard ceiling for one attempt, in seconds.
 pub const DEFAULT_ATTEMPT_SECONDS: u32 = 7_200;
+/// Default review allowance when supervision is enabled without an explicit cap.
+pub const DEFAULT_REVIEW_SECONDS: u32 = 1_200;
+/// Default checkpoint assessment allowance when supervision is enabled.
+pub const DEFAULT_CHECKPOINT_SECONDS: u32 = 120;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -1301,12 +1305,46 @@ fn consume_coder_attempt_grant(state: &mut SupervisionState, attempt_id: Uuid) {
 }
 
 /// Applied budgets survive consumption or expiry of the grant that authorized them.
-/// A raised review budget applies to review attempts only; worker and supervisor
-/// attempts keep the default ceiling so an extension cannot silently lengthen them.
-fn attempt_ceiling(_state: &SupervisionState, run: &Run, attempt: &ExecutionAttempt) -> chrono::Duration {
-    let seconds = match attempt.role.as_str() {
-        "reviewer" => run.review_seconds.unwrap_or(DEFAULT_ATTEMPT_SECONDS).max(DEFAULT_ATTEMPT_SECONDS),
-        _ => DEFAULT_ATTEMPT_SECONDS,
+/// The ceiling is derived from the same specification terms the runner uses, then
+/// capped by the run clock. An authorized reviewer raise may exceed two hours; a
+/// coder raise never exceeds the two-hour attempt ceiling.
+fn attempt_ceiling(state: &SupervisionState, run: &Run, attempt: &ExecutionAttempt) -> chrono::Duration {
+    let terms = state
+        .current()
+        .content
+        .supervision
+        .as_ref()
+        .filter(|terms| terms.enabled);
+    let seconds = match terms {
+        // Legacy runs without pinned supervision terms keep their historical
+        // ceilings; an already-applied run review budget still survives.
+        None => match attempt.role.as_str() {
+            "reviewer" => run
+                .review_seconds
+                .unwrap_or(DEFAULT_ATTEMPT_SECONDS)
+                .max(DEFAULT_ATTEMPT_SECONDS),
+            _ => DEFAULT_ATTEMPT_SECONDS,
+        },
+        Some(terms) => match attempt.role.as_str() {
+            "supervisor" => terms
+                .max_checkpoint_seconds
+                .unwrap_or(DEFAULT_CHECKPOINT_SECONDS),
+            "reviewer" => {
+                let configured = terms
+                    .max_review_seconds
+                    .unwrap_or(DEFAULT_REVIEW_SECONDS);
+                run.review_seconds
+                    .map_or(configured, |granted| granted.max(configured))
+            }
+            _ => {
+                let configured = terms
+                    .max_worker_seconds
+                    .unwrap_or(DEFAULT_ATTEMPT_SECONDS);
+                run.worker_seconds
+                    .map_or(configured, |granted| granted.max(configured))
+                    .min(DEFAULT_ATTEMPT_SECONDS)
+            }
+        },
     };
     chrono::Duration::seconds(seconds as i64).min(run.effective_deadline() - attempt.started_at)
 }
