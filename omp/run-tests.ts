@@ -82,6 +82,7 @@ const cases: Array<[string, () => Promise<void>]> = [
   ["reasoning-freehand-retrieval", () => runReasoningSmoke(binary,2,false,true,false,"retrieval-notes")],
   ["reasoning-retrieval-repeat", () => runReasoningSmoke(binary,2,false,false,false,"retrieval-repeat")],
   ["reasoning-timeout", () => runReasoningSmoke(binary,2,false,false,false,"timeout")],
+  ["reasoning-timeout-handoff", () => runReasoningSmoke(binary,2,false,false,false,"timeout-handoff")],
   ["reasoning-final-only", () => runReasoningSmoke(binary,2,false,false,false,"final-only")],
   ["reasoning-phase", () => runReasoningSmoke(binary,2,false,false,false,"phase")],
   ["reasoning-adopt", () => runReasoningSmoke(binary,2,false,false,false,"adopt")],

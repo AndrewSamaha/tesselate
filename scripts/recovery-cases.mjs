@@ -251,6 +251,28 @@ export const cases = new Map([
             && observation.replay_allowance_delta === 0 && observation.replay_coder_launches_delta === 0)),
     ],
   }],
+  ['timeout-handoff', {
+    group: 'timeout-handoff',
+    expect: 'done',
+    describe: observation => `${observation.salvaged_attempts} salvaged checkouts, ${observation.partial_reviews} partial review, ${observation.none_provided_reviews} no-partial review`,
+    checks: [
+      check('workflow completes after the two-timeout sequence', equals('workflow_state', 'done')),
+      check('two coder attempts time out before the recovery attempt', equals('coder_timeouts', 2)),
+      check('both timed-out coder checkouts are preserved', equals('salvaged_attempts', 2)),
+      check('first-attempt WIP survives the destructive second checkout', observation =>
+        Array.isArray(observation.preserved_files) && observation.preserved_files.includes('original.txt')
+          && observation.preserved_files.includes('replacement.txt')),
+      check('the explicit partial is retained as incomplete', equals('partial_reviews', 1)),
+      check('the reviewer without a partial states none was provided', equals('none_provided_reviews', 1)),
+      check('only the successful retry submits two votes', equals('admitted_verdicts', 2)),
+      check('two timeouts and one recovery launch, with no duplicate coder', equals('coder_launches', 3)),
+      check('two timed-out reviewers and two successful retries', equals('full_reviewer_launches', 4)),
+      check('the recovered first-attempt file is submitted', equals('delivered_contains_original', true)),
+      check('discarded replacement WIP is never submitted', equals('replacement_submitted', false)),
+      check('the delivered SHA is recorded', notNull('delivered_sha')),
+      check('repeat resume launches and restores nothing', equals('replay_inert', true)),
+    ],
+  }],
   ['response-bound', {
     group: 'exhausted-budget',
     expect: 'stopped',
@@ -290,6 +312,7 @@ export const groups = [
   { id: 'invalid-implementation', outcome: 'Invalid implementation', cases: ['oracle-missed-defect', 'oracle-validation-blocks'] },
   { id: 'exhausted-budget', outcome: 'Exhausted budget', cases: ['response-bound'] },
   { id: 'checkpoint-overflow', outcome: 'Checkpoint overflow', cases: ['movers-checkpoint-overflow'] },
+  { id: 'timeout-handoff', outcome: 'Timeout handoff', cases: ['timeout-handoff'] },
 ];
 export const defaultSelection = ['response-auto', 'verdict-unrepairable'];
 export const extendedSelection = groups.flatMap(group => group.cases);

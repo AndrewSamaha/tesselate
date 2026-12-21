@@ -34,8 +34,9 @@ selection is computed from `git diff base...head`, not from a successful
 process exit. An unresolvable base or head fails the job instead of falling
 back to quick.
 
-The full extended selection has thirteen cases in nine groups, including the
-`checkpoint-overflow` regression for the Movers incident. Intentional stops
+The full extended selection has fourteen cases in ten groups, including the
+`checkpoint-overflow` regression for the Movers incident and the
+`timeout-handoff` two-timeout coder/reviewer recovery. Intentional stops
 remain expected results: `verdict-unrepairable` and `response-bound` stop,
 `verdict-truncated` idles, `probe-build-failure` stays in `coding` and
 `oracle-validation-blocks` stays in `integrating`. `oracle-missed-defect` stays
@@ -47,7 +48,8 @@ false-readiness control, not a candidate improvement.
 1. The focused simulation helper, report and comparison tests with Bun:
    `omp/tests/simulation-helpers.test.ts`, `recovery-report.test.ts`,
    `compare-recovery.test.ts`, `recovery-compare.test.ts`,
-   `target-preflight.test.ts` and `ci-recovery.test.ts`.
+   `target-preflight.test.ts`, `timeout-handoff.test.ts` and
+   `ci-recovery.test.ts`.
 2. `cargo build --locked` for the coordinator. Dependency fetch is allowed
    during the build; simulations do not call live models or reach the network
    beyond loopback.

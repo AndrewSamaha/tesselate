@@ -1,7 +1,7 @@
 # Tesselate simulation and benchmarking
 
 Status: the two-case quick check, schema-v2 JSON Lines report, opt-in
-nine-group extended selection, opt-in Movers comparison and paired
+ten-group extended selection, opt-in Movers comparison and paired
 baseline/candidate comparison are implemented. No new production CLI feature is
 required.
 
@@ -56,9 +56,9 @@ failures. They do not test the installed Freehand launcher, real model behavior
 or arbitrary product correctness. Keep the separate [Freehand smoke test](../freehand/smoke.py)
 for the launcher and the [broader workflow suite](../omp/run-tests.ts) for coverage.
 
-### Extended nine-group selection
+### Extended ten-group selection
 
-`--extended` runs the nine groups below. No argument still runs only the
+`--extended` runs the ten groups below. No argument still runs only the
 quick pair. Each row maps to a stable group and every constituent case is
 reported separately, so one failing crash variant cannot hide behind a passing
 sibling.
@@ -80,6 +80,7 @@ node scripts/check-recovery.mjs --extended --json > recovery-extended.jsonl
 | `invalid-implementation` | Invalid implementation | `oracle-missed-defect`, `oracle-validation-blocks` | The first detects false readiness with a clean nonzero oracle exit rather than a crash; the second blocks validation before readiness and the oracle confirms correct blocking. |
 | `exhausted-budget` | Exhausted budget | `response-bound` | The stop identifies the affected attempt and `correction_calls_exhausted`, reports 2 of 2 calls spent and no remaining call, offers no remedy or retry candidate, and restarting spends nothing more. |
 | `checkpoint-overflow` | Checkpoint overflow | `movers-checkpoint-overflow` | The pre-fix packet crosses the native 32 KiB boundary; the fixed packet keeps every verdict, reviewer, finding ID, severity, location and disposition, retrieves the decisive prose from a hash-verified artifact, resumes without a new coder, reviewer, vote, round, correction action or allowance, and replays without a duplicate action. |
+| `timeout-handoff` | Two-timeout handoff | `timeout-handoff` | The first coder leaves uncommitted work and times out; the second clears its checkout and times out; the third restores the first attempt from a private salvage ref. Reviewers time out once with an explicit partial and once without; only successful retries vote. Replay launches and restores nothing. |
 
 The runner starts every case in its own child process with a disposable `HOME`,
 `TMPDIR` and XDG directories, system Git configuration disabled, a 90-second
@@ -1172,6 +1173,34 @@ revision, and the next dispatch pins a durable brief digest before any coder
 launch. A second resume adds no correction action, checkpoint, allowance or coder
 launch. The permanent checks compare the launch log and supervision ledger before
 and after both resumes.
+
+### Two-timeout handoff
+
+The `timeout-handoff` case reproduces the P1 incident without a live checkout or
+transcript. It runs the real workflow and coordinator against a temporary Git
+repository and scripted workers, then:
+
+1. Lets the first coder write an uncommitted file and exceed its one-second
+   attempt budget. The controller checkpoints it to a private
+   `refs/tesselate/salvage/...` ref before any replacement.
+2. Lets the second coder run `git reset --hard` and `git clean -fd`, write a
+   different uncommitted file, and time out. Its checkout is also checkpointed,
+   and the first attempt's file is retained as evidence.
+3. Authorizes a third coder with an explicit task repair grant. It reads the
+   salvage inventory from its prompt, restores the first attempt's file from the
+   ref, removes the discarded replacement file and commits only the recovered
+   work.
+4. Times out both reviewers. Reviewer 1 emits one bounded
+   `TESSELATE_PARTIAL` marker; reviewer 2 emits none. Neither timed-out attempt
+   becomes a vote. The later successful retries are the only two submitted
+   verdicts.
+5. Reloads the record, resumes twice more and verifies the launch log, votes,
+   salvage refs and delivered SHA are unchanged.
+
+The case belongs to the extended `timeout-handoff` group, so CI enforces it
+permanently; the default quick pair is unchanged. A failed capture, mismatched
+HEAD, conflicting restore and repeated capture are checked by
+`omp/tests/timeout-handoff.test.ts` before the full incident runs.
 
 The [schema-v2 report](#report-schema-v2)'s `fixture_sha256` covers the test
 module, every `omp/tests/fixtures/*.{cjs,ts}` helper and every

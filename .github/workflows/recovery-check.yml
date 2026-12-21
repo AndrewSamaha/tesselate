@@ -81,6 +81,7 @@ jobs:
             omp/tests/target-preflight.test.ts \
             omp/tests/supervision-packet.test.ts \
             omp/tests/review-size.test.ts \
+            omp/tests/timeout-handoff.test.ts \
             omp/tests/ci-recovery.test.ts
 
       - name: Build coordinator
