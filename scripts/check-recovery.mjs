@@ -130,7 +130,7 @@ const commonHooks = ['startFeature', 'workflowRecord', 'isRunId'];
 const responseHooks = [...commonHooks, 'setFaultInjectorForTests', 'attachDriver', 'extendPolicy',
   'resumeRecord', 'workflowStatus', 'promptId', 'driverRepair', 'AwaitingInput'];
 const crashHooks = [...commonHooks, 'setFaultInjectorForTests', 'resumeFeature', 'workflowStatus'];
-const hooksForCase = name => name === moversCase || ['response-auto', 'verdict-unrepairable', 'verdict-truncated', 'response-bound'].includes(name)
+const hooksForCase = name => name === moversCase || ['response-auto', 'verdict-unrepairable', 'verdict-truncated', 'response-bound', 'movers-checkpoint-overflow'].includes(name)
   ? responseHooks
   : name.startsWith('crash-') ? crashHooks : commonHooks;
 
