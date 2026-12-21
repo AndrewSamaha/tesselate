@@ -210,6 +210,29 @@ export const cases = new Map([
         && observation.delivered_sha === observation.reviewed_sha),
     ],
   }],
+  ['movers-checkpoint-overflow', {
+    expect: 'admitted',
+    describe: observation => `${observation.failing_boundary}, ${observation.native_bytes} native bytes, ${observation.final_findings} findings, ${observation.prior_resolutions} resolutions`,
+    checks: [
+      check('incident history has two review rounds', equals('review_rounds', 2)),
+      check('three independent rejections were admitted', observation => observation.admitted_verdicts === 3
+        && observation.rejected_verdicts === 3 && observation.distinct_reviewers === 3),
+      check('16 overlapping entries name one reviewed SHA', observation => observation.final_findings === 16
+        && observation.overlapping_findings > 0 && notNull('delivered_sha')(observation)),
+      check('Foundation resolutions precede the failure', equals('prior_resolutions', 18)),
+      check('the large advisory is retained as an artifact', observation => observation.advisory_bytes > 8192),
+      check('the smaller control checkpoint was admitted', equals('control_admitted', true)),
+      check('the spec and packet sections are measured', observation => observation.spec_bytes > 0
+        && observation.packet_sections?.specification > 0
+        && observation.packet_sections?.reviews > 0
+        && observation.packet_sections?.resolutions > 0),
+      check('overflow names the native open boundary', observation => observation.recovery_outcome !== 'overflow'
+        || (observation.failing_boundary === 'native_open'
+          && observation.native_bytes > observation.packet_limit_bytes)),
+      check('admission leaves the boundary clear', observation => observation.recovery_outcome !== 'admitted'
+        || (observation.failing_boundary === 'none' && observation.admitted_checkpoint === true)),
+    ],
+  }],
   ['response-bound', {
     group: 'exhausted-budget',
     expect: 'stopped',
@@ -251,7 +274,7 @@ export const groups = [
 ];
 export const defaultSelection = ['response-auto', 'verdict-unrepairable'];
 export const extendedSelection = groups.flatMap(group => group.cases);
-export const EXPECTED_OUTCOMES = Object.freeze(['done', 'finished', 'stopped', 'idle', 'coding', 'integrating', 'admitted']);
+export const EXPECTED_OUTCOMES = Object.freeze(['done', 'finished', 'stopped', 'idle', 'coding', 'integrating', 'admitted', 'overflow']);
 for (const group of groups) {
   for (const name of group.cases) {
     if (!cases.has(name)) throw new Error(`Extended group ${group.id} references unknown case ${name}.`);

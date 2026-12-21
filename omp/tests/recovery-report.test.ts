@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { requiredObservations } from "../../scripts/recovery-cases.mjs";
+import { requiredObservations, unmetObservations } from "../../scripts/recovery-cases.mjs";
 import {
   REPORT_SCHEMA_VERSION,
   buildCaseRecord,
@@ -454,5 +454,46 @@ assert.throws(() => buildComparisonRecord({
   candidateTrials: [alteredSha],
   compareElapsedMs: 10,
 }), /sides\.candidate\.trials\[0\] record\.shas\.delivered does not match the final observation/);
+
+// The Movers incident case accepts the measured overflow baseline and the
+// admitted fix, but neither one may pass with the other's boundary evidence or
+// without the successful control checkpoint.
+const moversFinal = {
+  point: "final",
+  workflow_state: "coding",
+  recovery_outcome: "overflow",
+  failing_boundary: "native_open",
+  native_bytes: 48750,
+  packet_limit_bytes: 32768,
+  review_rounds: 2,
+  admitted_verdicts: 3,
+  rejected_verdicts: 3,
+  distinct_reviewers: 3,
+  final_findings: 16,
+  overlapping_findings: 4,
+  delivered_sha: "a".repeat(40),
+  prior_resolutions: 18,
+  advisory_bytes: 16487,
+  control_admitted: true,
+  spec_bytes: 801,
+  packet_sections: { specification: 801, reviews: 36515, resolutions: 7615 },
+  admitted_checkpoint: false,
+};
+const moversContext = { observations: [moversFinal], replay: null };
+assert.deepEqual(unmetObservations("movers-checkpoint-overflow", moversFinal, moversContext), []);
+const wrongBoundary = { ...moversFinal, failing_boundary: "supervisor_envelope" };
+assert.match(unmetObservations("movers-checkpoint-overflow", wrongBoundary, { observations: [wrongBoundary], replay: null }).join("; "),
+  /overflow names the native open boundary/);
+const missingControl = { ...moversFinal, control_admitted: false };
+assert.match(unmetObservations("movers-checkpoint-overflow", missingControl, { observations: [missingControl], replay: null }).join("; "),
+  /smaller control checkpoint/);
+const missingSections = { ...moversFinal, packet_sections: {} };
+assert.match(unmetObservations("movers-checkpoint-overflow", missingSections, { observations: [missingSections], replay: null }).join("; "),
+  /spec and packet sections/);
+const admitted = { ...moversFinal, recovery_outcome: "admitted", failing_boundary: "none", admitted_checkpoint: true };
+assert.deepEqual(unmetObservations("movers-checkpoint-overflow", admitted, { observations: [admitted], replay: null }), []);
+const admittedWithoutCheckpoint = { ...admitted, admitted_checkpoint: false };
+assert.match(unmetObservations("movers-checkpoint-overflow", admittedWithoutCheckpoint,
+  { observations: [admittedWithoutCheckpoint], replay: null }).join("; "), /admission leaves the boundary clear/);
 
 console.log("PASS recovery reports keep outcome categories, counters and replay deltas distinct");

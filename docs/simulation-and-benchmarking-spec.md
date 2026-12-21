@@ -1036,6 +1036,99 @@ launch prose when a durable identifier exists, adding a generic scenario DSL,
 changing the production CLI, adding a mock platform, calling live models, or
 using installed bridges and real project state.
 
+### Movers checkpoint overflow baseline
+
+The `movers-checkpoint-overflow` case reproduces the incident at `53a9345`
+without a live ledger, private transcript or Bitwars checkout. It runs the real
+workflow and coordinator against a temporary Git repository and scripted
+workers, and builds a synthetic Foundation-to-Movers history: one Foundation
+correction, 18 independently assessed findings, a retained large advisory, three
+distinct reviewer identities, and one Movers round whose 16 overlapping finding
+entries all name the same reviewed SHA.
+
+The case is intentionally opt-in and is not part of the default quick pair or
+the extended selection, because its default `admitted` expectation is red on the
+pre-fix build. Add it to an extended group when the fix lands so CI enforces the
+admission permanently. Run the pre-fix baseline from a checkout at `b2b6f44`:
+
+```sh
+cargo build --locked --offline
+node scripts/check-recovery.mjs movers-checkpoint-overflow --expect overflow
+```
+
+The default expectation is `admitted`, so the same command is the permanent
+regression expectation once the packet boundary is fixed:
+
+```sh
+node scripts/check-recovery.mjs movers-checkpoint-overflow
+```
+
+A prebuilt checkout can be measured without rebuilding the invoking checkout:
+
+```sh
+node scripts/check-recovery.mjs movers-checkpoint-overflow --expect overflow --target "$baseline"
+```
+
+One sanitized local baseline on `b2b6f44` produced:
+
+```text
+PASS movers-checkpoint-overflow 26122 ms (overflow): native_open, 48750 native bytes, 16 findings, 18 resolutions
+```
+
+The fixture records the exact packet crossing the native `open` boundary with a
+local capture shim around the real CLI. On that baseline the three reviewer
+receipts were already admitted to the same round and SHA, and the Foundation
+correction had 18 recorded resolutions. The next checkpoint failed in the native
+`open` command, not in the TypeScript supervisor envelope, review admission or
+retrieval:
+
+```text
+tesselate: invalid request: checkpoint packet exceeds 32 KiB; no evidence was truncated
+```
+
+No padding, artificial limit change or catch-all exit assertion is used. Serialized
+UTF-8 bytes in the failing packet were:
+
+| Section | Bytes |
+| --- | ---: |
+| native tuple (`[spec revision, packet]`) | 48,750 |
+| packet alone | 47,946 |
+| specification (included in both) | 801 |
+| `reviews` | 36,515 |
+| `resolutions` | 7,615 |
+| `evidence_refs` | 971 |
+| `prior_decisions` | 759 |
+| `artifact_manifest` | 645 |
+| `prerequisite_summaries` | 125 |
+| `limits` | 98 |
+| `assignment` | 63 |
+| `validation` | 47 |
+| `candidate` | 42 |
+| `reason` | 18 |
+| `unresolved_groups` | 2 |
+| `operational_recovery` | 2 |
+| `round` | 1 |
+
+The same history's smaller first `reviews-complete` checkpoint serialized to
+10,161 native bytes and was applied, so a missing verdict, worker crash or
+unrelated setup failure cannot count as the reproduction. The fixture also
+returns the measured `headroom_bytes`, `packet_sections` and `control_packet_bytes`
+so a future build that no longer overflows reports how much room it has instead
+of manufacturing a failure.
+
+The boundary is layered. On a disposable build that raised only the native
+`open` ceiling to 64 KiB, the same packet reached the TypeScript supervisor
+envelope and failed there. Raising that too moved the failure to the
+`supervisorRetrievalPrompt` 32 KiB ceiling. A disposable build with all three
+ceilings raised applied the review checkpoint and passed the default expectation
+with `failing_boundary: none`. A fix therefore has to make the assembled evidence
+fit or be referenced across all three paths, not just the first rejection.
+
+The case does not add a production workaround. Its `reviews`, `resolutions`,
+`evidence_refs` and `artifact_manifest` sections are the accumulated evidence a
+multi-round checkpoint must carry; the fix belongs in the packet boundary or
+evidence reference path.
+
 The [schema-v2 report](#report-schema-v2)'s `fixture_sha256` covers the test
 module, every `omp/tests/fixtures/*.{cjs,ts}` helper and every
 `omp/oracles/*.cjs` input; `fixture_files_sha256` lists each file separately.

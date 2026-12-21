@@ -2,6 +2,72 @@
 if(process.argv.includes('--help')){console.log('Fixture stock CLI: -p --cwd --session-dir --tools');process.exit(0);}
 const fs=require('node:fs'),cp=require('node:child_process'),path=require('node:path'),crypto=require('node:crypto');
 const {mutateReview}=require(path.join(__dirname,'review-mutations.cjs'));
+// Movers checkpoint-overflow incident: synthetic Foundation resolutions followed by
+// three independent rejections of one Movers candidate. Inputs are only the round
+// and the reconciliation groups the coordinator supplied; expected outcomes stay here.
+const moversPrior=[
+ [{severity:'high',location:'src/movement/controller.rs:412',evidence:'Acceleration is applied after the brake clamp, so a commanded speed below the current velocity can briefly increase the reported planar speed by 0.8 u/s before the next tick clamps it.',proposed_correction:'Clamp desired velocity before integrating acceleration and add a ramp-down regression at the 10 u/s boundary.'},
+  {severity:'high',location:'src/sim/controller.rs:208',evidence:'The standalone simulation snaps velocity to the commanded value on the final tick, while the engine retains 0.25 u/s of tangential motion; the two implementations disagree at a hard stop.',proposed_correction:'Make both controllers use the same sweep test and compare final positions in a parity fixture.'},
+  {severity:'medium',location:'src/movement/brake.rs:77',evidence:'The brake ceiling is recomputed from the previous command rather than the current tick\'s redirected heading, so a 90-degree redirect can exceed the declared lateral brake rate.',proposed_correction:'Derive the ceiling from the post-redirect heading and pin both axis and diagonal cases.'},
+  {severity:'medium',location:'src/engine/orders.rs:559',evidence:'A Build order issued on the same tick as a completed Move reads the pre-snap position, placing the first production action one cell behind the committed destination.',proposed_correction:'Resolve order targets from the post-snap position and assert same-tick Build behavior.'},
+  {severity:'low',location:'tests/movement/brake_parity.rs:33',evidence:'The brake parity test only checks final displacement and never compares intermediate speeds, so a one-tick overshoot in either implementation passes unnoticed.',proposed_correction:'Record per-tick speed in both implementations and assert equality for the final three ticks.'},
+  {severity:'low',location:'docs/evidence/entity-acceleration/tick-cost.md:18',evidence:'The benchmark table still cites the pre-refactor commit and omits the wireless collection path, so the reported p99 does not cover the changed workload.',proposed_correction:'Re-run the mixed workload on the candidate and record the exact commit and command.'}],
+ [{severity:'high',location:'src/movement/formation.rs:286',evidence:'Off-axis formation slots are projected onto the movement axis without preserving the slot lateral offset, causing a 0.6-unit overshoot at the stop point.',proposed_correction:'Keep lateral offset in the arrival projection and add diagonal slot cases.'},
+  {severity:'high',location:'src/movement/escort.rs:194',evidence:'Escort cancellation clears the steering target but leaves the accumulated velocity on the entity, so a cancelled escort continues to drift for one tick.',proposed_correction:'Clear both steering and inherited velocity on cancellation and assert zero drift.'},
+  {severity:'medium',location:'src/movement/collection.rs:148',evidence:'Wireless collection redirects the entity toward a node behind the committed path without re-running the arrival sweep, so the redirect can end inside a reserved cell.',proposed_correction:'Run the sweep after redirect and reject a target that intersects the reserved path.'},
+  {severity:'medium',location:'src/engine/commands.rs:72',evidence:'The same-tick combat step reads the position before the final Move snap, so an attack can land one cell away from the rendered position.',proposed_correction:'Publish the snapped position before combat resolution and add a same-tick regression.'},
+  {severity:'low',location:'src/movement/controller.rs:511',evidence:'Reverse waypoint ordering is accepted by the route parser but the controller only advances the index forward, so the entity oscillates on the first segment.',proposed_correction:'Advance by the sign of the segment direction and add a reverse-route fixture.'},
+  {severity:'low',location:'src/sim/arrival.rs:96',evidence:'The simulation treats a swept arrival as complete when the remaining distance is below the step size, even if the target is on the opposite side of the endpoint.',proposed_correction:'Use the signed remaining distance and cover an overshoot case.'}],
+ [{severity:'high',location:'src/movement/controller.rs:198',evidence:'Velocity inheritance after a Move-to-Build transition applies the full prior speed to the first Build tick instead of the configured build acceleration curve.',proposed_correction:'Clamp inherited speed to the Build command initial ramp and pin the transition.'},
+  {severity:'medium',location:'src/engine/world.rs:441',evidence:'The engine updates the entity last position after the combat phase, so a redirect during combat is resolved against the previous tick.',proposed_correction:'Resolve combat against the post-move snapshot and add a redirect-during-combat test.'},
+  {severity:'medium',location:'src/movement/brake.rs:132',evidence:'Brake-rate validation reports a violation whenever the lateral delta exceeds the ceiling, but the check uses an inclusive comparison and flags an exact-boundary legal case.',proposed_correction:'Use an inclusive tolerance at the documented boundary and add an exact-ceiling case.'},
+  {severity:'medium',location:'src/movement/escort.rs:244',evidence:'Duplicate Escort velocity updates are appended when two escorts share a target, so the second update overwrites the first with a smaller deceleration.',proposed_correction:'Deduplicate steering contributions by source and assert one update per escort.'},
+  {severity:'low',location:'tests/movement/placement.rs:58',evidence:'The placement test asserts only that the final distance is below the arrival threshold, not that the entity stopped on the correct cell.',proposed_correction:'Assert the exact cell and the final velocity for both engine and simulation.'},
+  {severity:'low',location:'docs/evidence/entity-acceleration/movers.md:24',evidence:'The regression inventory lists the brake and arrival cases but omits the reverse-route and cancellation regressions that were added later.',proposed_correction:'Regenerate the inventory from the committed tests and name the exact commit.'}]
+];
+const moversFinal=[
+ [{severity:'high',location:'src/movement/controller.rs:612',evidence:'After switching from Move to Build, the first Build tick inherits the full Move velocity and moves 0.9 units past the intended anchor before the acceleration ramp applies.',proposed_correction:'Reset inherited planar speed to the Build command initial speed and assert the first-tick displacement.'},
+  {severity:'high',location:'src/engine/combat.rs:358',evidence:'Combat resolution on the same tick as the final Move snap uses the pre-snap position, so a melee attack can resolve one cell away from the committed destination.',proposed_correction:'Resolve combat from the published post-snap position and add a same-tick melee case.'},
+  {severity:'high',location:'src/sim/arrival.rs:214',evidence:'The simulation completes a redirected arrival at the redirect waypoint instead of the original destination, while the engine continues to the original endpoint; the two positions differ by 1.4 units.',proposed_correction:'Carry the original destination through the redirect and compare engine and simulation final positions.'},
+  {severity:'medium',location:'src/movement/brake.rs:301',evidence:'A diagonal redirect can exceed the declared lateral brake rate because the ceiling is computed from the pre-redirect heading; the reported overshoot is 0.12 u/s on the test map.',proposed_correction:'Derive the brake ceiling from the post-redirect heading and add a diagonal redirect assertion.'},
+  {severity:'medium',location:'src/movement/route.rs:187',evidence:'Reverse waypoint ordering advances the segment index forward instead of backward, so the entity oscillates at the first reverse segment and never reaches the second waypoint.',proposed_correction:'Advance by the sign of the current segment and cover a two-segment reverse route.'},
+  {severity:'medium',location:'src/movement/formation.rs:322',evidence:'An off-axis formation slot loses its lateral offset during arrival projection and overshoots the stop point by 0.6 units when the formation approaches from the south-east.',proposed_correction:'Preserve the lateral offset in the arrival projection and add the south-east diagonal slot case.'}],
+ [{severity:'high',location:'src/movement/controller.rs:612',evidence:'The first Build tick still carries the previous Move velocity, producing a visible lurch after the order transition and a stop point beyond the anchor.',proposed_correction:'Apply the Build ramp to inherited velocity before the first integration step.'},
+  {severity:'high',location:'src/engine/combat.rs:358',evidence:'Same-tick combat after a final Move snap is resolved against the old position, so the attack can miss a target standing on the rendered cell.',proposed_correction:'Publish the snapped position before combat and assert the exact attack cell.'},
+  {severity:'high',location:'src/sim/controller.rs:274',evidence:'Engine and simulation disagree on redirected arrival: the simulation ends at the redirect point while the engine ends at the original destination.',proposed_correction:'Use one arrival implementation for both controllers and pin the redirected endpoint.'},
+  {severity:'medium',location:'src/movement/collection.rs:203',evidence:'Wireless collection redirects toward a source behind the committed path without rerunning the arrival sweep, allowing the entity to enter a reserved cell.',proposed_correction:'Re-run the sweep after the collection redirect and reject reserved-cell intersections.'},
+  {severity:'medium',location:'src/movement/escort.rs:288',evidence:'Two escorts sharing a target append duplicate velocity updates; the second update replaces the first deceleration and doubles the effective steering contribution.',proposed_correction:'Deduplicate escort steering by source and assert one update per escort.'}],
+ [{severity:'medium',location:'src/movement/brake.rs:301',evidence:'The brake-rate check reports a violation for a diagonal redirect even when the measured lateral delta is exactly at the documented ceiling.',proposed_correction:'Use the documented inclusive boundary and add an exact-ceiling diagonal case.'},
+  {severity:'medium',location:'src/movement/route.rs:187',evidence:'A reverse waypoint list never advances past the first segment because the controller only increments the index, so the route stalls instead of reversing.',proposed_correction:'Advance by the signed segment direction and add a reverse-route regression.'},
+  {severity:'medium',location:'tests/movement/acceleration.rs:91',evidence:'The regression suite has no case for inherited velocity after a Move-to-Build transition, so the first-tick lurch is not covered by the reported nine green cases.',proposed_correction:'Add a before-fix failing transition test and keep the existing acceptance cases.'},
+  {severity:'medium',location:'docs/evidence/entity-acceleration/tick-cost.md:42',evidence:'The mixed-workload benchmark cites 7a4b2ca before the wireless collection change and does not measure the current candidate, so the reported p99 is not evidence for this submission.',proposed_correction:'Re-run the mixed workload on the reviewed candidate and record the exact commit, command and percentile.'},
+  {severity:'low',location:'docs/evidence/entity-acceleration/movers.md:31',evidence:'The regression inventory omits the reverse-route, same-tick combat and cancellation cases that the submission claims to cover.',proposed_correction:'Regenerate the inventory from the committed tests and name the reviewed commit.'}]
+];
+function moversReview(round, prompt) {
+  const index = Math.max(0, (prompt.match(/^Independent reviewer (\d+)/) || [0, 1])[1] - 1);
+  const start = cp.execFileSync('git', ['-C', cwd, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  if (round === 1) return { passed: false, summary: 'Foundation review rejects the candidate on redundant and missing evidence.',
+    findings: moversPrior[index % moversPrior.length] };
+  const marker = 'Prior unresolved findings for explicit reconciliation, each with a stable short reference: ';
+  const groups = prompt.includes(marker)
+    ? JSON.parse(prompt.split(marker)[1].split(/\. (?:Assess each prior finding|This is a scoped re-review)/)[0])
+    : [];
+  const suites = ['brake_parity', 'engine_sim_parity', 'arrival_sweep', 'same_tick_combat', 'reverse_route', 'formation_slot'];
+  const resolved_findings = groups.map((group, position) => {
+    const regression = group.regressions?.[0];
+    return {
+      ref: position + 1,
+      reason: `Independently re-ran ${suites[position % suites.length]} on ${start.slice(0, 7)} and reviewed requirement ${group.requirement_id} (${group.classification}). `
+        + `The recorded correction disposition is ${group.resolution}; ${regression
+          ? `the regression ${regression.path} failed on the correction candidate and passed on this revision`
+          : 'the scoped evidence covers this correction group'}. `
+        + `I checked the before-fix failure and the post-fix assertion, and confirmed the accepted behavior outside this group is unchanged; `
+        + `the remaining risk is limited to the same-tick edge already covered by the new regression.`
+    };
+  });
+  return { passed: false, summary: 'Movers review rejects the revision on overlapping movement findings.', resolved_findings,
+    findings: moversFinal[index % moversFinal.length] };
+}
 const a=process.argv.slice(2),cwd=a[a.indexOf('--cwd')+1],prompt=a[a.length-1];
 const role=prompt.startsWith('Independent planner')?'planner':prompt.startsWith('Select a Tesselate plan')?'plan selector':
   prompt.startsWith('Independent UI/UX designer')?'UX designer':prompt.startsWith('Reconcile Tesselate architecture')?'design reconciler':
@@ -85,12 +151,13 @@ if(role==='supervisor') {
   const contract = prompt.startsWith('Advisory assignment scout ') && prompt.includes('Read the contract');
   const compatibility = prompt.startsWith('Advisory assignment check ') && prompt.includes('Inspect current behavior');
   if (!contract && !compatibility) throw Error('Advisory assignment needs its graph brief.');
+  const largeAdvisory = process.env.FIXTURE_LARGE_ADVISORY==='1';
   const parts=process.env.FIXTURE_RETRIEVAL_NOTES==='1'?7:3;
   const artifact=Array.from({length:parts},(_,i)=>(i===0?'# Accepted artifact\n':'')+'Handoff part '+i+' verified\n').map((part,i)=>part.padEnd(i===parts-1?103:8192,'.')).join('');
   const hash=crypto.createHash('sha256').update(JSON.stringify(artifact)).digest('hex');
   const h=crypto.createHash('sha256').update(path.basename(path.dirname(cwd))+':check:1:'+hash).digest('hex').slice(0,32);
   const unrelated=[h.slice(0,8),h.slice(8,12),h.slice(12,16),h.slice(16,20),h.slice(20)].join('-');
-  process.stdout.write(JSON.stringify({summary:(contract?'Use feature.txt as the acceptance artifact.':'Keep the original README unchanged.')+(process.env.FIXTURE_REASONING_RETRIEVAL==='1'?' Prose-only UUID is not authorization: '+unrelated:''),...(process.env.FIXTURE_REASONING_RETRIEVAL==='1'?{artifact}:{})})+'\n');
+  process.stdout.write(JSON.stringify({summary:(contract?'Use feature.txt as the acceptance artifact.':'Keep the original README unchanged.')+(process.env.FIXTURE_REASONING_RETRIEVAL==='1'?' Prose-only UUID is not authorization: '+unrelated:''),...(process.env.FIXTURE_REASONING_RETRIEVAL==='1'||largeAdvisory?{artifact}:{})})+'\n');
 } else if(role==='coder') {
   if(process.env.FIXTURE_CLARIFICATION==='1' && !prompt.includes('Controller-approved current correction/clarification for this attempt')) throw Error('Applied initial clarification must actually reach the coder prompt');
   if(custom && !prompt.startsWith('Implement Tesselate task')) throw Error('Expected a coder assignment.');
@@ -167,6 +234,12 @@ if(role==='supervisor') {
   if(!prompt.includes('"candidate":"A"')||!prompt.includes('"candidate":"B"')) throw Error('Comparison needs both reviewed candidates.');
   process.stdout.write('Working...\n'+JSON.stringify({recommendation:'A',reason:'Fixture recommends A over B.'})+'\n');
 } else {
+  if(process.env.FIXTURE_MOVERS_OVERFLOW==='1') {
+    const review = moversReview(round, prompt);
+    process.stdout.write('Working...\n');
+    process.stdout.write(JSON.stringify(review,null,round===1?2:undefined)+'\n');
+    return;
+  }
   const marker = path.join(process.env.FIXTURE_STATE,'retry-review.marker');
   if(process.env.FIXTURE_RETRY_REVIEW==='1' && !fs.existsSync(marker)) {
     fs.writeFileSync(marker,'1');
