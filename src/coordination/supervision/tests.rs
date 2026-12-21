@@ -565,6 +565,35 @@ fn applied_decision_replay_preserves_one_effect_and_event() {
 }
 
 #[test]
+fn intake_validation_covers_the_exact_initialize_limits() {
+    let specification = |goal: String, acceptance: String, constraints: String| json!({
+        "goal": goal,
+        "phase": "implementation",
+        "requirements": [{"id": "acceptance", "acceptance": acceptance}],
+        "constraints": constraints,
+        "verification": "cargo test",
+        "scope": "Only the approved workflow graph",
+        "references": ["git:fixture:base"]
+    });
+    assert!(validate_intake(&specification("g".repeat(4000), "a".into(), String::new())).is_ok());
+    assert!(validate_intake(&specification("g".repeat(4001), "a".into(), String::new())).is_err());
+    assert!(validate_intake(&specification("goal".into(), "a".repeat(8000), String::new())).is_ok());
+    assert!(validate_intake(&specification("goal".into(), "a".repeat(8001), String::new())).is_err());
+    assert!(validate_intake(&specification("goal".into(), "a".into(), "Read-only planning".into())).is_err());
+    assert!(validate_intake(&specification("goal".into(), "a".repeat(8000), "c".repeat(9000))).is_err(),
+        "the whole specification is capped at 16 KiB");
+    assert!(validate_intake(&json!({
+        "goal": "goal",
+        "phase": "implementation",
+        "requirements": [],
+        "constraints": "",
+        "verification": "cargo test",
+        "scope": "scope",
+        "references": []
+    })).is_err(), "a specification needs a stable requirement");
+}
+
+#[test]
 fn implementation_constraints_must_retire_global_planning_restrictions() {
     let f = Fixture::new();
     let mut specification = spec(Phase::Implementation);

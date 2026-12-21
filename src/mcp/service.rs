@@ -783,7 +783,7 @@ fn params_schema(tool: &str) -> Value {
             object_schema(json!({"task_id":task_id}), &["task_id"])
         }
         "tesselate.v1.runs.create" => object_schema(
-            json!({"project_id":project_id,"goal":string_schema()}),
+            json!({"project_id":project_id,"goal":string_schema(),"intake":{"type":"object"}}),
             &["project_id", "goal"],
         ),
         "tesselate.v1.runs.create_comparison" => {
@@ -802,7 +802,7 @@ fn params_schema(tool: &str) -> Value {
                 ],
             );
             object_schema(
-                json!({"project_id":project_id,"goal":string_schema(),"workflow":workflow}),
+                json!({"project_id":project_id,"goal":string_schema(),"workflow":workflow,"intake":{"type":"object"}}),
                 &["project_id", "goal", "workflow"],
             )
         }

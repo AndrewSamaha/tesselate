@@ -194,6 +194,7 @@ fn run_request_and_snapshot_contract_include_goal_and_limits() {
         project_id: ProjectId::new(),
         goal: "ship feature".into(),
         policy: None,
+        intake: None,
     };
     let value = serde_json::to_value(request).unwrap();
     assert_eq!(value["goal"], "ship feature");

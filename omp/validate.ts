@@ -27,6 +27,8 @@ export const validationSteps = [
   ["bun", "omp/tests/reservation-release.test.ts"],
   ["bun", "omp/tests/review-retry-safety.test.ts"],
   ["bun", "omp/tests/resume-checkpoints.test.ts"],
+  ["bun", "omp/tests/intake-validation.test.ts"],
+  ["bun", "omp/tests/intake-recovery.test.ts"],
   ["bun", "omp/run-tests.ts"],
   ["node", "omp/commands.test.ts"],
   ["node", "omp/tests/run-state.test.ts"],

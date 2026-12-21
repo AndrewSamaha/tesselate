@@ -18,6 +18,76 @@ function requireHarness(config: Config, handoff: { harness?: Harness }): void {
 type UXMode = "design" | "checklist" | "none";
 export type Spec = { goal: string; acceptance_criteria: string; constraints: string; validation_command: string; base_branch: string; ux?: UXMode;
   accept_provisioning?: boolean; publish_branch?: string; independent_work?:boolean; predecessor_run_id?:string; supervision?: { enabled: true; phase?: "planning" | "implementation"; max_checkpoint_seconds?: number; max_review_seconds?: number; max_worker_seconds?: number; review_soft_seconds?:number; retrieval_limits?:{max_count:number;max_bytes:number;max_seconds:number} } };
+type IntakeSpecification = {
+  goal: string;
+  phase: "planning" | "implementation";
+  requirements: Array<{ id: string; acceptance: string }>;
+  constraints: string;
+  verification: string;
+  scope: string;
+  references: string[];
+  supervision: null;
+};
+// The coordinator owns these limits. Mirroring them here fails a user-visible
+// error before any durable intent or run exists, while the coordinator still
+// validates the exact submitted specification at run creation and initialize.
+const INTAKE_GOAL_BYTES = 4000;
+const INTAKE_ACCEPTANCE_BYTES = 8000;
+const INTAKE_VERIFICATION_BYTES = 4000;
+const INTAKE_SPEC_BYTES = 16 * 1024;
+const INTAKE_SCOPE = "Only the approved workflow graph; no policy, behavior, or verification changes without a recorded human decision.";
+const PLANNING_ONLY_RESTRICTIONS = ["read-only planning", "planning only", "no code changes", "do not edit or commit", "do not modify any files"];
+export class IntakeRejected extends Error {
+  readonly run_id?: string;
+  readonly no_run?: boolean;
+  constructor(message: string, facts: { runId?: string; noRun?: boolean } = {}) {
+    super(message);
+    this.name = "IntakeRejected";
+    this.run_id = facts.runId;
+    this.no_run = facts.noRun;
+  }
+}
+function boundedIntake(text: string, maximum: number, name: string): void {
+  const bytes = Buffer.byteLength(text, "utf8");
+  if (!text.trim() || bytes > maximum || text.includes("\0")) {
+    throw new IntakeRejected(`Invalid ${name}: it must be nonempty, NUL-free, and at most ${maximum} UTF-8 bytes; received ${bytes} bytes.`);
+  }
+}
+export function intakeSpecification(spec: Spec, repository_id: string, base: string): IntakeSpecification {
+  return {
+    goal: spec.goal,
+    phase: spec.supervision?.phase ?? "implementation",
+    requirements: [{ id: "acceptance", acceptance: spec.acceptance_criteria }],
+    constraints: spec.constraints,
+    verification: spec.validation_command,
+    scope: INTAKE_SCOPE,
+    references: [`git:${repository_id}:${base}`],
+    supervision: null,
+  };
+}
+export function validateIntakeFields(spec: Spec): void {
+  boundedIntake(spec.goal, INTAKE_GOAL_BYTES, "goal");
+  const phase = spec.supervision?.phase ?? "implementation";
+  const constraints = spec.constraints.toLowerCase();
+  const restriction = phase === "implementation"
+    ? PLANNING_ONLY_RESTRICTIONS.find(term => constraints.includes(term)) : undefined;
+  if (restriction) {
+    throw new IntakeRejected(`The implementation constraints retain the planning-only restriction "${restriction}". Remove it or start in planning phase.`);
+  }
+  boundedIntake(spec.validation_command, INTAKE_VERIFICATION_BYTES, "verification command");
+  boundedIntake(spec.acceptance_criteria, INTAKE_ACCEPTANCE_BYTES, "acceptance criteria");
+}
+export function validateIntake(spec: Spec, repository_id: string, base: string): void {
+  validateIntakeFields(spec);
+  const bytes = Buffer.byteLength(JSON.stringify(intakeSpecification(spec, repository_id, base)), "utf8");
+  if (bytes > INTAKE_SPEC_BYTES) {
+    throw new IntakeRejected(`The specification is ${bytes} UTF-8 bytes; the coordinator limit is ${INTAKE_SPEC_BYTES}. Shorten the goal, acceptance criteria, constraints, or verification command.`);
+  }
+}
+function isIntakeRejection(error: unknown): boolean {
+  if (error instanceof IntakeRejected) return true;
+  return /\binvalid request:\s*(?:invalid or oversized|specification|implementation specification|duplicate requirement|specification requires)/i.test(cleanError(error));
+}
 type Workflow = { candidates: 1 | 2; reviewers_per_candidate: number; comparison_reviewers?: 1; winner_approval?: "human" };
 type AttemptResult = { outcome: "interrupted" | "timed_out" | "unknown" | "succeeded" | "invalid_output" | "exit_failure" | "launch_failure" | "no_final_result"; exit_code?: number; failure_code?: "usage_limit_reached" };
 type AttemptSettlement = { id: string; label: string; outcome: string; receipt?: string | null };
@@ -105,7 +175,7 @@ export type RunRecord = TaskLane & ValidationState & {
   deadline_extensions?: Array<{grant_id:string;hours:number;reason:string;at:string}>;
   grants?: Array<{id:string;human_source:string;scope:unknown;expires_at:string;one_shot:boolean;consumed_at?:string|null;revoked_at?:string|null}>;
 };
-type RunIntent = { version: 1; harness?: Harness; repository: string; project_id: string; repository_id: string; spec: Spec; base: string; key: string; supervisor_credential_file: string; run_id?: string; worker_model?: string; workflow?: Workflow; graph?: WorkflowSelection };
+type RunIntent = { version: 1; intake?: 1; harness?: Harness; repository: string; project_id: string; repository_id: string; spec: Spec; base: string; key: string; supervisor_credential_file: string; run_id?: string; worker_model?: string; workflow?: Workflow; graph?: WorkflowSelection };
 type Approval = { actor: string; at: string; tuple: string };
 type PublishState = { status: "unrequested" | "needs-approval" | "pushed" | "failed"; branch?: string; sha?: string; draft?: boolean;
   title?: string; body?: string; url?: string; error?: string; at?: string };
@@ -203,13 +273,41 @@ function readIntent(config: Config, repository: string): RunIntent | undefined {
 function saveIntent(config: Config, intent: RunIntent, create = false): void {
   const path = intentPath(config, intent.repository);
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  if (create) {
-    writeFileSync(path, JSON.stringify(intent), { mode: 0o600, flag: "wx" });
-    return;
+  try {
+    if (create) {
+      writeFileSync(path, JSON.stringify(intent), { mode: 0o600, flag: "wx" });
+      return;
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+      throw new Error("Another Tesselate start is already setting up this repository. Wait for it to finish, then retry; no second run was created.");
+    }
+    throw error;
   }
   const pending = `${path}.${randomUUID()}.tmp`;
   writeFileSync(pending, JSON.stringify(intent), { mode: 0o600, flag: "wx" });
   renameSync(pending, path);
+}
+// A rejected setup request is retained byte-for-byte for audit. The active
+// intent path is the only record a start consults, so clearing it cannot leave
+// a stale handoff that blocks the corrected request.
+function archiveIntent(config: Config, intent: RunIntent, reason: string, detail?: string): string {
+  const directory = join(config.state_dir, "omp-runs", "intents", "rejected");
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const digest = createHash("sha256").update(JSON.stringify(intent)).digest("hex").slice(0, 16);
+  const path = join(directory, `${Date.now()}-${digest}-${randomUUID().slice(0, 8)}.json`);
+  writeFileSync(path, JSON.stringify({ archived_at: new Date().toISOString(), reason,
+    ...(detail ? { detail } : {}), intent }, null, 2), { mode: 0o600, flag: "wx" });
+  return path;
+}
+function retireIntent(config: Config, intent: RunIntent, reason: string, detail?: string): string {
+  const archived = archiveIntent(config, intent, reason, detail);
+  try { unlinkSync(intentPath(config, intent.repository)); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  return archived;
+}
+function intentGoal(spec: Spec): string {
+  return `${spec.goal}\nAcceptance: ${spec.acceptance_criteria}\nConstraints: ${spec.constraints}`;
 }
 function credentialPath(config: Config, issued: CredentialState): string {
   if (!/^[0-9a-f-]{36}$/i.test(issued.session_id) || !issued.actor_id) throw new Error("Invalid role credential response.");
@@ -954,16 +1052,16 @@ function supervisionCommand(config: Config, record: RunRecord, command: unknown,
   supervisionTails.set(record.run_id, pending.catch(() => undefined));
   return pending;
 }
-async function initializeSupervision(config: Config, record: RunRecord): Promise<void> {
+async function initializeSupervision(config: Config, record: RunRecord, source = "approved-feature-start-request"): Promise<void> {
   let state = await supervisionSnapshot(config, record);
   if (!state) {
-    state = await supervisionCommand(config, record, { kind: "initialize", source: `approved-feature-start-request:${createHash("sha256").update(JSON.stringify({spec:record.spec,graph:record.graph?.graph,base:record.base,run_id:record.run_id,limits:record.limits})).digest("hex")}`, specification: {
-      goal: record.spec.goal, phase: record.spec.supervision?.phase ?? "implementation",
-      requirements: [{ id: "acceptance", acceptance: record.spec.acceptance_criteria }],
-      constraints: record.spec.constraints, verification: record.spec.validation_command,
-      scope: "Only the approved workflow graph; no policy, behavior, or verification changes without a recorded human decision.",
-      references: [`git:${record.repository_id}:${record.base}`],
-    } }, "initialize");
+    try {
+      state = await supervisionCommand(config, record, { kind: "initialize", source: `${source}:${createHash("sha256").update(JSON.stringify({spec:record.spec,graph:record.graph?.graph,base:record.base,run_id:record.run_id,limits:record.limits})).digest("hex")}`,
+        specification: intakeSpecification(record.spec, record.repository_id, record.base) }, "initialize");
+    } catch (error) {
+      if (isIntakeRejection(error)) throw new IntakeRejected(cleanError(error), { runId: record.run_id });
+      throw error;
+    }
   }
   if (!state.revisions.length) throw new AwaitingInput("Explicit adoption preview is pending; resolve and apply it before resuming legacy work.");
   const currentRevision = state.revisions.at(-1)!;
@@ -3895,7 +3993,53 @@ function ensureRegisteredProject(config: Config, repo: string) {
   return cli<{ project_id: string; repository_id: string; canonical_path: string; min_independent_reviewers: number }>(
     config, config.supervisor_credential_file, args);
 }
-async function createRun(config: Config, repo: string, requested: Spec, workerModel?: string, workflow?: FeatureWorkflow, expectedBase?: string): Promise<RunRecord> {
+type CoordinatorRun = { run: RunSummary; replayed: boolean };
+async function createCoordinatorRun(config: Config, intent: RunIntent, project_id: string, options: { intake?: boolean } = {}): Promise<CoordinatorRun> {
+  const comparative = intent.workflow?.candidates === 2;
+  const request: Record<string, unknown> = comparative
+    ? { project_id, goal: intentGoal(intent.spec), workflow: intent.workflow }
+    : { project_id, goal: intentGoal(intent.spec) };
+  if (options.intake && intent.spec.supervision?.enabled) request.intake = intakeSpecification(intent.spec, intent.repository_id, intent.base);
+  try {
+    const result = await call<{ value: RunSummary; replayed?: boolean }>(config, config.supervisor_credential_file,
+      comparative ? "runs.create_comparison" : "runs.create", request, intent.key);
+    return { run: value(result), replayed: result.replayed === true };
+  } catch (error) {
+    if (isCreateRejection(error)) throw new IntakeRejected(cleanError(error));
+    throw error;
+  }
+}
+function isIdempotencyConflict(error: unknown): boolean {
+  return /idempotency key reused with a different request/i.test(cleanError(error));
+}
+function isCreateRejection(error: unknown): boolean {
+  // Run creation checks its idempotency record before this validation, so an
+  // invalid request proves no run was created under this key.
+  return error instanceof IntakeRejected || /\binvalid request:/.test(cleanError(error));
+}
+function pendingSetupFailure(error: unknown, intent: RunIntent): Error {
+  if (error instanceof IntakeRejected) return error;
+  return new IntakeRejected(`The saved setup under idempotency key ${intent.key} could not be settled: ${cleanError(error)}. No second run was created. Restart with the corrected specification, or run feature resume to replay the same key${intent.run_id ? ` for run ${intent.run_id}` : ""}.`, { runId: intent.run_id });
+}
+// A rejected specification can leave a run that never recorded a revision,
+// attempt, task, or workspace. Only that pristine shape may adopt a corrected
+// specification in place; spent budgets, lineage, and live work are preserved.
+async function isPristineRun(config: Config, record: RunRecord): Promise<boolean> {
+  if (record.task_id || record.workspace_id || record.workspace_dir || record.coder_credential_file ||
+      record.last_head || record.provisioning || record.validation_execution || record.validation_log ||
+      record.validation_passed || record.validation_attempts ||
+      Object.keys(record.workers ?? {}).length || Object.keys(record.graph?.results ?? {}).length) return false;
+  const lanes = [...Object.values(record.graph?.lanes ?? {}), ...(record.comparison?.lanes ?? [])];
+  if (lanes.some(lane => lane.task_id || lane.workspace_id || lane.coder_credential_file || lane.last_head)) return false;
+  if (record.spec.supervision?.enabled) {
+    const state = await supervisionSnapshot(config, record);
+    if (state?.revisions.length || state?.checkpoints.length || state?.attempts.length) return false;
+  }
+  return record.phase === "planning" || record.phase === "coding";
+}
+// Exported alongside startFeature for the deterministic recovery fixtures.
+export async function createRun(config: Config, repo: string, requested: Spec, workerModel?: string, workflow?: FeatureWorkflow, expectedBase?: string,
+  replacement?: { spec: Spec }): Promise<RunRecord> {
   const ensured = await ensureRegisteredProject(config, repo);
   const { project_id, repository_id } = ensured;
   if (!project_id || !repository_id || ensured.canonical_path !== repo) throw new Error("Project ensure returned a different repository or no registration.");
@@ -3905,27 +4049,104 @@ async function createRun(config: Config, repo: string, requested: Spec, workerMo
   if (!previous && runs.some(r => r.status === "active" && !load(config, r.id))) {
     throw new Error("An existing Tesselate run has no workflow handoff; inspect it before starting another run.");
   }
-  const intent: RunIntent = previous ?? { version: 1, harness: config.harness, repository: repo, project_id, repository_id, spec: requested,
-    base: expectedBase ?? await git(repo, "rev-parse", "--verify", `${requested.base_branch}^{commit}`), key: `omp:new:${randomUUID()}`,
-    supervisor_credential_file: config.supervisor_credential_file, worker_model: workerModel,
-    ...(workflow && "graph" in workflow ? { graph: workflow } : { workflow }) };
-  if (intent.project_id !== project_id || intent.repository_id !== repository_id) throw new Error("Pending run intent references another project; inspect before continuing.");
+  let intent: RunIntent;
+  let settled: RunSummary | undefined;
+  let correctedIntake = false;
+  if (replacement) {
+    if (!previous) throw new Error("The pending setup being corrected no longer exists; start normally so a new idempotency identity is recorded.");
+    if (previous.project_id !== project_id || previous.repository_id !== repository_id) throw new Error("Pending run intent references another project; inspect before continuing.");
+    // A corrected start keeps the pending run's mode and pinned terms. The
+    // person corrects the specification, not the lineage or budget.
+    const inheritedSupervision = previous.spec.supervision?.enabled
+      ? { ...previous.spec.supervision, ...(replacement.spec.supervision ?? {}), enabled: true as const }
+      : replacement.spec.supervision;
+    const correctedSpec: Spec = { ...replacement.spec,
+      ...(inheritedSupervision ? { supervision: inheritedSupervision } : {}),
+      base_branch: previous.spec.base_branch || replacement.spec.base_branch };
+    // The corrected specification is the authority; validate it before any write.
+    if (correctedSpec.supervision?.enabled) validateIntake(correctedSpec, previous.repository_id, previous.base);
+    const corrected: RunIntent = { ...previous, intake: 1, workflow: previous.workflow,
+      graph: previous.graph, spec: correctedSpec,
+      ...(workerModel ? { worker_model: workerModel } : {}) };
+    if (previous.run_id) {
+      const existing = runs.find(r => r.id === previous.run_id);
+      if (!existing) throw new Error(`Pending run ${previous.run_id} is missing from Tesselate; preserve its state and inspect before starting another run.`);
+      const current = load(config, previous.run_id);
+      if (current && canonical(current.spec) !== canonical(corrected.spec) && !await isPristineRun(config, current)) {
+        throw new Error(`Run ${previous.run_id} already recorded work and cannot adopt a different specification automatically. Preserve it; use feature status and an exact amendment or resume instead.`);
+      }
+      archiveIntent(config, previous, "replaced-rejected-intake",
+        `The coordinator rejected this setup and the run has no recorded work: ${previous.spec.goal.slice(0, 200)}`);
+      saveIntent(config, corrected);
+      intent = corrected;
+      settled = existing;
+    } else {
+      // Keep the old intent active until the corrected request settles the
+      // same key. A crash leaves a recoverable request, never two run identities.
+      const archived = archiveIntent(config, previous, "replaced-before-run-creation",
+        "A corrected start replaced a setup whose coordinator rejection did not confirm a run.");
+      try {
+        settled = (await createCoordinatorRun(config, corrected, project_id, { intake: true })).run;
+      } catch (error) {
+        if (!isIdempotencyConflict(error)) {
+          if (!isIntakeRejection(error)) throw error;
+          retireIntent(config, previous, "coordinator-rejected-intake", cleanError(error));
+          throw new IntakeRejected(`${cleanError(error)} No run was created; the rejected setup was archived at ${archived}. Start again with a corrected specification.`, { noRun: true });
+        }
+        // A run committed under the older request shape. Replay that exact
+        // request so the same key still settles to one run, never a second.
+        try {
+          settled = (await createCoordinatorRun(config, previous, project_id,
+            { intake: previous.intake === 1 })).run;
+        } catch (fallback) { throw pendingSetupFailure(fallback, previous); }
+      }
+      corrected.run_id = settled.id;
+      saveIntent(config, corrected);
+      intent = corrected;
+    }
+    correctedIntake = true;
+  } else {
+    intent = previous ?? { version: 1, intake: 1, harness: config.harness, repository: repo, project_id, repository_id, spec: requested,
+      base: expectedBase ?? await git(repo, "rev-parse", "--verify", `${requested.base_branch}^{commit}`), key: `omp:new:${randomUUID()}`,
+      supervisor_credential_file: config.supervisor_credential_file, worker_model: workerModel,
+      ...(workflow && "graph" in workflow ? { graph: workflow } : { workflow }) };
+    if (intent.project_id !== project_id || intent.repository_id !== repository_id) throw new Error("Pending run intent references another project; inspect before continuing.");
+    if (!previous && intent.spec.supervision?.enabled) {
+      validateIntake(intent.spec, repository_id, intent.base); // No durable intent for a rejected request.
+    }
+  }
   const minimum = ensured.min_independent_reviewers;
   if (intent.graph) checkGraphReviewPolicy(intent.graph.graph, minimum);
   if (workerModel && intent.worker_model !== workerModel) intent.worker_model = workerModel;
-  if (!previous) saveIntent(config, intent, true); // Durable idempotency identity before runs.create.
-  else if (workerModel) saveIntent(config, intent);
+  if (!previous && !replacement) saveIntent(config, intent, true); // Durable idempotency identity before runs.create.
+  else if (workerModel && !replacement) saveIntent(config, intent);
   const spec = intent.spec;
-  const existing = intent.run_id ? runs.find(r => r.id === intent.run_id) : undefined;
-  if (intent.run_id && !existing) throw new Error("Pending run ID is missing from Tesselate; inspect its state before continuing.");
-  if (!intent.run_id && intent.supervisor_credential_file !== config.supervisor_credential_file) {
+  const goal = intentGoal(spec);
+  let run = settled ?? (intent.run_id ? runs.find(r => r.id === intent.run_id) : undefined);
+  if (intent.run_id && !run) throw new Error("Pending run ID is missing from Tesselate; inspect its state before continuing.");
+  if (!run && intent.supervisor_credential_file !== config.supervisor_credential_file) {
     throw new Error("Supervisor session changed before the run ID was recorded; reconcile the pending run manually to avoid duplicate creation.");
   }
-  const goal = `${spec.goal}\nAcceptance: ${spec.acceptance_criteria}\nConstraints: ${spec.constraints}`;
+  if (!run) {
+    try {
+      run = (await createCoordinatorRun(config, intent, project_id, { intake: true })).run;
+    } catch (error) {
+      if (!isIdempotencyConflict(error)) {
+        if (!isIntakeRejection(error)) throw error;
+        // Invalid requests are rejected before any run exists. Retire the
+        // intent so a later corrected start is not poisoned by it.
+        const archived = retireIntent(config, intent, "coordinator-rejected-intake", cleanError(error));
+        throw new IntakeRejected(`${cleanError(error)} No run was created; the rejected setup was archived at ${archived}. Start again with a corrected specification.`, { noRun: true });
+      }
+      // A prior run was created by a client that did not send intake. Replay
+      // the exact saved request shape under the same key.
+      try {
+        run = (await createCoordinatorRun(config, intent, project_id,
+          { intake: intent.intake === 1 })).run;
+      } catch (fallback) { throw pendingSetupFailure(fallback, intent); }
+    }
+  }
   const comparative = intent.workflow?.candidates === 2;
-  const run = existing ?? value(await call<{ value: RunSummary }>(config, config.supervisor_credential_file,
-    comparative ? "runs.create_comparison" : "runs.create",
-    comparative ? { project_id, goal, workflow: intent.workflow } : { project_id, goal }, intent.key));
   if (comparative !== Boolean(run.comparison) || (run.comparison && (run.comparison.candidates.length !== 2 || !run.limits))) {
     throw new Error("Coordinator run disagrees with the saved workflow.");
   }
@@ -3934,7 +4155,8 @@ async function createRun(config: Config, repo: string, requested: Spec, workerMo
   saveIntent(config, intent);
   const branch = `tesselate/${run.id}`;
   const integration_dir = join(config.state_dir, "omp-runs", run.id, "integration");
-  const record: RunRecord = load(config, run.id) ?? { ...emptyLane(), version: 1, project_id, repository_id, repository: repo,
+  const existingRecord = load(config, run.id);
+  const record: RunRecord = existingRecord ?? { ...emptyLane(), version: 1, project_id, repository_id, repository: repo,
     run_id: run.id, base: intent.base, base_branch: spec.base_branch, branch, integration_dir,
     created_at: new Date().toISOString(),
     spec, harness: intent.harness, worker_model: intent.worker_model, workflow: intent.workflow, workers: {},
@@ -3950,8 +4172,22 @@ async function createRun(config: Config, repo: string, requested: Spec, workerMo
   requireHarness(config, record);
   if (record.repository !== repo || record.base !== intent.base || record.branch !== branch) throw new Error("Run handoff disagrees with its durable intent.");
   if (workerModel) record.worker_model = workerModel;
+  if (replacement && existingRecord && canonical(existingRecord.spec) !== canonical(intent.spec)) {
+    // A corrected intent may be written before its record is updated. Only a
+    // pristine run (no work, revisions, attempts, or budgets spent) may adopt it.
+    if (!await isPristineRun(config, existingRecord)) {
+      throw new Error(`Run ${run.id} already recorded work and cannot adopt the saved corrected specification automatically. Preserve it and resume or amend it explicitly.`);
+    }
+    record.spec = intent.spec;
+  }
   save(record, config);
-  if (record.spec.supervision?.enabled) await initializeSupervision(config, record);
+  try {
+    if (record.spec.supervision?.enabled) await initializeSupervision(config, record,
+      correctedIntake ? "corrected-feature-start-request-replacing-rejected-intake" : "approved-feature-start-request");
+  } catch (error) {
+    if (!(error instanceof IntakeRejected)) throw error;
+    throw new IntakeRejected(`${cleanError(error)} Run ${record.run_id} was created for this setup but recorded no task, attempt, workspace, or supervision revision. Its idempotency key, lineage, and budget are preserved. Restart the same feature with a corrected specification to reinitialize that run in place; no file handling is needed.`, { runId: record.run_id });
+  }
   const lanes = record.comparison?.lanes ?? [record];
   if (lanes.every(lane => lane.workspace_id)) {
     unlinkSync(intentPath(config, repo));
@@ -4977,19 +5213,38 @@ export function workflowRecord(config: Config, repo: string, id: string): RunRec
 // Exported for a deterministic, no-model smoke fixture. Production uses the same path.
 export async function startFeature(config: Config, cwd: string, spec: Spec, ui: UIOps, workerModel?: string, workflow?: FeatureWorkflow): Promise<RunRecord> {
   const repo = await repoFor(cwd, config);
-  const pendingIntent = readIntent(config, repo);
-  if (pendingIntent) {
-    if (config.harness === "freehand") throw new Error("An interrupted setup exists; use feature resume.");
-    requireHarness(config, pendingIntent);
-    return resumeRecord(config, await createRun(config, repo, pendingIntent.spec, workerModel), ui, workerModel);
-  }
-  if (spec.supervision?.enabled) {
-    for (const [name, seconds] of Object.entries(spec.supervision)) if (name.startsWith("max_") && (!Number.isInteger(seconds) || Number(seconds) < 1 || Number(seconds) > 7200)) throw new Error(`Invalid finite ${name} budget.`);
-  }
-  if (spec.supervision?.enabled && (!workflow || !("graph" in workflow))) throw new Error("Reasoning supervision currently requires an explicit workflow graph.");
   if (!spec.goal.trim() || !spec.acceptance_criteria.trim()) throw new Error("Goal and acceptance criteria are required.");
   if (!spec.validation_command.trim()) throw new Error("Choose an explicit validation command before starting.");
+  if (spec.supervision?.enabled) {
+    for (const [name, seconds] of Object.entries(spec.supervision)) if (name.startsWith("max_") && (!Number.isInteger(seconds) || Number(seconds) < 1 || Number(seconds) > 7200)) throw new Error(`Invalid finite ${name} budget.`);
+    validateIntakeFields(spec);
+  }
+  if (spec.supervision?.enabled && (!workflow || !("graph" in workflow))) throw new Error("Reasoning supervision currently requires an explicit workflow graph.");
   checkValidationCommand(spec.validation_command);
+  const pendingIntent = readIntent(config, repo);
+  if (pendingIntent) {
+    requireHarness(config, pendingIntent);
+    let rejection: unknown;
+    try {
+      return resumeRecord(config, await createRun(config, repo, pendingIntent.spec, workerModel), ui, workerModel);
+    } catch (error) {
+      if (!isIntakeRejection(error) && !isIdempotencyConflict(error)) throw error;
+      rejection = error;
+    }
+    if (canonical(pendingIntent.spec) === canonical(spec)) throw pendingSetupFailure(rejection, pendingIntent);
+    if (readIntent(config, repo)) {
+      // The run identity, base, and key of the pending setup are preserved.
+      // Only the rejected specification is replaced, and only when that
+      // pristine state is proven by the coordinator and the local record.
+      const corrected = await createRun(config, repo, spec, workerModel, workflow, undefined, { spec });
+      ui.onRun?.(corrected.run_id);
+      const provisioned = await approveProvisioning(config, repo, ui, spec.accept_provisioning === true);
+      await provisionRun(config, corrected, ui, provisioned);
+      return supervise(config, corrected, ui);
+    }
+    // A deterministic rejection with no linked run retired the stale intent;
+    // continue as the corrected start that the person actually submitted.
+  }
   if(spec.supervision?.enabled) {
     if(spec.predecessor_run_id) throw new Error("A plan-derived continuation must resume/adopt its existing run and pinned budget; a fresh run cannot replace that lineage.");
     const previous=await runsForRepo(config,repo);

@@ -348,6 +348,7 @@ impl TaskEngine {
             &request.goal,
             None,
             request.policy,
+            request.intake.as_ref(),
             key,
         )
     }
@@ -365,6 +366,7 @@ impl TaskEngine {
             request.project_id,
             &request.goal,
             Some(request.workflow.clone()),
+            request.intake.as_ref(),
             key,
         )
     }
@@ -377,9 +379,10 @@ impl TaskEngine {
         project_id: ProjectId,
         goal: &str,
         workflow: Option<ComparisonWorkflow>,
+        intake: Option<&serde_json::Value>,
         key: IdempotencyKey,
     ) -> CoreResult<Mutation<Run>> {
-        self.create_run_with_policy(ctx, operation, request, project_id, goal, workflow, None, key)
+        self.create_run_with_policy(ctx, operation, request, project_id, goal, workflow, None, intake, key)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -392,6 +395,7 @@ impl TaskEngine {
         goal: &str,
         workflow: Option<ComparisonWorkflow>,
         policy: Option<RunPolicy>,
+        intake: Option<&serde_json::Value>,
         key: IdempotencyKey,
     ) -> CoreResult<Mutation<Run>> {
         if let Some(prior) = self.prior_run(ctx, operation, &key, request)? {
@@ -400,6 +404,12 @@ impl TaskEngine {
         require_role(ctx, Role::Supervisor)?;
         if goal.trim().is_empty() {
             return Err(CoreError::Invalid("run goal is required".into()));
+        }
+        // The intake is the exact specification the caller will initialize. A
+        // deterministic rejection here happens before any run, attempt, or task
+        // exists, so a corrected request with the same key is not blocked.
+        if let Some(intake) = intake {
+            super::supervision::validate_intake(intake)?;
         }
         self.db
             .load::<Project>(EntityKind::Project, &project_id.0.to_string())

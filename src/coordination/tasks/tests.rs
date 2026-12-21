@@ -1,7 +1,7 @@
 use super::*;
 use crate::core::{Actor, EventScope, SessionId};
 use serde_json::Value;
-use crate::coordination::supervision::{Amendment, AttemptBudgetGrant, Phase, SpecRevision, Specification, SupervisionState};
+use crate::coordination::supervision::{Amendment, AttemptBudgetGrant, Phase, Requirement, SpecRevision, Specification, SupervisionState};
 use std::{fs, path::PathBuf};
 
 struct TempDb(PathBuf);
@@ -283,6 +283,74 @@ fn transition_graph_rejects_skipping_submission_and_terminal_reopens() {
 }
 
 #[test]
+fn rejected_intake_creates_no_run_and_a_corrected_start_reuses_the_key() {
+    let temp = TempDb::new();
+    let db = Database::open(&temp.0).unwrap();
+    let ctx = context(Role::Supervisor);
+    let project = seed_project(&db, &ctx);
+    let engine = engine(db.clone());
+    let specification = |goal: &str| Specification {
+        goal: goal.into(),
+        phase: Phase::Implementation,
+        requirements: vec![Requirement { id: "acceptance".into(), acceptance: "works".into() }],
+        constraints: String::new(),
+        verification: "cargo test".into(),
+        scope: "Only the approved workflow graph".into(),
+        references: vec!["git:fixture:base".into()],
+        supervision: None,
+    };
+    let key = IdempotencyKey("intake-retry".into());
+    let rejected = engine.create_run(
+        &ctx,
+        CreateRun {
+            project_id: project,
+            goal: "invalid goal".into(),
+            policy: None,
+            intake: Some(serde_json::to_value(specification(&"x".repeat(4001))).unwrap()),
+        },
+        key.clone(),
+    );
+    assert!(matches!(rejected, Err(CoreError::Invalid(_))), "{rejected:?}");
+    let runs: Page<Run> = db
+        .list_entities(EntityKind::Run, &EntityScope::default(), PageRequest { limit: 10, after: None })
+        .unwrap();
+    assert!(runs.items.is_empty(), "a rejected intake creates no run or idempotency record");
+
+    let corrected = engine
+        .create_run(
+            &ctx,
+            CreateRun {
+                project_id: project,
+                goal: "corrected goal".into(),
+                policy: None,
+                intake: Some(serde_json::to_value(specification("a corrected goal")).unwrap()),
+            },
+            key.clone(),
+        )
+        .unwrap();
+    assert_eq!(corrected.value.goal, "corrected goal");
+    assert!(!corrected.replayed);
+    let replay = engine
+        .create_run(
+            &ctx,
+            CreateRun {
+                project_id: project,
+                goal: "corrected goal".into(),
+                policy: None,
+                intake: Some(serde_json::to_value(specification("a corrected goal")).unwrap()),
+            },
+            key,
+        )
+        .unwrap();
+    assert!(replay.replayed);
+    assert_eq!(replay.value.id, corrected.value.id);
+    let runs: Page<Run> = db
+        .list_entities(EntityKind::Run, &EntityScope::default(), PageRequest { limit: 10, after: None })
+        .unwrap();
+    assert_eq!(runs.items.len(), 1);
+}
+
+#[test]
 fn create_run_replays_and_dependency_unblocks_atomically() {
     let temp = TempDb::new();
     let db = Database::open(&temp.0).unwrap();
@@ -293,6 +361,7 @@ fn create_run_replays_and_dependency_unblocks_atomically() {
         project_id: project,
         goal: "ship feature".into(),
         policy: None,
+        intake: None,
     };
     let run_key = IdempotencyKey("create-run".into());
     let first = engine
@@ -475,6 +544,7 @@ fn concurrency_and_retry_limits_are_enforced() {
             &supervisor,
             CreateRun {
                 policy: None,
+                intake: None,
                 project_id: project,
                 goal: "work".into(),
             },
@@ -593,6 +663,7 @@ fn renewal_between_expiry_read_and_reassignment_commit_is_fenced() {
             &supervisor,
             CreateRun {
                 policy: None,
+                intake: None,
                 project_id: project,
                 goal: "lease race".into(),
             },
@@ -713,6 +784,7 @@ fn available_work_allows_supervisors_and_persists_expired_run_stop() {
             &supervisor,
             CreateRun {
                 policy: None,
+                intake: None,
                 project_id: project,
                 goal: "expires".into(),
             },
@@ -829,6 +901,7 @@ fn human_gate_receives_specific_run_completion_context() {
             &supervisor,
             CreateRun {
                 policy: None,
+                intake: None,
                 project_id: project,
                 goal: "complete".into(),
             },
@@ -867,6 +940,7 @@ fn coder_cannot_create_run() {
             &ctx,
             CreateRun {
                 policy: None,
+                intake: None,
                 project_id: project,
                 goal: "x".into()
             },
@@ -892,6 +966,7 @@ fn comparison_selects_only_a_review_complete_tip_and_preserves_both_submissions(
             comparison_reviewers: 1,
             winner_approval: WinnerApproval::Human,
         },
+        intake: None,
     };
     let created = engine
         .create_comparison_run(&supervisor, request.clone(), key("create"))
@@ -1079,6 +1154,7 @@ fn failed_candidate(
                     comparison_reviewers: 1,
                     winner_approval: WinnerApproval::Human,
                 },
+                intake: None,
             },
             IdempotencyKey("create".into()),
         )
@@ -1301,6 +1377,7 @@ fn driver_attachment_history_fences_stale_sessions_and_survives_reopen() {
             &supervisor,
             CreateRun {
                 policy: None,
+                intake: None,
                 project_id: project,
                 goal: "driver run".into(),
             },
@@ -1449,7 +1526,7 @@ fn only_the_attached_session_or_a_supervisor_can_detach_a_driver() {
         std::sync::Arc::new(Stale(stale.clone())),
     );
     let run = engine
-        .create_run(&supervisor, CreateRun { project_id: project, goal: "recover".into(), policy: None },
+        .create_run(&supervisor, CreateRun { project_id: project, goal: "recover".into(), policy: None, intake: None },
             IdempotencyKey("run".into()))
         .unwrap()
         .value;
@@ -1498,7 +1575,7 @@ fn driver_choice_requires_attachment_and_records_the_selection() {
     let project = seed_project(&db, &supervisor);
     let engine = engine(db.clone());
     let run = engine
-        .create_run(&supervisor, CreateRun { project_id: project, goal: "choose".into(), policy: None },
+        .create_run(&supervisor, CreateRun { project_id: project, goal: "choose".into(), policy: None, intake: None },
             IdempotencyKey("run".into()))
         .unwrap()
         .value;
@@ -1529,7 +1606,7 @@ fn select_candidate_requires_an_attached_driver() {
     let project = seed_project(&db, &supervisor);
     let engine = engine(db.clone());
     let run = engine
-        .create_run(&supervisor, CreateRun { project_id: project, goal: "compare".into(), policy: None },
+        .create_run(&supervisor, CreateRun { project_id: project, goal: "compare".into(), policy: None, intake: None },
             IdempotencyKey("run".into()))
         .unwrap()
         .value;
