@@ -76,6 +76,18 @@ response recovery and a refusal that must stay blocked. Use a recent Node with
 type stripping and see the [simulation spec](docs/simulation-and-benchmarking-spec.md)
 for single-case commands and coverage limits. No model or installed bridge is needed.
 
+The `simulation-recovery` GitHub Actions pull-request check runs those fixtures,
+validates the JSON Lines reports and expected case coverage, and exercises
+same-target paired parity with negative controls. Reproduce the full gate
+locally with:
+
+```sh
+node scripts/ci-recovery.mjs run --selection quick --artifacts .ci-recovery
+```
+
+See [the CI check guide](docs/ci-recovery-check.md) for triggers, the extended
+selection, retained evidence and branch-protection setup.
+
 ## Quick start
 
 Bootstrap the first supervisor credential. Tesselate writes it to a private credential file and returns the credential once in the JSON response. Keep that response private.

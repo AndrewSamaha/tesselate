@@ -95,6 +95,7 @@ export type RunRecord = TaskLane & ValidationState & {
   nudge_error?: string;
   supervisor_contexts?: Record<string, SupervisorCarryForward>;
   supervision_revision?: number;
+  controller_revision?: number;
   supervisor_waiting?: { checkpoint_id: string; spec_revision: number; evidence_version: string; question: unknown };
   review_seconds_override?: number;
   review_soft_override?: number;
@@ -149,6 +150,10 @@ function cleanError(error: unknown): string {
   return text.replace(/\b(credential|token|secret)=[^\s]+/gi, "$1=[redacted]").slice(0, 1200);
 }
 function save(record: RunRecord, config: Config): void {
+  // Projections are keyed by content. A restore after a crash can reproduce an
+  // earlier record exactly, so a monotonic revision keeps that projection from
+  // being replayed as a no-op over the intervening failure record.
+  record.controller_revision = (record.controller_revision ?? 0) + 1;
   if(record.spec.supervision?.enabled && record.supervision_revision) {
     execFileSync(config.binary,["--state-dir",config.state_dir,"--credential-file",config.supervisor_credential_file,"call","tesselate.v1.supervision.command","--params",JSON.stringify({run_id:record.run_id,expected_version:0,command:{kind:"record_projection",record}}),"--idempotency-key",`projection:${createHash("sha256").update(JSON.stringify(record)).digest("hex")}`],{encoding:"utf8",maxBuffer:16*1024*1024});
   }
@@ -165,7 +170,10 @@ function load(config: Config, id: string): RunRecord | undefined {
   if(existsSync(join(config.state_dir,"coordinator.sqlite3"))) {
     const raw=execFileSync(config.binary,["--state-dir",config.state_dir,"--credential-file",config.supervisor_credential_file,"call","tesselate.v1.supervision.snapshot","--params",JSON.stringify({run_id:id})],{encoding:"utf8",maxBuffer:16*1024*1024});
     const authoritative=JSON.parse(raw) as (SupervisionSnapshot & {controller_record?:RunRecord})|null;
-    if(authoritative?.controller_record) derived=authoritative.controller_record;
+    if(authoritative?.controller_record
+      && (authoritative.controller_record.controller_revision ?? 0) >= (derived?.controller_revision ?? 0)) {
+      derived=authoritative.controller_record;
+    }
     if (derived && authoritative?.revisions.length) for (const attempt of authoritative.attempts ?? []) {
       if (["reserved","running","unknown"].includes(attempt.outcome) && !derived.workers[attempt.label]) {
         if (!attempt.recovery || attempt.recovery.attempt?.id !== attempt.id) throw new Error(`recovery-blocked: reserved attempt ${attempt.id} lacks its immutable launch context`);
@@ -1334,6 +1342,18 @@ async function recoverResumeCheckpoints(config: Config, record: RunRecord, reaso
   }
 }
 
+async function reconcileResumeCheckpointsOrPause(config: Config, record: RunRecord, recover?: () => Promise<void>): Promise<void> {
+  try {
+    await recover?.();
+    await reconcileResumeCheckpoints(config, record);
+  } catch (error) {
+    // Record the current outcome, not the failure that preceded this resume.
+    record.error = error instanceof AwaitingInput ? undefined : cleanError(error);
+    save(record, config);
+    throw error;
+  }
+}
+
 async function reconcileResumeCheckpoints(config: Config, record: RunRecord): Promise<void> {
   if (!record.spec.supervision?.enabled) return;
   const state = await supervisionSnapshot(config, record);
@@ -1345,6 +1365,9 @@ async function reconcileResumeCheckpoints(config: Config, record: RunRecord): Pr
   if (plan.waiting) {
     record.supervisor_waiting = {checkpoint_id:plan.waiting.id,spec_revision:plan.waiting.spec_revision,
       evidence_version:plan.waiting.evidence_version,question:plan.waiting.proposal?.decision.question};
+    // An intentional pause is not the previous failure. Without this, status
+    // reports the stale crash error as a stopped run while the checkpoint waits.
+    record.error = undefined;
     save(record, config);
     throw new AwaitingInput(`Checkpoint ${plan.waiting.id} still needs the human's exact answer. Inspect feature status and submit it with feature resolve before resuming.`);
   }
@@ -1762,7 +1785,10 @@ async function reconcileOpenAttempts(config: Config, record: RunRecord): Promise
       const recorded = state.attempts.find(a => a.id === attempt.id);
       if (recorded) settled.push({ id: recorded.id, label: attempt.label, outcome: recorded.outcome, receipt: recorded.receipt });
     }
-    catch (error) { blocked.push(`${attempt.label} (${attempt.role}): ${cleanError(error)}`); }
+    catch (error) {
+      if (error instanceof AwaitingInput) throw error;
+      blocked.push(`${attempt.label} (${attempt.role}): ${cleanError(error)}`);
+    }
   }
   if (blocked.length) throw new Error(`Open attempts need attention before this run can continue:\n${blocked.join("\n")}`);
   return settled;
@@ -4346,26 +4372,35 @@ export async function resumeRecord(config: Config, record: RunRecord, ui: UIOps,
   requireHarness(config, record);
   ui.onRun?.(record.run_id);
   if (record.phase === "done") { writeCompletion(config, record); return record; }
+  const priorError = record.error;
   const validationStates=[record,...Object.values(record.graph?.lanes ?? {}),...(record.comparison?.lanes ?? [])];
-  for (const state of [...validationStates,...Object.values(record.probes ?? {})]) await reconcileValidation(record,config,state);
-  const settled = await reconcileOpenAttempts(config, record);
-  // A reservation that never launched failed without producing work or a claim.
-  // Reconciliation just closed it from evidence, so it is not a reason to ask a
-  // person for a retry decision; the same assignment can start again.
-  const prelaunch = settled.filter(isPrelaunchSettlement);
-  const removed = prelaunch.filter(a => record.workers[a.label]?.attempt?.id === a.id);
-  if (removed.length) {
-    for (const attempt of removed) delete record.workers[attempt.label];
+  let correctionState: SupervisionSnapshot | null = null;
+  let currentReviewLanes: TaskLane[] = [];
+  try {
+    for (const state of [...validationStates,...Object.values(record.probes ?? {})]) await reconcileValidation(record,config,state);
+    const settled = await reconcileOpenAttempts(config, record);
+    // A reservation that never launched failed without producing work or a claim.
+    // Reconciliation just closed it from evidence, so it is not a reason to ask a
+    // person for a retry decision; the same assignment can start again.
+    const prelaunch = settled.filter(isPrelaunchSettlement);
+    const removed = prelaunch.filter(a => record.workers[a.label]?.attempt?.id === a.id);
+    if (removed.length) {
+      for (const attempt of removed) delete record.workers[attempt.label];
+      save(record, config);
+    }
+    correctionState = usesReviewCorrection(record) ? await supervisionSnapshot(config, record) : null;
+    currentReviewLanes = validationStates.filter(lane => lane.phase === "review" && lane.round_id);
+  } catch (error) {
+    record.error = error instanceof AwaitingInput ? undefined : cleanError(error);
     save(record, config);
+    throw error;
   }
   const failedValidation = [record, ...Object.values(record.graph?.lanes ?? {}), ...(record.comparison?.lanes ?? [])]
     .some(state => Boolean(state.validation_log && !state.validation_passed && state.validation_execution?.outcome!=="succeeded"));
   const cancelled = Object.values(record.workers).filter(w => w.attempt?.result?.outcome === "interrupted" && !w.attempt.retry_authorized);
-  const correctionState = usesReviewCorrection(record) ? await supervisionSnapshot(config, record) : null;
-  const currentReviewLanes = validationStates.filter(lane => lane.phase === "review" && lane.round_id);
   const queuedResponseRecovery = currentReviewLanes.some(lane => correctionState?.review_corrections?.some(plan => plan.round_id === lane.round_id));
   if (queuedResponseRecovery && retry) throw new Error("Resume queued response corrections without retry=true; no worker replacement is authorized.");
-  if (failedValidation || cancelled.length || (config.driver_credential_file && record.error && !queuedResponseRecovery)) {
+  if (failedValidation || cancelled.length || (config.driver_credential_file && priorError && !queuedResponseRecovery)) {
     if (!retry) throw new Error("Prior validation failed or was interrupted; explicitly attach a driver and resume with retry=true and a reason.");
     // A deployment that has not issued a driver credential keeps the previous
     // supervisor-authorized retry path; requiring a driver there would strand
@@ -4373,8 +4408,15 @@ export async function resumeRecord(config: Config, record: RunRecord, ui: UIOps,
     if (config.driver_credential_file || record.spec.supervision?.enabled) await driverDecision(config, record, "retry", reason);
     else if (!reason?.trim()) throw new Error("Supply a reason for retrying failed validation.");
   }
-  if (retry) await recoverResumeCheckpoints(config, record, reason, humanSource);
-  await reconcileResumeCheckpoints(config, record);
+  // Past the retry gate, the previous failure is no longer authoritative. A
+  // pause or a new failure records its own outcome instead of leaving status
+  // stuck on the error that preceded this resume.
+  if (record.error) {
+    record.error = undefined;
+    save(record, config);
+  }
+  await reconcileResumeCheckpointsOrPause(config, record,
+    retry ? () => recoverResumeCheckpoints(config, record, reason, humanSource) : undefined);
   for (const worker of cancelled) worker.attempt!.retry_authorized = true;
   const snapshot = record.spec.supervision?.enabled ? await supervisionSnapshot(config, record) : null;
   // Delegated-budget reconciliation is best effort here: a missing or
@@ -4426,8 +4468,8 @@ export async function resumeRecord(config: Config, record: RunRecord, ui: UIOps,
     const malformed = Object.values(record.workers).some(w => w.role === "supervisor" && w.attempt
       && !priorAttempts.has(w.attempt.id) && w.attempt.result?.outcome === "invalid_output");
     if (!retry || !record.spec.supervision?.enabled || !malformed) throw error;
-    await recoverResumeCheckpoints(config, record, `${reason ?? "Operator resume"}; one automatic retry of a terminal malformed supervisor response`, humanSource);
-    await reconcileResumeCheckpoints(config, record);
+    await reconcileResumeCheckpointsOrPause(config, record,
+      () => recoverResumeCheckpoints(config, record, `${reason ?? "Operator resume"}; one automatic retry of a terminal malformed supervisor response`, humanSource));
     record.error = undefined;
     save(record, config);
     return supervise(config, record, ui);
