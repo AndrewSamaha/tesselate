@@ -621,6 +621,22 @@ fn bounded(text: &str, max: usize, name: &str) -> CoreResult<()> {
     }
     Ok(())
 }
+/// Validate the exact specification a client intends to initialize before the
+/// coordinator creates a run. Run creation is idempotent, and a prior committed
+/// run is returned before this check, so a saved intent whose acknowledgement was
+/// lost still settles to the same run.
+pub(crate) fn validate_intake(value: &Value) -> CoreResult<()> {
+    // Count the exact submitted bytes first. Deserializing into the known struct
+    // would otherwise drop an unknown oversized field from the size check.
+    if serde_json::to_vec(value).map_err(serialization)?.len() > MAX_PACKET_BYTES / 2 {
+        return Err(invalid(
+            "specification exceeds 16 KiB; split the workflow without dropping requirements",
+        ));
+    }
+    let spec: Specification = serde_json::from_value(value.clone())
+        .map_err(|error| invalid(format!("specification: {error}")))?;
+    validate_spec(&spec)
+}
 fn validate_spec(spec: &Specification) -> CoreResult<()> {
     if let Some(terms) = &spec.supervision {
         terms.validate()?;

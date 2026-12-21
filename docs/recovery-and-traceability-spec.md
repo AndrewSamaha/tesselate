@@ -101,6 +101,49 @@ Acceptance: a rejected intake leaves no trace that blocks a later start; a crash
 after reservation but before spawn recovers without duplicate execution; a crash
 after spawn with a receipt recovers from the receipt; none requires a database edit.
 
+#### Pending setup intents
+
+A supervised start writes a setup intent before `runs.create` because that intent
+carries the idempotency key, base, and exact specification a crash needs to
+recover. The intent must not become a trap when the coordinator rejects the
+specification.
+
+- A new supervised start validates the same deterministic intake limits before
+  writing the intent: goal, acceptance, verification and total specification byte
+  ceilings, the 1..100 requirement rule, and planning-only contradictions. The
+  coordinator still validates the exact submitted specification at `runs.create`
+  (after its idempotency replay check) and at supervision initialization, so the
+  client mirror cannot weaken the rule.
+- A rejected new start leaves no active intent, no run, and no idempotency
+  record. Correcting the request and starting again is sufficient.
+- A saved intent is settled by its idempotency identity:
+  1. **No run created.** The coordinator's deterministic rejection proves no run
+     exists. The request is archived under
+     `$STATE_DIR/omp-runs/intents/rejected/` with the coordinator's exact error,
+     and the active path is cleared. The message says no run was created.
+  2. **Run linked, no recorded work.** A run created before initialization was
+     rejected has no task, attempt, workspace, or supervision revision. A
+     corrected start archives the rejected request, preserves the run ID,
+     idempotency key, base, lineage, and budget, and initializes the same run
+     with the corrected specification. The new revision source is
+     `corrected-feature-start-request-replacing-rejected-intake:<digest>`.
+  3. **Run linked with recorded work.** The specification is never replaced
+     silently. The message preserves the run and directs the operator to
+     `feature status`, then `resume` or an exact amendment.
+  4. **Ambiguous.** A transport failure or an idempotency conflict that neither
+     the saved nor the corrected request can settle leaves the intent in place.
+     No replacement is attempted, so no second run can be created, and the error
+     names the key and the exact retry.
+
+Retrying a saved request replays the same key, so a lost create acknowledgement
+still resolves to one run. Two concurrent starts race on the intent's exclusive
+create: the loser is told another setup owns the repository. Rejected requests
+are retained for audit; operators never move, delete, or edit intent files,
+SQLite rows, or worker records. Reproduced by `cargo test --lib intake`,
+`bun omp/tests/intake-validation.test.ts`,
+`bun omp/tests/intake-recovery.test.ts`, and
+`python3 freehand/smoke.py target/debug/tesselate`.
+
 ### W2. Bound context at dispatch
 
 Each assignment carries its own context: run, task, candidate, correction, and the
@@ -206,7 +249,7 @@ Each scenario runs end to end against a coordinator with no manual intervention.
 
 | Item | Behaviour now | Checked by |
 | --- | --- | --- |
-| W1 | `reserved → running` on observed launch only; `reconcile_attempt` settles from a terminal receipt, a failed-spawn receipt, or a reservation that never launched; `resume` reconciles every open attempt first and clears a failure a pre-launch reservation caused | six coordinator tests in `supervision/tests.rs`, `omp/tests/open-attempt-recovery.test.ts` |
+| W1 | `reserved → running` on observed launch only; `reconcile_attempt` settles from a terminal receipt, a failed-spawn receipt, or a reservation that never launched; `resume` reconciles every open attempt first and clears a failure a pre-launch reservation caused; a rejected intake is validated before its intent, archived when no run exists, and can correct a pristine linked run in place | six coordinator tests in `supervision/tests.rs`, `omp/tests/open-attempt-recovery.test.ts`, `omp/tests/intake-validation.test.ts`, `omp/tests/intake-recovery.test.ts`, `freehand/smoke.py` |
 | W2 | reviewers cite prior findings by ref number and the controller binds identities; an unlisted ref gets one bounded clarification or stays unverified; a missing regression footer gets one correction turn | `omp/tests/finding-references.test.ts`, `omp/tests/review-retry-safety.test.ts` |
 | W3 | a reshaped graph still passes review policy; a code node without reviewers is reported as not independently reviewed in its result and the completion summary | `omp/tests/plan-edit-authority.test.ts`, `omp/tests/review-exemption.test.ts` |
 | W4 | oversized review bodies are immutable artifacts referenced by ID; the truncation fallback is removed; packets separate failed from never-run checks | `omp/tests/finding-references.test.ts`, `omp/tests/review-size.test.ts` |

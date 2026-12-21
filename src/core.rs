@@ -531,6 +531,12 @@ pub struct CreateRun {
     pub goal: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<RunPolicy>,
+    /// The exact specification the caller intends to initialize. When present,
+    /// the coordinator validates it before creating a run, so a rejected intake
+    /// cannot become an empty run that a later corrected start must repair.
+    /// The value is validated by the supervision module rather than this core type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intake: Option<serde_json::Value>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -538,6 +544,8 @@ pub struct CreateComparisonRun {
     pub project_id: ProjectId,
     pub goal: String,
     pub workflow: ComparisonWorkflow,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intake: Option<serde_json::Value>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

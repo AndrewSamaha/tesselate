@@ -1,10 +1,12 @@
 """Real CLI and Git, with a deterministic Freehand executable in place of model calls."""
+import hashlib
 import json
 import os
 import pathlib
 import subprocess
 import sys
 import tempfile
+import time
 
 BINARY = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else 'target/debug/tesselate').resolve()
 WORKER = '''#!/usr/bin/env python3
@@ -111,12 +113,51 @@ with tempfile.TemporaryDirectory(prefix='tess-fh-smoke-') as temp:
                      node('alpha', 'advisory', model='fixture-special'), node('beta', 'advisory'),
                      node('compare', 'choose', alternatives=['alpha', 'beta'], owner='worker'),
                      node('pick', 'choose', alternatives=['alpha', 'beta'], owner='driver')]})
+
+    # A deterministic local rejection writes no setup intent and creates no run.
+    # Supervised starts are detached, so wait for the bridge's own receipt.
+    launch = cli('feature', 'start', request={**start, 'goal': 'x' * 4001, 'supervision': {'enabled': True}})
+    assert launch['status'] == 'launched', launch
+    receipt_path = pathlib.Path(launch['receipt'])
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        receipt = json.loads(receipt_path.read_text())
+        if receipt['status'] in ('failed', 'returned', 'run-linked', 'waiting'):
+            break
+        time.sleep(0.05)
+    assert receipt['status'] == 'failed', receipt
+    assert 'at most 4000 UTF-8 bytes' in receipt['error'], receipt
+    assert cli('feature', 'status')['runs'] == [], 'a rejected start creates no run'
+
+    # A setup saved by an older client is rejected by the coordinator, not by
+    # the client mirror. The corrected start must retire it and create exactly
+    # one usable run without touching files or the database.
+    bridge = json.loads((state / 'freehand-bridge' / 'config.json').read_text())
+    project = cli('--credential-file', bridge['supervisor_credential_file'], 'project', 'ensure',
+                  '--repo', str(repo), '--workspace-root', bridge['workspace_root'])
+    intent = {
+        'version': 1,  # no intake marker: an older client wrote this request
+        'harness': 'freehand', 'repository': str(repo),
+        'project_id': project['project_id'], 'repository_id': project['repository_id'],
+        'spec': {**start, 'supervision': {'enabled': True}, 'goal': 'x' * 4001,
+                 'validation_command': 'git show HEAD:feature.txt'},
+        'base': base, 'key': 'fixture:rejected-old-client-intent',
+        'supervisor_credential_file': bridge['supervisor_credential_file'],
+        'graph': {'graph': start['graph']},
+    }
+    intents = state / 'omp-runs' / 'intents'
+    intents.mkdir(parents=True, exist_ok=True)
+    intent_path = intents / (hashlib.sha256(str(repo).encode()).hexdigest() + '.json')
+    intent_path.write_text(json.dumps(intent))
     # Start is its own approval: the first call launches without a confirmation
     # prompt. This fixture fails its advisory worker, so it returns an error and
     # leaves a resumable run.
     env['INCOMPLETE_WORKER'] = '1'
     env['OVERSIZED_SUMMARY'] = '1'
     failed = cli('feature', 'start', request=start, rc=2)
+    assert not intent_path.exists(), 'the corrected start clears the stale setup handoff'
+    assert len(list((intents / 'rejected').glob('*.json'))) == 1, 'the rejected request is retained for audit'
+    assert len(cli('feature', 'status')['runs']) == 1, 'one usable run after the rejected setup and correction'
     del env['INCOMPLETE_WORKER']
     del env['OVERSIZED_SUMMARY']
     assert 'successful final response' in failed['error'], failed
