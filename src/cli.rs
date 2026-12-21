@@ -153,6 +153,7 @@ pub enum GraphAction {
     Resume,
     Continue,
     Status,
+    Salvage,
     Templates,
     Publish,
     ApprovePublish,

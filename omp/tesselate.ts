@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, closeSync, constants, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { appendFileSync, closeSync, constants, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import type { Stats } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -89,7 +89,33 @@ function isIntakeRejection(error: unknown): boolean {
   return /\binvalid request:\s*(?:invalid or oversized|specification|implementation specification|duplicate requirement|specification requires)/i.test(cleanError(error));
 }
 type Workflow = { candidates: 1 | 2; reviewers_per_candidate: number; comparison_reviewers?: 1; winner_approval?: "human" };
-type AttemptResult = { outcome: "interrupted" | "timed_out" | "unknown" | "succeeded" | "invalid_output" | "exit_failure" | "launch_failure" | "no_final_result"; exit_code?: number; failure_code?: "usage_limit_reached" };
+// A reviewer may publish one bounded, explicit checkpoint before the hard cutoff.
+// It is incomplete evidence only: never a vote, finding, resolution or pass.
+export type IncompleteReview = {
+  version: 1; status: "incomplete" | "none_provided" | "invalid";
+  attempt_id: string; label: string; task_id?: string; round_id?: string; reviewer?: string;
+  observations: string[]; unverified: string[]; summary?: string;
+  bytes: number; hash?: string; reason?: string; captured_at: string;
+};
+export type SalvagedFile = { path: string; change: "added" | "modified" | "deleted"; bytes: number; mode?: string; blob?: string; sha256?: string };
+export type SalvageOmission = { path?: string; reason: "private" | "unsafe" | "oversized" | "total_cap"; bytes?: number; redacted?: boolean };
+export type SalvagedWork = {
+  version: 1; status: "preserved"; run_id: string; task_id: string; label: string; attempt_id: string;
+  base_commit: string; observed_head: string; observed_branch?: string;
+  ref: string; commit: string; captured_at: string; clean: boolean; complete: boolean;
+  status_digest?: string;
+  bytes: number; files: SalvagedFile[]; omitted: SalvageOmission[];
+  workspace: string;
+  inspect: string[];
+  restore: { requires_head: string; paths: string[]; deleted_paths: string[]; command: string };
+};
+export type SalvageBlocked = {
+  version: 1; status: "blocked"; run_id: string; task_id: string; label: string; attempt_id: string;
+  reason: string; captured_at: string; workspace: string; checkout_intact: true;
+};
+export type SalvageOutcome = SalvagedWork | SalvageBlocked;
+type SalvageSummary = { status: SalvageOutcome["status"]; ref?: string; commit?: string; files?: number; omitted?: number; bytes?: number; reason?: string };
+type AttemptResult = { outcome: "interrupted" | "timed_out" | "unknown" | "succeeded" | "invalid_output" | "exit_failure" | "launch_failure" | "no_final_result"; exit_code?: number; failure_code?: "usage_limit_reached"; incomplete_review?: IncompleteReview; salvage?: SalvageSummary };
 type AttemptSettlement = { id: string; label: string; outcome: string; receipt?: string | null };
 export type AttemptLimitKind = "role" | "run" | "checkpoint";
 // The immutable derivation a worker receives with its prompt and a Driver can
@@ -184,6 +210,8 @@ export type RunRecord = TaskLane & ValidationState & {
   review_quorum_override?: number;
   supervision_human_source?: string;
   attempts_per_label_override?: number;
+  incomplete_reviews?: Record<string, IncompleteReview>;
+  salvaged_work?: Record<string, SalvageOutcome>;
   deadline_extensions?: Array<{grant_id:string;hours:number;reason:string;at:string}>;
   grants?: Array<{id:string;human_source:string;scope:unknown;expires_at:string;one_shot:boolean;consumed_at?:string|null;revoked_at?:string|null}>;
 };
@@ -1581,7 +1609,10 @@ async function recoverResumeCheckpoints(config: Config, record: RunRecord, reaso
     } else if (c.status === "applied" && c.proposal?.decision.action === "stop") {
       (c.reason === "workflow-failure" ? repair.supersede_checkpoints : repair.retry_checkpoints).push(c.id);
     } else if (!c.proposal && (c.status === "failed" || (c.status === "pending" && c.assessment_deadline_at && Date.parse(c.assessment_deadline_at) <= Date.now()))) {
-      repair.retry_checkpoints.push(c.id);
+      // A failed workflow-failure assessment cannot authorize a retry; it is
+      // superseded by the checked driver repair, while an ordinary undecided
+      // assessment is retried in place.
+      (c.reason === "workflow-failure" ? repair.supersede_checkpoints : repair.retry_checkpoints).push(c.id);
     }
   }
   if (repair.release_holds.length + repair.supersede_checkpoints.length + repair.retry_checkpoints.length) {
@@ -2010,8 +2041,12 @@ const liveWorkers = new Map<number, Promise<WorkerExit>>();
 
 async function recordAttemptResult(config: Config, record: RunRecord, label: string, worker: Worker): Promise<void> {
   const attempt = worker.attempt;
-  if (attempt?.result) await recordEvent(config, record.run_id,
-    { kind: "worker_attempt_finished", attempt_id: attempt.id, worker: label, ...attempt.result }, `${attempt.id}:${attempt.result.outcome}`);
+  if (!attempt?.result) return;
+  // The timeline schema carries the terminal outcome only. Full bounded
+  // preservation evidence stays in the controller projection and attempt receipt.
+  const { incomplete_review: _incompleteReview, salvage: _salvage, ...result } = attempt.result;
+  await recordEvent(config, record.run_id,
+    { kind: "worker_attempt_finished", attempt_id: attempt.id, worker: label, ...result }, `${attempt.id}:${attempt.result.outcome}`);
 }
 
 // An open ledger entry is settled from its own evidence: a terminal receipt, or
@@ -2042,13 +2077,21 @@ async function reconcileOpenAttempts(config: Config, record: RunRecord): Promise
 }
 
 async function finishAttempt(config: Config, record: RunRecord, label: string, worker: Worker, result: AttemptResult): Promise<void> {
-  if (worker.attempt) { worker.attempt.result = result; worker.attempt.finished_at ??= worker.attempt.transport_receipt?.finished_at ?? new Date().toISOString(); }
+  if (worker.attempt) {
+    worker.attempt.result = result;
+    worker.attempt.finished_at ??= worker.attempt.transport_receipt?.finished_at ?? new Date().toISOString();
+    await preserveAttemptWork(record, config, label, worker, result);
+  }
   save(record, config); // Replay the same observation on resume if the coordinator write fails.
   faultInjector?.(`after-terminal-projection:${worker.role}`);
   if (record.spec.supervision?.enabled && worker.attempt) {
     const outcome = result.outcome === "interrupted" ? "interrupted" : result.outcome === "succeeded" ? "succeeded" : result.outcome === "timed_out" ? "timed_out" : result.outcome === "unknown" ? "unknown" : "failed";
+    const receiptResult = { ...result, ...(result.incomplete_review ? { incomplete_review: {
+      status: result.incomplete_review.status, bytes: result.incomplete_review.bytes,
+      ...(result.incomplete_review.hash ? { hash: result.incomplete_review.hash } : {}),
+    } } : {}) };
     await supervisionCommand(config, record, {kind:"finish_attempt", attempt_id:worker.attempt.id, outcome, finished_at:worker.attempt.finished_at,
-      receipt:canonical({result, path:worker.attempt.receipt ?? null, transport:worker.attempt.transport_receipt})}, `finish:${worker.attempt.id}:${outcome}`);
+      receipt:canonical({result:receiptResult, path:worker.attempt.receipt ?? null, transport:worker.attempt.transport_receipt})}, `finish:${worker.attempt.id}:${outcome}`);
   }
   await recordAttemptResult(config, record, label, worker);
 }
@@ -2263,6 +2306,7 @@ async function launchWorker(record: RunRecord, config: Config, label: string, ro
     if (worker.attempt?.result?.outcome === "interrupted" && !worker.attempt.retry_authorized) throw new Error("Worker was cancelled; preserve its checkout and resume the run, which reconciles the attempt before asking for retry=true with a driver reason.");
     if (worker.attempt?.result?.outcome === "timed_out" && !worker.attempt.retry_authorized) throw new Error(`${role} hard execution budget exhausted; assessment is incomplete, not a pass.`);
     if (worker.attempt?.result?.outcome === "timed_out" && worker.attempt.retry_authorized) {
+      if (worker.role === "coder") await requirePreservedCoderWork(record, config, label, worker);
       const archive=join(dirname(worker.log),`${label}.log.attempt-${worker.attempt.id}.timed-out`);
       if (existsSync(worker.log) && !existsSync(archive)) linkSync(worker.log,archive);
       delete record.workers[label]; save(record,config); worker=undefined;
@@ -2582,6 +2626,442 @@ async function verifyCheckout(path: string, head: string, branch: string): Promi
   if (await git(path, "rev-parse", "HEAD") !== head || await git(path, "rev-parse", "--abbrev-ref", "HEAD") !== branch ||
       await git(path, "status", "--porcelain")) throw new Error(`Checkout changed or dirty (${path}); preserve for recovery.`);
 }
+
+export const PARTIAL_REVIEW_LIMIT_BYTES = 4 * 1024;
+export const SALVAGE_LIMITS = { max_file_bytes: 1024 * 1024, max_total_bytes: 8 * 1024 * 1024, max_files: 200, max_path_bytes: 4096 };
+const SALVAGE_REF_ROOT = "refs/tesselate/salvage";
+
+function gitSync(repo: string, args: string[], env?: NodeJS.ProcessEnv): string {
+  return execFileSync("git", ["-C", repo, ...args], { encoding: "utf8", maxBuffer: 32 * 1024 * 1024,
+    env: env ? { ...process.env, ...env } : process.env }).trim();
+}
+function gitBuffer(repo: string, args: string[], env?: NodeJS.ProcessEnv): Buffer {
+  return execFileSync("git", ["-C", repo, ...args], { encoding: "buffer", maxBuffer: 32 * 1024 * 1024,
+    env: env ? { ...process.env, ...env } : process.env });
+}
+function shellPath(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+function safeRefPart(value: string): string {
+  const safe = value.replace(/[^A-Za-z0-9._-]/g, "_").replace(/\.{2,}/g, "_").replace(/^[.-]+|[.-]+$/g, "");
+  return safe.slice(0, 120) || "attempt";
+}
+function privatePath(path: string): boolean {
+  return /(^|\/)(?:\.env(?:\..*)?|\.npmrc|\.netrc|\.pypirc|\.aws|\.ssh|\.gnupg|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?|credentials(?:\.json)?|secrets?(?:\.json)?|[^/]+\.(?:pem|key|p12|pfx|jks|keystore|kdbx))(\/|$)/i.test(path);
+}
+function unsafePath(path: string): boolean {
+  return !path || path.startsWith("/") || path.length > SALVAGE_LIMITS.max_path_bytes ||
+    path.split("/").some(part => part === ".." || part.toLowerCase() === ".git");
+}
+function sha256File(path: string): string {
+  return createHash("sha256").update(readFileSync(path)).digest("hex");
+}
+function workspaceChanges(repo: string): Array<{ path: string; change: SalvagedFile["change"] }> {
+  const raw = gitBuffer(repo, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]).toString("utf8");
+  const tokens = raw.split("\0");
+  const changed = new Map<string, SalvagedFile["change"]>();
+  for (let index = 0; index < tokens.length; index++) {
+    const token = tokens[index];
+    if (!token || token.length < 4) continue;
+    const code = token.slice(0, 2);
+    const path = token.slice(3);
+    if (code === "??") { changed.set(path, "added"); continue; }
+    if (code.includes("U")) { changed.set(path, "modified"); continue; }
+    if (code.includes("R") || code.includes("C")) {
+      const original = tokens[++index];
+      if (original) { changed.set(path, "added"); if (code.includes("R")) changed.set(original, "deleted"); }
+      continue;
+    }
+    changed.set(path, code.includes("D") ? "deleted" : code.includes("A") ? "added" : "modified");
+  }
+  return [...changed].map(([path, change]) => ({ path, change }));
+}
+function salvageRef(runId: string, taskId: string, attemptId: string): string {
+  return `${SALVAGE_REF_ROOT}/${safeRefPart(runId)}/${safeRefPart(taskId)}/${safeRefPart(attemptId)}`;
+}
+export type SalvageInput = {
+  repository: string; workspace: string; run_id: string; task_id: string; label: string; attempt_id: string;
+  base_commit: string; artifact_dir: string; captured_at?: string;
+};
+type SalvageCandidate = { path: string; change: SalvagedFile["change"]; file: string; bytes?: number; mode?: string; sha256?: string };
+type PartialPayload = { observations: string[]; unverified: string[]; summary?: string };
+
+function boundedStrings(value: unknown, field: string, limit: number): string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > limit || value.some(item => typeof item !== "string" || !item.trim() || Buffer.byteLength(item) > 2000))
+    throw new Error(`${field} must be an array of at most ${limit} nonempty, short strings`);
+  return value;
+}
+
+// Parse only an explicit, machine-shaped marker. Prose is never inferred into a
+// verdict or a partial review, and invalid markers stay visibly invalid.
+export function incompleteReviewFromLog(text: string): Pick<IncompleteReview, "status" | "observations" | "unverified" | "summary" | "bytes" | "hash" | "reason"> {
+  const candidates: string[] = [];
+  const collect = (value: unknown, depth = 0): void => {
+    if (depth > 4) return;
+    if (typeof value === "string") {
+      for (const line of value.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (trimmed.startsWith("TESSELATE_PARTIAL ")) candidates.push(trimmed.slice("TESSELATE_PARTIAL ".length));
+      }
+      return;
+    }
+    if (Array.isArray(value)) { for (const item of value) collect(item, depth + 1); return; }
+    if (value && typeof value === "object") {
+      for (const item of Object.values(value as Record<string, unknown>)) collect(item, depth + 1);
+    }
+  };
+  for (const line of text.split(/\r?\n/)) {
+    collect(line);
+    try { collect(JSON.parse(line)); } catch { /* plain log line */ }
+  }
+  if (!candidates.length) return { status: "none_provided", observations: [], unverified: [], bytes: 0 };
+  let failure = "invalid partial checkpoint";
+  for (const candidate of candidates.reverse()) {
+    const bytes = Buffer.byteLength(candidate);
+    if (bytes > PARTIAL_REVIEW_LIMIT_BYTES) { failure = `partial checkpoint exceeds ${PARTIAL_REVIEW_LIMIT_BYTES} bytes`; continue; }
+    try {
+      const raw = JSON.parse(candidate) as Record<string, unknown>;
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("expected a JSON object");
+      const unknown = Object.keys(raw).filter(key => !["observations", "unverified", "summary"].includes(key));
+      if (unknown.length) throw new Error(`unexpected fields: ${unknown.join(", ")}`);
+      const observations = boundedStrings(raw.observations, "observations", 20);
+      const unverified = boundedStrings(raw.unverified, "unverified", 20);
+      const summary = typeof raw.summary === "string" ? raw.summary : undefined;
+      if (raw.summary !== undefined && (summary === undefined || !summary.trim() || Buffer.byteLength(summary) > 1000)) throw new Error("summary must be a short nonempty string");
+      if (!observations.length && !unverified.length && !summary) throw new Error("partial checkpoint has no observations, unverified items or summary");
+      const payload: PartialPayload = { observations, unverified, ...(summary ? { summary } : {}) };
+      return { status: "incomplete", observations, unverified, ...(summary ? { summary } : {}), bytes,
+        hash: createHash("sha256").update(JSON.stringify(payload)).digest("hex") };
+    } catch (error) {
+      failure = `invalid partial checkpoint: ${cleanError(error)}`;
+    }
+  }
+  return { status: "invalid", observations: [], unverified: [], bytes: Buffer.byteLength(candidates.at(-1) ?? ""), reason: failure };
+}
+
+export async function preserveCoderWorkspace(input: SalvageInput): Promise<SalvageOutcome> {
+  const capturedAt = input.captured_at ?? new Date().toISOString();
+  const ref = salvageRef(input.run_id, input.task_id, input.attempt_id);
+  const blocked = (reason: string): SalvageBlocked => ({ version: 1, status: "blocked", run_id: input.run_id,
+    task_id: input.task_id, label: input.label, attempt_id: input.attempt_id, reason,
+    captured_at: capturedAt, workspace: input.workspace, checkout_intact: true });
+  const salvageDir = join(input.artifact_dir, "salvage");
+  const manifestPath = join(salvageDir, `${safeRefPart(input.attempt_id)}.json`);
+  try {
+    if (!existsSync(input.workspace)) return blocked(`workspace ${input.workspace} is missing; no checkout could be preserved`);
+    if (existsSync(manifestPath)) {
+      const prior = JSON.parse(readFileSync(manifestPath, "utf8")) as SalvageOutcome;
+      if (prior.status === "preserved" && prior.attempt_id === input.attempt_id) {
+        try {
+          const observed = gitSync(input.workspace, ["rev-parse", "HEAD"]);
+          const current = gitSync(input.workspace, ["rev-parse", "--verify", ref]);
+          const currentStatus = gitBuffer(input.workspace, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]).toString("utf8");
+          if (observed === prior.observed_head && current === prior.commit &&
+              (!prior.status_digest || hashText(currentStatus) === prior.status_digest)) return prior;
+          return blocked(`checkout changed after its salvage checkpoint (${prior.ref}); earlier evidence retained and no overwrite attempted`);
+        } catch {
+          return blocked(`salvage checkpoint ${prior.ref} cannot be verified; checkout left intact`);
+        }
+      }
+      return prior;
+    }
+    const workspace = realpathSync(input.workspace);
+    const head = gitSync(workspace, ["rev-parse", "HEAD"]);
+    let branch: string | undefined;
+    try { branch = gitSync(workspace, ["symbolic-ref", "--short", "-q", "HEAD"]) || undefined; } catch { /* detached checkout */ }
+    try { gitSync(workspace, ["merge-base", "--is-ancestor", input.base_commit, head]); }
+    catch { return blocked(`observed HEAD ${head} is not descended from the attempt base ${input.base_commit}; refusing a mismatched checkpoint`); }
+    const status = gitBuffer(workspace, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]).toString("utf8");
+    const changed = workspaceChanges(workspace);
+    const candidates: SalvageCandidate[] = [];
+    const omitted: SalvageOmission[] = [];
+    let total = 0;
+    for (const item of changed) {
+      const absolute = join(workspace, item.path);
+      if (privatePath(item.path)) { omitted.push({ path: "(redacted)", reason: "private", redacted: true }); continue; }
+      if (unsafePath(item.path)) { omitted.push({ path: item.path, reason: "unsafe" }); continue; }
+      if (item.change === "deleted") { candidates.push({ ...item, file: absolute }); continue; }
+      let info: Stats;
+      try { info = lstatSync(absolute); }
+      catch { omitted.push({ path: item.path, reason: "unsafe" }); continue; }
+      if (info.isSymbolicLink() || !info.isFile()) { omitted.push({ path: item.path, reason: "unsafe", bytes: info.size }); continue; }
+      try {
+        const resolved = realpathSync(absolute);
+        const rel = relative(workspace, resolved);
+        if (rel.startsWith("..") || isAbsolute(rel)) { omitted.push({ path: item.path, reason: "unsafe" }); continue; }
+      } catch { omitted.push({ path: item.path, reason: "unsafe" }); continue; }
+      if (info.size > SALVAGE_LIMITS.max_file_bytes) { omitted.push({ path: item.path, reason: "oversized", bytes: info.size }); continue; }
+      if (total + info.size > SALVAGE_LIMITS.max_total_bytes || candidates.length >= SALVAGE_LIMITS.max_files) {
+        omitted.push({ path: item.path, reason: "total_cap", bytes: info.size }); continue;
+      }
+      total += info.size;
+      candidates.push({ ...item, file: absolute, bytes: info.size, sha256: sha256File(absolute) });
+    }
+    const pathspecDirectory = join(salvageDir, `.${safeRefPart(input.attempt_id)}-${randomUUID()}`);
+    const pathspec = join(pathspecDirectory, "paths");
+    const indexPath = join(pathspecDirectory, "index");
+    mkdirSync(pathspecDirectory, { recursive: true, mode: 0o700 });
+    let commit = head;
+    let files: SalvagedFile[] = [];
+    try {
+      if (candidates.length) {
+        writeFileSync(pathspec, candidates.map(item => item.path).join("\0") + "\0", { mode: 0o600, flag: "wx" });
+        const env = { GIT_INDEX_FILE: indexPath };
+        gitSync(workspace, ["read-tree", head], env);
+        gitSync(workspace, ["add", "-A", `--pathspec-from-file=${pathspec}`, "--pathspec-file-nul"], env);
+        const tree = gitSync(workspace, ["write-tree"], env);
+        const index = new Map<string, { mode: string; blob: string }>();
+        for (const token of gitBuffer(workspace, ["ls-files", "-s", "-z"], env).toString("utf8").split("\0")) {
+          if (!token) continue;
+          const match = token.match(/^(\d{6}) ([0-9a-f]+) \d\t([\s\S]+)$/);
+          if (match) index.set(match[3], { mode: match[1], blob: match[2] });
+        }
+        const treeEntries = new Map<string, { mode: string; type: string; blob: string }>();
+        for (const token of gitBuffer(workspace, ["ls-tree", "-r", "-z", tree]).toString("utf8").split("\0")) {
+          if (!token) continue;
+          const match = token.match(/^(\d{6}) (\w+) ([0-9a-f]+)\t([\s\S]+)$/);
+          if (match) treeEntries.set(match[4], { mode: match[1], type: match[2], blob: match[3] });
+        }
+        files = candidates.map(item => {
+          if (item.change === "deleted") {
+            if (treeEntries.has(item.path)) throw new Error(`deleted path ${item.path} survived into the salvage tree`);
+            return { path: item.path, change: item.change, bytes: 0 };
+          }
+          const staged = index.get(item.path);
+          const written = treeEntries.get(item.path);
+          if (!staged || !written || written.type !== "blob" || written.blob !== staged.blob)
+            throw new Error(`salvage tree does not match the staged bytes for ${item.path}`);
+          return { path: item.path, change: item.change, bytes: item.bytes!, mode: staged.mode, blob: staged.blob, sha256: item.sha256 };
+        });
+        const message = `TESSELATE WIP salvage\nrun=${input.run_id}\ntask=${input.task_id}\nattempt=${input.attempt_id}\nbase=${input.base_commit}\nobserved_head=${head}\ncaptured_at=${capturedAt}\n`;
+        commit = gitSync(workspace, ["commit-tree", tree, "-p", head, "-m", message], {
+          GIT_AUTHOR_NAME: "Tesselate", GIT_AUTHOR_EMAIL: "tesselate@localhost",
+          GIT_COMMITTER_NAME: "Tesselate", GIT_COMMITTER_EMAIL: "tesselate@localhost",
+        });
+        try { gitSync(workspace, ["update-ref", "--no-deref", ref, commit, ""]); }
+        catch {
+          const existing = gitSync(workspace, ["rev-parse", "--verify", ref]);
+          if (existing !== commit) throw new Error(`salvage ref ${ref} already names ${existing}, not ${commit}`);
+        }
+      } else {
+        try { gitSync(workspace, ["update-ref", "--no-deref", ref, head, ""]); }
+        catch {
+          const existing = gitSync(workspace, ["rev-parse", "--verify", ref]);
+          if (existing !== head) throw new Error(`salvage ref ${ref} already names ${existing}, not ${head}`);
+        }
+      }
+      gitSync(workspace, ["cat-file", "-e", `${commit}^{commit}`]);
+      const resolved = gitSync(workspace, ["rev-parse", "--verify", ref]);
+      if (resolved !== commit) throw new Error(`salvage ref ${ref} does not resolve to its checkpoint commit`);
+      const afterHead = gitSync(workspace, ["rev-parse", "HEAD"]);
+      const afterStatus = gitBuffer(workspace, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]).toString("utf8");
+      if (afterHead !== head || afterStatus !== status) throw new Error("checkout changed while its salvage checkpoint was being written; earlier evidence retained");
+      for (const item of candidates) {
+        if (item.change === "deleted") continue;
+        if (sha256File(item.file) !== item.sha256) throw new Error(`workspace bytes changed during salvage for ${item.path}`);
+      }
+      const restorePaths = files.map(item => item.path);
+      const deletedPaths = files.filter(item => item.change === "deleted").map(item => item.path);
+      const restoreCommand = [
+        ...(deletedPaths.length ? [`cd ${shellPath(workspace)} && rm -f -- ${deletedPaths.map(shellPath).join(" ")}`] : []),
+        ...(restorePaths.filter(path => !deletedPaths.includes(path)).length
+          ? [`git -C ${shellPath(workspace)} restore --source=${ref} --worktree -- ${restorePaths.filter(path => !deletedPaths.includes(path)).map(shellPath).join(" ")}`] : []),
+      ].join(" && ") || "true";
+      const result: SalvagedWork = {
+        version: 1, status: "preserved", run_id: input.run_id, task_id: input.task_id, label: input.label,
+        attempt_id: input.attempt_id, base_commit: input.base_commit, observed_head: head,
+        ...(branch ? { observed_branch: branch } : {}), ref, commit, captured_at: capturedAt,
+        clean: changed.length === 0, complete: omitted.length === 0, status_digest: hashText(status),
+        bytes: total, files, omitted, workspace,
+        inspect: [`git -C ${shellPath(workspace)} show --stat --oneline ${shellPath(commit)}`,
+          `git -C ${shellPath(workspace)} diff ${shellPath(head)}..${shellPath(commit)}`],
+        restore: { requires_head: head, paths: restorePaths, deleted_paths: deletedPaths, command: restoreCommand },
+      };
+      mkdirSync(salvageDir, { recursive: true, mode: 0o700 });
+      const temporary = `${manifestPath}.${randomUUID()}.tmp`;
+      writeFileSync(temporary, JSON.stringify(result, null, 2) + "\n", { mode: 0o600, flag: "wx" });
+      renameSync(temporary, manifestPath);
+      return result;
+    } finally {
+      for (const path of [pathspec, indexPath]) { try { unlinkSync(path); } catch { /* already absent */ } }
+      try { rmdirSync(pathspecDirectory); } catch { /* already gone */ }
+    }
+  } catch (error) {
+    return blocked(`salvage failed before preservation could be verified: ${cleanError(error)}`);
+  }
+}
+
+export function restoreSalvagedWork(salvage: SalvagedWork, requested?: string[]): { restored: string[]; deleted: string[] } {
+  if (salvage.status !== "preserved") throw new Error("Only a preserved salvage checkpoint can be restored.");
+  if (!existsSync(salvage.workspace)) throw new Error(`Salvage restore refused: workspace ${salvage.workspace} is missing; inspect ${salvage.ref} from a checkout at the captured HEAD.`);
+  const targets = requested ?? salvage.restore.paths;
+  const known = new Set(salvage.files.map(file => file.path));
+  if (targets.some(path => !known.has(path))) throw new Error("Restore names a path that is not in the salvage inventory.");
+  const head = gitSync(salvage.workspace, ["rev-parse", "HEAD"]);
+  if (head !== salvage.restore.requires_head)
+    throw new Error(`Salvage restore refused: HEAD ${head} does not match the captured ${salvage.restore.requires_head}; preserve both histories and reconcile explicitly.`);
+  const resolved = gitSync(salvage.workspace, ["rev-parse", "--verify", salvage.ref]);
+  if (resolved !== salvage.commit) throw new Error(`Salvage restore refused: ${salvage.ref} no longer names ${salvage.commit}.`);
+  const selected = salvage.files.filter(item => targets.includes(item.path));
+  // Refuse the whole restore before touching a single path, then apply it.
+  for (const file of selected) {
+    const absolute = join(salvage.workspace, file.path);
+    const already = file.change === "deleted"
+      ? !existsSync(absolute)
+      : existsSync(absolute) && Boolean(file.sha256) && sha256File(absolute) === file.sha256;
+    if (already) continue;
+    const dirty = gitBuffer(salvage.workspace, ["status", "--porcelain=v1", "-z", "--", file.path]).toString("utf8");
+    if (dirty) throw new Error(`Salvage restore refused: ${file.path} already contains conflicting changes.`);
+  }
+  const restored: string[] = [];
+  const deleted: string[] = [];
+  for (const file of selected) {
+    const absolute = join(salvage.workspace, file.path);
+    if (file.change === "deleted") {
+      if (existsSync(absolute)) unlinkSync(absolute);
+      deleted.push(file.path);
+      continue;
+    }
+    if (!existsSync(absolute) || !file.sha256 || sha256File(absolute) !== file.sha256)
+      gitSync(salvage.workspace, ["restore", `--source=${salvage.ref}`, "--worktree", "--", file.path]);
+    if (!existsSync(absolute) || (file.sha256 && sha256File(absolute) !== file.sha256))
+      throw new Error(`Salvage restore verification failed for ${file.path}; stop before relying on the restore.`);
+    restored.push(file.path);
+  }
+  return { restored, deleted };
+}
+
+export function salvageInventory(record: RunRecord) {
+  return { salvaged_work: Object.values(record.salvaged_work ?? {}),
+    incomplete_reviews: Object.values(record.incomplete_reviews ?? {}) };
+}
+export function restoreRecordSalvage(record: RunRecord, request: { attempt_id: string; paths?: string[] }) {
+  if (!request || typeof request.attempt_id !== "string" || !request.attempt_id.trim()) throw new Error("Supply the exact attempt_id whose preserved work should be restored.");
+  if (request.paths !== undefined && (!Array.isArray(request.paths) || request.paths.length > SALVAGE_LIMITS.max_files || request.paths.some(path => typeof path !== "string" || !path.trim()))) {
+    throw new Error("Restore paths must be a bounded array of nonempty paths.");
+  }
+  const salvage = record.salvaged_work?.[request.attempt_id];
+  if (!salvage) throw new Error(`No preserved work exists for attempt ${request.attempt_id}.`);
+  if (salvage.status !== "preserved") throw new Error(`Salvage for attempt ${request.attempt_id} is blocked: ${salvage.reason}`);
+  const result = restoreSalvagedWork(salvage, request.paths);
+  return { status: "restored", attempt_id: request.attempt_id, ref: salvage.ref,
+    restored: result.restored, deleted: result.deleted,
+    note: "Restored as uncommitted WIP; this is not a submitted change and creates no vote or pass." };
+}
+function laneForWorkerRecord(record: RunRecord, label: string): TaskLane | undefined {
+  const key = laneForWorker(record, label);
+  return record.graph?.lanes[key] ?? record.comparison?.lanes.find(lane => lane.task_id === key) ??
+    (key ? record : undefined);
+}
+async function preserveAttemptWork(record: RunRecord, config: Config, label: string, worker: Worker,
+                                   result: AttemptResult): Promise<void> {
+  const attempt = worker.attempt;
+  if (!attempt || !["timed_out", "interrupted"].includes(result.outcome)) return;
+  const lane = laneForWorkerRecord(record, label);
+  if (worker.role === "reviewer") {
+    const existing = record.incomplete_reviews?.[attempt.id];
+    if (existing) { result.incomplete_review = existing; return; }
+    let text = "";
+    try { text = readFileSync(worker.log, "utf8"); } catch { /* no log means no submitted partial */ }
+    const parsed = incompleteReviewFromLog(text);
+    const match = label.match(/reviewer-(\d+)-round-(\d+)/);
+    const partial: IncompleteReview = { version: 1, ...parsed, attempt_id: attempt.id, label,
+      ...(lane?.task_id ? { task_id: lane.task_id } : {}), ...(lane?.round_id ? { round_id: lane.round_id } : {}),
+      ...(match && lane?.reviewer_actor_ids[Number(match[1])] ? { reviewer: lane.reviewer_actor_ids[Number(match[1])] } : {}),
+      captured_at: new Date().toISOString() };
+    (record.incomplete_reviews ??= {})[attempt.id] = partial;
+    result.incomplete_review = partial;
+    return;
+  }
+  if (worker.role !== "coder" || !worker.cwd) return;
+  const existing = record.salvaged_work?.[attempt.id];
+  let outcome: SalvageOutcome;
+  if (existing) {
+    outcome = existing;
+  } else {
+    outcome = await preserveCoderWorkspace({ repository: record.repository, workspace: worker.cwd,
+      run_id: record.run_id, task_id: lane?.task_id ?? label, label, attempt_id: attempt.id,
+      base_commit: lane?.last_head ?? record.base, artifact_dir: join(config.state_dir, "omp-runs", record.run_id),
+      captured_at: new Date().toISOString() });
+    (record.salvaged_work ??= {})[attempt.id] = outcome;
+  }
+  result.salvage = outcome.status === "preserved" ? { status: outcome.status, ref: outcome.ref, commit: outcome.commit,
+    files: outcome.files.length, omitted: outcome.omitted.length, bytes: outcome.bytes }
+    : { status: outcome.status, reason: outcome.reason };
+}
+ async function releaseTimedOutCoderTask(config: Config, record: RunRecord, label: string, worker: Worker): Promise<void> {
+  const lane = laneForWorkerRecord(record, label);
+  if (!lane?.task_id) return;
+  const task = (await listed<TaskState>(config, config.supervisor_credential_file, "tasks.list", { run_id: record.run_id }))
+    .find(item => item.id === lane.task_id);
+  if (!task || !["assigned", "coding"].includes(task.status)) return;
+  await mutate(config, record, "tasks.release", { task_id: lane.task_id,
+    reason: "Timed-out coder attempt preserved; release the assignment for an authorized replacement without clearing its checkout." },
+    `timeout-release:${worker.attempt?.id ?? label}`);
+}
+async function releaseAuthorizedTimedOutCoderTasks(config: Config, record: RunRecord): Promise<void> {
+  if (!record.spec.supervision?.enabled) return;
+  const candidates = Object.entries(record.workers).filter(([, worker]) =>
+    worker.role === "coder" && worker.attempt?.result?.outcome === "timed_out");
+  if (!candidates.length) return;
+  const snapshot = await supervisionSnapshot(config, record);
+  if (!snapshot) return;
+  let changed = false;
+  for (const [label, worker] of candidates) {
+    const attempt = worker.attempt!;
+    const recorded = snapshot.attempts.find(item => item.id === attempt.id);
+    if (recorded?.retry_authorized !== true && attempt.retry_authorized !== true) continue;
+    attempt.retry_authorized = true;
+    await requirePreservedCoderWork(record, config, label, worker);
+    await releaseTimedOutCoderTask(config, record, label, worker);
+    changed = true;
+  }
+  if (changed) save(record, config);
+}
+async function requirePreservedCoderWork(record: RunRecord, config: Config, label: string, worker: Worker): Promise<SalvageOutcome> {
+  const attempt = worker.attempt!;
+  const lane = laneForWorkerRecord(record, label);
+  let outcome = record.salvaged_work?.[attempt.id];
+  if (!outcome) {
+    outcome = await preserveCoderWorkspace({ repository: record.repository, workspace: worker.cwd,
+      run_id: record.run_id, task_id: lane?.task_id ?? label, label, attempt_id: attempt.id,
+      base_commit: lane?.last_head ?? record.base, artifact_dir: join(config.state_dir, "omp-runs", record.run_id),
+      captured_at: new Date().toISOString() });
+    (record.salvaged_work ??= {})[attempt.id] = outcome;
+    save(record, config);
+  }
+  if (outcome.status === "blocked") {
+    throw new Error(`Coder work preservation is blocked; no replacement was launched and the checkout at ${outcome.workspace} is intact: ${outcome.reason}`);
+  }
+  if (outcome.status_digest) {
+    const status = gitBuffer(worker.cwd, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]).toString("utf8");
+    if (hashText(status) !== outcome.status_digest)
+      throw new Error(`Coder checkout changed after salvage ${outcome.ref}; no replacement was launched. Preserve the newer changes and reconcile explicitly.`);
+  }
+  return outcome;
+}
+function coderSalvageBrief(record: RunRecord, lane: TaskLane): string {
+  const salvaged = Object.values(record.salvaged_work ?? {}).filter(item => item.task_id === lane.task_id);
+  if (!salvaged.length) return "";
+  const lines = salvaged.map(item => {
+    if (item.status === "blocked") return `- attempt ${item.attempt_id}: PRESERVATION BLOCKED; checkout left intact at ${item.workspace}. ${item.reason} Do not reset or delete that checkout.`;
+    return `- attempt ${item.attempt_id}: ref ${item.ref} (commit ${item.commit}) based on observed HEAD ${item.observed_head}; ${item.files.length} preserved file(s), ${item.omitted.length} omitted by policy.\n`
+      + `  Inspect: ${item.inspect.join(" ; ")}\n`
+      + `  Restore only after verifying HEAD is ${item.restore.requires_head} and the target paths are clean: ${item.restore.command}\n`
+      + `  This is unsubmitted WIP, not a reviewed or submitted change.`;
+  });
+  return `\nRecoverable work from timed-out coder attempts (evidence only):\n${lines.join("\n")}\n`;
+}
+function incompleteReviewBrief(record: RunRecord, label: string): string {
+  const partials = Object.values(record.incomplete_reviews ?? {}).filter(item => item.label === label);
+  if (!partials.length) return "";
+  const lines = partials.map(item => item.status === "incomplete"
+    ? `- attempt ${item.attempt_id}: incomplete observations ${JSON.stringify(item.observations)}; unverified ${JSON.stringify(item.unverified)}${item.summary ? `; summary ${JSON.stringify(item.summary)}` : ""}.`
+    : `- attempt ${item.attempt_id}: ${item.status === "none_provided" ? "no partial checkpoint was provided" : `invalid partial checkpoint (${item.reason})`}.`);
+  return `\nPrior attempts for this exact reviewer assignment ended without a verdict. Their checkpoints are incomplete evidence to re-verify, never a vote, finding, resolution or pass:\n${lines.join("\n")}\nIf no partial was provided, do not infer a verdict from its absence.\n`;
+}
+const PARTIAL_REVIEW_INSTRUCTION = `\nOptional incomplete checkpoint: if you have concrete observations and may reach the hard cutoff before a verdict, write exactly one line beginning TESSELATE_PARTIAL followed by JSON with only observations (array of short strings), unverified (array of short strings), and optionally summary. Keep it at most 4096 bytes. It is retained only as incomplete evidence if this attempt times out or is cancelled; it can never be a vote, finding, resolution or pass. Do not wait or interrupt your analysis to write it. If you have no such checkpoint, provide none.\n`;
 async function reviewerCheckout(record: RunRecord, lane: TaskLane, config: Config, index: number): Promise<string> {
   const path = join(config.state_dir, "omp-runs", record.run_id, laneKey(lane, `reviewer-${index}-round-${lane.round}`));
   await ensureDetached(record.repository, path, lane.last_head!);
@@ -2797,12 +3277,16 @@ function parseUniqueJson(text: string): unknown {
 }
 
 function reviewBody(text: string, manifest?: string): string {
-  let body = text.trim();
+  const isPartial = (line: string) => line.trim().startsWith("TESSELATE_PARTIAL ");
+  let lines = text.trim().split(/\r?\n/);
+  // A partial checkpoint is separate evidence, not part of the verdict body.
+  // It may appear on either side of the required receipt line.
+  while (lines.length && isPartial(lines[0])) lines.shift();
   if (manifest) {
-    const end = body.indexOf("\n");
-    if (end < 0 || body.slice(0, end).trimEnd() !== `TESSELATE_ACK ${manifest}`) throw new Error("missing exact standalone review acknowledgment");
-    body = body.slice(end + 1).trim();
+    if (lines[0]?.trimEnd() !== `TESSELATE_ACK ${manifest}`) throw new Error("missing exact standalone review acknowledgment");
+    lines = lines.slice(1);
   }
+  const body = lines.filter(line => !isPartial(line)).join("\n").trim();
   return body.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/)?.[1].trim() ?? body;
 }
 
@@ -3065,8 +3549,9 @@ async function performReviews(config: Config, record: RunRecord, lane: TaskLane,
     if (recorded) {
       return { resolved_findings:recorded.resolved_findings, passed: recorded.passed, summary: recorded.summary, findings: recorded.findings, unverified: recorded.unverified };
     }
-    const prompt = `Independent reviewer ${i + 1} for Tesselate task ${lane.task_id}, review round ${lane.round}. Read AGENTS.md and the diff at ${diff}; inspect relevant sources in this detached checkout. Goal: ${record.spec.goal}\nAcceptance: ${record.spec.acceptance_criteria}\nConstraints: ${record.spec.constraints}${brief}\nWhen a brief is present, check the diff against its architecture and any agreed player flow, edge states, and verification. The approved specification takes precedence.\nCoder-reported checks from this round (claims to verify, not evidence): ${lane.coder_summary ? shortText(lane.coder_summary, 1500) : "(none reported)"}\nPrior unresolved findings for explicit reconciliation, each with a stable short reference: ${JSON.stringify(reconciliation.map((group,index)=>({ref:index+1,...group})))}. ${assessment} Use resolved_findings for dispositions you independently verified. Cite their ref numbers, not underlying IDs. Omission is not proof of resolution. New in-scope defects may reject the candidate. Inspect any supplied regression test and required checks, not just its report. Review only this candidate. ${evidenceTools(config)} Send the required acknowledgment on its own line before the JSON. Response contract ${REVIEW_RESPONSE_SCHEMA}. For a pass send all fields as shown (placeholder reasons are not evidence): ${reviewReplyExample(reconciliation.length, Boolean(lane.recheck))}. For a rejection keep the same JSON keys with passed:false and include concrete findings with severity (low, medium, high, or critical), location, evidence and proposed_correction. Tesselate records acceptance separately from the worker process exit. A pass requires empty findings and unverified arrays. If anything is unverified, set passed:false and list each unverified check; this is an incomplete assessment, not necessarily a code defect. A complete failure requires findings. Report concrete in-scope defects; distinguish demonstrated bugs, missing verification and optional suggestions without waiving project policy. Check corrections for regressions, not unrelated redesign. Output size budget: aim for ${REVIEW_BYTE_LIMIT} bytes; the evidence ceiling is ${REVIEW_ARTIFACT_LIMIT} bytes. Quote the smallest decisive snippet per finding; prefer a precise location plus a one-sentence correction over long prose, and never omit a finding to save space. Soft budget: aim for a verdict within ${record.review_soft_override ?? record.spec.supervision?.review_soft_seconds ?? Math.min(600,(record.review_seconds_override ?? record.spec.supervision?.max_review_seconds ?? 1200)*0.8)} seconds or 20 tool calls; return explicit unverified items rather than exploring indefinitely. Use tighter role-specific or remaining-run budgets where supplied. No runtime reminder is promised. This is an adversarial review, not a summary.`;
     const label = laneKey(lane, `reviewer-${i}-round-${lane.round}`);
+    const incompleteBrief = incompleteReviewBrief(record, label);
+    const prompt = `Independent reviewer ${i + 1} for Tesselate task ${lane.task_id}, review round ${lane.round}. Read AGENTS.md and the diff at ${diff}; inspect relevant sources in this detached checkout. Goal: ${record.spec.goal}\nAcceptance: ${record.spec.acceptance_criteria}\nConstraints: ${record.spec.constraints}${brief}\nWhen a brief is present, check the diff against its architecture and any agreed player flow, edge states, and verification. The approved specification takes precedence.\nCoder-reported checks from this round (claims to verify, not evidence): ${lane.coder_summary ? shortText(lane.coder_summary, 1500) : "(none reported)"}\nPrior unresolved findings for explicit reconciliation, each with a stable short reference: ${JSON.stringify(reconciliation.map((group,index)=>({ref:index+1,...group})))}. ${assessment} Use resolved_findings for dispositions you independently verified. Cite their ref numbers, not underlying IDs. Omission is not proof of resolution. New in-scope defects may reject the candidate. Inspect any supplied regression test and required checks, not just its report. Review only this candidate. ${evidenceTools(config)} Send the required acknowledgment on its own line before the JSON. Response contract ${REVIEW_RESPONSE_SCHEMA}. For a pass send all fields as shown (placeholder reasons are not evidence): ${reviewReplyExample(reconciliation.length, Boolean(lane.recheck))}. For a rejection keep the same JSON keys with passed:false and include concrete findings with severity (low, medium, high, or critical), location, evidence and proposed_correction. Tesselate records acceptance separately from the worker process exit. A pass requires empty findings and unverified arrays. If anything is unverified, set passed:false and list each unverified check; this is an incomplete assessment, not necessarily a code defect. A complete failure requires findings. Report concrete in-scope defects; distinguish demonstrated bugs, missing verification and optional suggestions without waiving project policy. Check corrections for regressions, not unrelated redesign. Output size budget: aim for ${REVIEW_BYTE_LIMIT} bytes; the evidence ceiling is ${REVIEW_ARTIFACT_LIMIT} bytes. Quote the smallest decisive snippet per finding; prefer a precise location plus a one-sentence correction over long prose, and never omit a finding to save space. Soft budget: aim for a verdict within ${record.review_soft_override ?? record.spec.supervision?.review_soft_seconds ?? Math.min(600,(record.review_seconds_override ?? record.spec.supervision?.max_review_seconds ?? 1200)*0.8)} seconds or 20 tool calls; return explicit unverified items rather than exploring indefinitely. Use tighter role-specific or remaining-run budgets where supplied. No runtime reminder is promised. This is an adversarial review, not a summary.`;
     const assignment = `${lane.slot ? `${lane.slot} · ` : ""}review · round ${lane.round} · reviewer ${i + 1}/${count}`;
     const profile = profiles[i];
     const state = record.graph;
@@ -3095,7 +3580,7 @@ async function performReviews(config: Config, record: RunRecord, lane: TaskLane,
       }
       if (!savedDiagnostic) {
         text = await launch(record, config, label, "reviewer", cwd, lane.reviewer_credential_files[i], assignment,
-          `${prompt}${scope}${workerToolPrompt(tools)}
+          `${prompt}${scope}${incompleteBrief}${PARTIAL_REVIEW_INSTRUCTION}${workerToolPrompt(tools)}
 Cite prior findings by their ref number; the controller resolves the exact identity.`, profile, lane.previous_finding_ids, tools, reviewScope);
       }
       const worker = record.workers[label];
@@ -3746,16 +4231,24 @@ async function superviseLane(config: Config, record: RunRecord, lane: TaskLane,
           if (revision) faultInjector?.("after-correction-brief-pin");
         }
       }
-      if (task.status === "revision_required") {
-        if (limits && ((task.attempts ?? 0) > limits.max_task_retries || lane.round > limits.max_review_rounds)) {
+      // Projection JSON does not guarantee insertion order, so bind the retry
+      // keys to the timed-out worker itself, not the last map entry.
+      const releasedFrom = record.workers[label]?.attempt?.id
+        ?? Object.values(record.salvaged_work ?? {}).filter(item => item.task_id === lane.task_id)
+          .sort((left, right) => Date.parse(right.captured_at) - Date.parse(left.captured_at))[0]?.attempt_id
+        ?? "unknown";
+      if (task.status === "revision_required" || task.status === "ready") {
+        if (task.status === "revision_required" && limits && ((task.attempts ?? 0) > limits.max_task_retries || lane.round > limits.max_review_rounds)) {
           if (!await repairOrContinue(RETRY_BUDGET)) return;
           continue;
         }
-        await mutate(config, record, "tasks.assign", { task_id: lane.task_id, assignee: lane.coder_actor_id }, laneKey(lane, `assign:${lane.round}`));
+        await mutate(config, record, "tasks.assign", { task_id: lane.task_id, assignee: lane.coder_actor_id },
+          laneKey(lane, task.status === "ready" ? `assign:${lane.round}:recovered:${releasedFrom}` : `assign:${lane.round}`));
       } else if (task.status !== "assigned" && task.status !== "coding") {
         throw new Error(`Unexpected coder task status ${task.status}; inspect run before continuing.`);
       }
-      if (task.status !== "coding") await mutate(config, record, "tasks.claim", { task_id: lane.task_id }, laneKey(lane, `claim:${lane.round}`), lane.coder_credential_file);
+      if (task.status !== "coding") await mutate(config, record, "tasks.claim", { task_id: lane.task_id },
+        laneKey(lane, task.status === "ready" ? `claim:${lane.round}:recovered:${releasedFrom}` : `claim:${lane.round}`), lane.coder_credential_file);
       await call(config, lane.coder_credential_file, "assignments.lease.renew", { task_id: lane.task_id }, randomUUID());
       leased.add(lane);
       if (revision && !record.workers[label]) {
@@ -3778,10 +4271,11 @@ async function superviseLane(config: Config, record: RunRecord, lane: TaskLane,
       const regressionActionHint = openActions.length
         ? `If you do include action_id, it must be one of: ${openActions.join(", ")}.`
         : "No correction action is open on this task, so do not emit a TESSELATE_REGRESSION footer.";
+      const recoveryBrief = coderSalvageBrief(record, lane);
       const prompt = `Implement Tesselate task ${lane.task_id}, round ${lane.round}. Goal: ${record.spec.goal}\nAcceptance criteria: ${record.spec.acceptance_criteria}\nConstraints: ${record.spec.constraints}${plan}${graphBrief}\n${correctionBrief ? `Controller-approved current correction/clarification for this attempt (not evidence of completion): ${correctionBrief}` : revision ? `Address these reviewer findings with new commits:\n${priorFindings}` : ""}\n${workerCommands(config, "coder")} ${collaboration} Do not push or start shared app/server/Redis services in this task worktree. Do not copy secrets or assume they exist. Commit your changes on this task branch. Do not use Tesselate credentials or operations. For a correction requiring a new automated regression, commit a self-contained test in .tesselate-regressions/<name>.cjs (or .mjs/.js/.ts), without changing the approved full validation command. Include one footer per regression: TESSELATE_REGRESSION {"path":".tesselate-regressions/<name>.cjs","command":"node .tesselate-regressions/<name>.cjs"}. Omit action_id; Tesselate attributes the regression to the open correction itself. ${regressionActionHint} The controller runs this exact immutable test against both source SHAs. Use an uncaught node:assert check of behavior; build failures, generic process failures and an already-green baseline are not behavioral evidence. Do not depend on new implementation-only helpers. End with a concise plain-text summary; Tesselate captures the Git commits directly.`;
       const tools = workerTools(config, record, label, lane.coder_credential_file);
       const coderReport = await launch(record, config, label, "coder", lane.workspace_dir, lane.coder_credential_file, assignment,
-        `${prompt}${workerToolPrompt(tools)}`, profile, undefined, tools);
+        `${prompt}${recoveryBrief}${workerToolPrompt(tools)}`, profile, undefined, tools);
       lane.coder_summary = coderReport.trim() || undefined; save(record, config);
       checkHeartbeat();
       if (!lane.commit_refs) await capture(config, record, lane);
@@ -4980,6 +5474,10 @@ export async function resumeRecord(config: Config, record: RunRecord, ui: UIOps,
     record.error = undefined;
     save(record, config);
   }
+  // A timed-out coder task is still assigned/coding; checked recovery requires a
+  // quiescent task. Preserve and release it before any checkpoint repair or launch.
+  try { await releaseAuthorizedTimedOutCoderTasks(config, record); }
+  catch (error) { record.error = cleanError(error); save(record, config); throw error; }
   await reconcileResumeCheckpointsOrPause(config, record,
     retry ? () => recoverResumeCheckpoints(config, record, reason, humanSource) : undefined);
   for (const worker of cancelled) worker.attempt!.retry_authorized = true;
@@ -5482,10 +5980,15 @@ export async function workflowStatus(config: Config, repo: string, id?: string) 
       output_set: record.graph?.graph.output !== undefined,
       ...(record.graph && !record.graph.graph.output && record.graph.waiting?.kind === "batch"
         ? { warning: "The graph has no output node; set one with continue when the final assignment exists." } : {}),
-      capacity_waits: record.capacity_waits ?? {}, validation_command: record.spec.validation_command, workers: Object.fromEntries(Object.entries(record.workers)
+      capacity_waits: record.capacity_waits ?? {}, validation_command: record.spec.validation_command,
+      salvaged_work: Object.values(record.salvaged_work ?? {}), incomplete_reviews: Object.values(record.incomplete_reviews ?? {}),
+      workers: Object.fromEntries(Object.entries(record.workers)
         .map(([label, worker]) => [label, { role: worker.job_role ?? worker.role, log: worker.log,
+          attempt_id: worker.attempt?.id ?? null,
           started_at: worker.started_at, ms: workerTime(worker).ms, tool_calls:countWorkerToolCalls(worker.log) ?? null, tool_telemetry:countWorkerToolCalls(worker.log)===undefined?"unavailable":"observed", running: Boolean(worker.pid && !worker.finished && running(worker)), process_identity:worker.attempt?.receipt && existsSync(worker.attempt.receipt)?"terminal-receipt":worker.pid && liveWorkers.has(worker.pid)?"owned-child":"unverified-observation",
-          finished: worker.finished, outcome: worker.attempt?.result?.outcome }])) };
+          finished: worker.finished, outcome: worker.attempt?.result?.outcome,
+          salvage: worker.attempt ? record.salvaged_work?.[worker.attempt.id] ?? null : null,
+          incomplete_review: worker.attempt ? record.incomplete_reviews?.[worker.attempt.id] ?? null : null }])) };
   }
   const intent = readIntent(config, repo);
   return { repository: repo, pending_setup: intent ? { run_id: intent.run_id, harness: intent.harness ?? "omp", goal: intent.spec.goal } : undefined, runs };
@@ -5781,7 +6284,7 @@ export default function tesselateExtension(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "tesselate_feature_workflow",
     label: "Manage Tesselate workflows",
-    description: "Manage a driver-authored Tesselate run: attach or detach a driver with a reason; continue a batch or decision; await a state (needs-driver, needs-approval, needs-retry, finished, stopped, failed) instead of polling; resume with retry when validation was interrupted; publish a completed run to a human-readable branch; approve-publish; repair operational gates and verified probe receipts as the attached Driver; reconcile a stale record; or steer a live worker with STOP_AND_REPORT, NARROW_SCOPE, or RETURN_VERDICT. Inspect, save, and revise workflow templates here too.",
+   description: "Manage a driver-authored Tesselate run: attach or detach a driver with a reason; continue a batch or decision; await a state (needs-driver, needs-approval, needs-retry, finished, stopped, failed) instead of polling; resume with retry when validation was interrupted; inspect preserved timed-out coder work or restore it with an explicit attempt_id after attaching the Driver; publish a completed run to a human-readable branch; approve-publish; repair operational gates and verified probe receipts as the attached Driver; reconcile a stale record; or steer a live worker with STOP_AND_REPORT, NARROW_SCOPE, or RETURN_VERDICT. Inspect, save, and revise workflow templates here too.",
     parameters: pi.zod.object({
       action: pi.zod.string(), reference: pi.zod.string().optional(), name: pi.zod.string().optional(),
       run_id: pi.zod.string().optional(), workflow_graph: pi.zod.string().optional(),
@@ -5795,6 +6298,7 @@ export default function tesselateExtension(pi: ExtensionAPI): void {
       review_seconds: pi.zod.number().optional(), worker_seconds: pi.zod.number().optional(),
       retry_timed_out: pi.zod.array(pi.zod.string()).optional(), attempts_per_label: pi.zod.number().optional(),
       review_quorum: pi.zod.number().optional(),
+      attempt_id: pi.zod.string().optional(), paths: pi.zod.array(pi.zod.string()).optional(),
     }),
     async execute(_id, params, _signal, _update, ctx) {
       const reply = (text: string, isError = false, details?: { completedRunId: string }) =>
@@ -5807,6 +6311,12 @@ export default function tesselateExtension(pi: ExtensionAPI): void {
           const settings = readRepoSettings(repo);
           return reply([...settings.workflows.keys(), ...listWorkflowTemplates(repo)].map(name =>
             name === "standard" || name === "compare" ? `${name}@1 (built-in)` : name).join("\n"));
+        }
+        if (action === "salvage") {
+          if (!record) throw new Error("Supply run_id to inspect or restore preserved work.");
+          if (!params.attempt_id) return reply(JSON.stringify(salvageInventory(record), null, 2));
+          if (!record.driver || record.driver.detached_at) throw new Error("Attach a Driver before restoring preserved work.");
+          return reply(JSON.stringify(restoreRecordSalvage(record, { attempt_id: params.attempt_id, paths: params.paths }), null, 2));
         }
         if (action === "inspect") {
           if (!reference) throw new Error("Specify a template reference to inspect.");
@@ -5879,7 +6389,7 @@ export default function tesselateExtension(pi: ExtensionAPI): void {
           return reply(`${completionSummary(resumed)}\nReport this result to the user. Do not start another run or modify files unless the user asks.`,
             false, resumed.phase === "done" ? { completedRunId: resumed.run_id } : undefined);
         }
-        if (action !== "continue") throw new Error("Actions: list, inspect, save, revise, attach, detach, continue, await, publish, approve-publish, repair, reconcile, steer, resume.");
+        if (action !== "continue") throw new Error("Actions: list, inspect, save, revise, attach, detach, continue, await, salvage, publish, approve-publish, repair, reconcile, steer, resume.");
         if (!record) throw new Error("Choose an unfinished driver-authored run to continue.");
         return workflowReply(await continueWorkflow(config, record, ctx.ui, {
           batch: workflow_graph === undefined ? undefined : JSON.parse(workflow_graph), decision, reason,

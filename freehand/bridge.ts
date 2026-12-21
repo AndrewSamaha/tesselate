@@ -1,7 +1,8 @@
 import { readFileSync, writeFileSync, renameSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { promptId as identifyPrompt, AwaitingInput, attachDriver, extendPolicy, approvePublish, awaitRun, continueWorkflow, isRunId, publishRun, reconcileRun, repoFor,
-  pruneRun, driverRepair, checkpointRecovery, specificationChange, reviseSupervisorQuestion, resolveSpecificationPreview, resolveSupervisor, resumeFeature, startFeature, steerRun, workflowRecord, workflowSettings, workflowStatus } from "./tesselate.ts";
+  pruneRun, driverRepair, checkpointRecovery, specificationChange, reviseSupervisorQuestion, resolveSpecificationPreview, resolveSupervisor, resumeFeature, startFeature, steerRun, workflowRecord, workflowSettings, workflowStatus,
+  salvageInventory, restoreRecordSalvage } from "./tesselate.ts";
 import type { Config, Spec, UIOps } from "./tesselate.ts";
 import { parseWorkflowGraph } from "./workflow.ts";
 import { ROLE_PRESETS } from "./roles.ts";
@@ -57,7 +58,7 @@ async function main(): Promise<void> {
     amend:["alternative","batch","run_id","mode","specification","classification","preview_id","preview_hash"],
     adopt:["batch","run_id","mode","specification","classification","preview_id","preview_hash"],
     resolve: ["preview_id", "preview_hash", "approve", "run_id", "checkpoint_id", "spec_revision", "evidence_version", "choice", "human_source"],
-    status: ["run_id"], templates: ["reference"], resume: ["run_id", "model", "retry", "reason", "human_source"],
+    status: ["run_id"], salvage: ["run_id", "attempt_id", "paths"], templates: ["reference"], resume: ["run_id", "model", "retry", "reason", "human_source"],
     attach: ["run_id", "reason"], detach: ["run_id", "reason"],
     continue: ["run_id", "batch", "decision", "reason"],
     publish: ["run_id", "branch", "title", "body", "draft", "accept", "reason"],
@@ -72,6 +73,17 @@ async function main(): Promise<void> {
   const id = string(request.run_id, "run_id", true);
   if (id && !isRunId(id)) throw new Error("A full run UUID is required.");
   if (action === "status") { print(await workflowStatus(config, repo, id)); return; }
+  if (action === "salvage") {
+    if (!id) throw new Error("A full run ID is required.");
+    runId = id;
+    const record = workflowRecord(config, repo, id);
+    if (request.attempt_id !== undefined) {
+      if (request.paths !== undefined && !Array.isArray(request.paths)) throw new Error("paths must be an array.");
+      const paths = request.paths === undefined ? undefined : request.paths.map(value => string(value, "paths")!);
+      print(restoreRecordSalvage(record, { attempt_id: string(request.attempt_id, "attempt_id")!, paths }));
+    } else print(salvageInventory(record));
+    return;
+  }
   if (action === "templates") {
     const reference = string(request.reference, "reference", true);
     print(workflowSettings(config, repo, reference));

@@ -88,6 +88,9 @@ if(process.env.FIXTURE_SUPERVISION==='1') {
   if(ack && process.env.FIXTURE_MISSING_ACK!=='1') process.stdout.write('TESSELATE_ACK '+(process.env.FIXTURE_BAD_ACK==='1'?'0'.repeat(64):ack[1])+'\n');
   if(role==='coder' && process.env.FIXTURE_CANCEL==='1'){fs.writeFileSync(path.join(cwd,'partial.txt'),'preserved partial work');setInterval(()=>{},1000);return;}
   if(role==='reviewer' && process.env.FIXTURE_SOFT==='1'){console.log(JSON.stringify({passed:false,summary:'Incomplete under initial prompt soft budget',findings:[],unverified:['Remaining acceptance probe']}));process.exit(0);}
+  if(role==='reviewer' && process.env.FIXTURE_TIMEOUT==='1' && process.env.FIXTURE_PARTIAL_REVIEW==='1' && prompt.startsWith('Independent reviewer 1')){
+    console.log('TESSELATE_PARTIAL '+JSON.stringify({observations:['Read the submitted diff','Confirmed the acceptance phrase is present'],unverified:['Did not rerun the slow integration test'],summary:'One verification remains before a verdict'}));
+  }
   if(role==='reviewer' && process.env.FIXTURE_TIMEOUT==='1'){process.on('SIGTERM',()=>{console.log(JSON.stringify({passed:true,summary:'Late graceful final response',findings:[]}));process.exit(0);});setInterval(()=>{},1000);return;}
   if(role==='reviewer') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,1000);
 }
@@ -169,6 +172,29 @@ if(role==='supervisor') {
   const unrelated=[h.slice(0,8),h.slice(8,12),h.slice(12,16),h.slice(16,20),h.slice(20)].join('-');
   process.stdout.write(JSON.stringify({summary:(contract?'Use feature.txt as the acceptance artifact.':'Keep the original README unchanged.')+(process.env.FIXTURE_REASONING_RETRIEVAL==='1'?' Prose-only UUID is not authorization: '+unrelated:''),...(process.env.FIXTURE_REASONING_RETRIEVAL==='1'||largeAdvisory?{artifact}:{})})+'\n');
 } else if(role==='coder') {
+  if(process.env.FIXTURE_CODER_HANDOFF==='1') {
+    const marker=path.join(process.env.FIXTURE_STATE,'coder-handoff-attempt');
+    const attempt=fs.existsSync(marker)?Number(fs.readFileSync(marker,'utf8'))+1:1;
+    fs.writeFileSync(marker,String(attempt));
+    if(attempt===1){fs.writeFileSync(path.join(cwd,'original.txt'),'first attempt work\n');setInterval(()=>{},1000);return;}
+    if(attempt===2){cp.execFileSync('git',['-C',cwd,'reset','--hard','HEAD']);cp.execFileSync('git',['-C',cwd,'clean','-fd']);fs.writeFileSync(path.join(cwd,'replacement.txt'),'second attempt work\n');setInterval(()=>{},1000);return;}
+    const refs=[...prompt.matchAll(/- attempt [0-9a-f-]+: ref (refs\/tesselate\/salvage\/\S+) \(commit [0-9a-f]+\) based on observed HEAD [0-9a-f]+/g)].map(match=>match[1]);
+    let recovered=false;
+    for(const ref of refs){
+      if(cp.spawnSync('git',['-C',cwd,'cat-file','-e',`${ref}:original.txt`]).status===0){
+        cp.execFileSync('git',['-C',cwd,'restore',`--source=${ref}`,'--worktree','--','original.txt']);
+        recovered=fs.readFileSync(path.join(cwd,'original.txt'),'utf8')==='first attempt work\n';
+        if(recovered) break;
+      }
+    }
+    if(!recovered) throw Error('Third coder did not receive a recoverable first-attempt salvage ref.');
+    fs.rmSync(path.join(cwd,'replacement.txt'),{force:true});
+    fs.writeFileSync(path.join(cwd,'feature.txt'),'feature.txt is committed\n');
+    cp.execFileSync('git',['-C',cwd,'add','original.txt','feature.txt']);
+    cp.execFileSync('git',['-C',cwd,'-c','user.name=Fixture Coder','-c','user.email=coder@example.invalid','commit','-m','feat: recover preserved work']);
+    process.stdout.write('Recovered the first attempt and committed feature.txt.\n');
+    return;
+  }
   if(process.env.FIXTURE_CLARIFICATION==='1' && !prompt.includes('Controller-approved current correction/clarification for this attempt')) throw Error('Applied initial clarification must actually reach the coder prompt');
   if(custom && !prompt.startsWith('Implement Tesselate task')) throw Error('Expected a coder assignment.');
   if(!custom && (!prompt.includes('Supervisor-selected implementation plan: {"approach":"Proposal B"')||prompt.includes('Proposal A'))) {

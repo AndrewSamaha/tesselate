@@ -45,7 +45,9 @@ const EVIDENCE_FIELDS = Object.freeze({
     'transport_blocker', 'first_turn_preserved', 'incomplete_passed', 'incomplete_findings',
     'incomplete_unverified', 'rejected_attempt_outcome', 'peer_verdicts', 'peer_verdicts_preserved',
     'current_round_verdicts', 'provider_calls_after_restarts', 'retry_candidates', 'remedy', 'blocked',
-    'affected_attempt_id', 'calls_used', 'calls_limit', 'remaining_calls'],
+    'affected_attempt_id', 'calls_used', 'calls_limit', 'remaining_calls',
+    'coder_timeouts', 'salvaged_attempts', 'preserved_files', 'partial_reviews',
+    'none_provided_reviews', 'delivered_contains_original', 'replacement_submitted', 'replay_inert'],
   compile: ['before_exit_code', 'after_exit_code', 'assertion_failure', 'build_error', 'inconclusive',
     'resolutions', 'unsupported_resolution_rejected'],
 });

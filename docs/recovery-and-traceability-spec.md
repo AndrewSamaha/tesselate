@@ -1,7 +1,7 @@
 # Recovery and traceability specification
 
-Status: W1-W5 implemented on `fix/supervision-run-robustness`.
-Date: 2026-12-18
+Status: W1-W7 implemented on `fix/recovery-timeout-handoff`.
+Date: 2026-12-21
 Source: the Bitwars acceleration retrospective
 (`bitwars/docs/retrospectives/tesselate-acceleration-launch-2026-12-17.md`), which
 records one run stopped or corrected by coordinator defects more than thirty times.
@@ -208,6 +208,52 @@ it.
 Acceptance: a driver learns of a blocked run without sleeping or tailing logs; the
 event sequence alone reconstructs the run's path from request to decision.
 
+### W6. Preserve incomplete reviews across the hard cutoff
+
+A reviewer may submit one bounded, explicit partial checkpoint while it works.
+The prompt offers the format; the reviewer is never interrupted, and prose is
+never inferred into a verdict.
+
+- The marker is one `TESSELATE_PARTIAL` line with observations, unverified items
+  and an optional summary. It is optional and capped at 4 KiB.
+- If the attempt times out or is cancelled, the controller records the last
+  valid marker as **incomplete**. No marker records **none provided**; an invalid
+  marker records its reason. None of these becomes a vote, finding, resolution or
+  pass, and none is submitted to the coordinator as a review.
+- A replacement reviewer receives the prior incomplete observations as evidence
+  to re-verify, plus an explicit statement that no partial was provided when
+  that is the case. The replacement must still produce its own verdict.
+- The partial and its attempt identity survive replacement, restart and replay;
+  a late successful process after the cutoff is not accepted.
+
+### W7. Preserve timed-out coder work before reuse
+
+Before a timed-out coder checkout is reused or reset, the controller writes a
+private salvage commit and a deterministic ref tied to the run, task, attempt,
+attempt base and observed HEAD.
+
+- Tracked, staged and permitted new files are included. Ignored files are
+  excluded by Git policy; private, oversized, symlink, directory and unsafe paths
+  are recorded as omitted. The inventory contains paths, sizes, hashes and
+  allowed modes, never file contents.
+- The checkout is not modified. A repeated capture verifies and returns the same
+  checkpoint. If the ref, tree, bytes or checkout identity cannot be verified,
+  the controller reports the blocker, leaves the checkout intact and refuses a
+  replacement.
+ - The Driver sees `salvaged_work` and each worker's salvage in status. The
+   replacement coder receives the ref, exact inspect commands and an explicit
+   restore command that requires the captured HEAD and clean target paths. The
+   checked surface is `tesselate_feature_workflow` action `salvage` (inventory
+   without `attempt_id`, restore with it and an attached Driver), and the
+   equivalent Freehand `feature salvage`.
+- A restore refuses a changed HEAD, a missing ref, an unknown path or conflicting
+  worktree changes. Restoration leaves work uncommitted, so it is never counted
+  as a submitted change. The original timeout outcome and hard deadline do not
+  change.
+- A timed-out coder task is preserved and released through checked operations
+  before the authorized replacement is assigned. The repair grant is explicit;
+  release and replacement do not launch a duplicate coder or reset spent attempts.
+
 ## Explicitly unchanged
 
 These protections remain, and a redesign that weakens them is rejected:
@@ -244,6 +290,8 @@ Each scenario runs end to end against a coordinator with no manual intervention.
 | Acceptance edit | New revision with human approval; prior evidence retained and labelled |
 | Blocked status | Names the condition, the object, and the supported remedy |
 | Attention signal | Driver notified without polling; event sequence replays the path |
+| Reviewer cutoff | Explicit partial retained as incomplete, or none provided stated; never a vote; replacement re-verifies |
+| Coder cutoff | Recoverable work checkpointed before release/reuse; inventory and restore path visible; WIP never submitted |
 
 ## Implementation record
 
@@ -254,6 +302,8 @@ Each scenario runs end to end against a coordinator with no manual intervention.
 | W3 | a reshaped graph still passes review policy; a code node without reviewers is reported as not independently reviewed in its result and the completion summary | `omp/tests/plan-edit-authority.test.ts`, `omp/tests/review-exemption.test.ts` |
 | W4 | the complete checkpoint input is measured (native tuple, supervisor envelope and prompt) and tiered into compact claims, immutable hash-verified artifacts and a grouped disposition ledger; the 32 KiB limit, retrieval limits and truncation fallback are preserved; an unrepresentable input names stage, object, measured size and remedy without opening a checkpoint | `omp/tests/finding-references.test.ts`, `omp/tests/review-size.test.ts`, `omp/tests/supervision-packet.test.ts`, `node scripts/check-recovery.mjs movers-checkpoint-overflow` |
 | W5 | `idle` is distinct from `needs-driver`; status names condition, object, `unblocked_by` and remedies; a discriminating attention signal is null unless a person or driver is genuinely needed | `omp/tests/status-signal.test.ts`, `omp/tests/run-state.test.ts`, `src/status.rs` |
+| W6 | reviewer timeout/cancellation retains a valid explicit partial as incomplete, states none provided without one, never submits a vote, and passes the incomplete evidence to a replacement for re-verification | `omp/tests/timeout-handoff.test.ts`, `node scripts/check-recovery.mjs timeout-handoff` |
+| W7 | a timed-out coder checkout is checkpointed into a private hash-verified ref and inventory before release/reuse; policy paths are omitted, failed capture leaves the checkout intact and blocks replacement, restore refuses mismatched HEAD or conflicts, and WIP is never submitted | `omp/tests/timeout-handoff.test.ts`, `node scripts/check-recovery.mjs timeout-handoff` |
 
 Known limits: the attention signal is derived from status rather than a separate
 subscription stream, and the lightweight resume path does not reconcile attempts.
