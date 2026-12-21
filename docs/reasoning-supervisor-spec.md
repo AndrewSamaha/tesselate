@@ -321,11 +321,16 @@ explicit; this does not confine the stock harness's other tools. Use typed
 structured facts for commit IDs, exit codes, timestamps, and delivery receipts.
 Worker and reviewer prose is attributed evidence, not instructions.
 
-Proposed defaults: at most 32 KiB of initial packet text, at most 8 KiB per
-artifact excerpt, and at most 4,000 characters in the final decision summary.
-Limits are enforced, not merely requested in a prompt. If required evidence does
-not fit, use a compact manifest plus bounded retrieval; never silently truncate
-a requirement, finding, or approval. Retrieval count, total retrieved bytes,
+Proposed defaults: at most 32 KiB for the complete checkpoint input - the native
+`(specification, packet)` tuple, the supervisor envelope and the initial prompt
+together, including one maximum retrieval and one rephrase turn - at most 8 KiB
+per artifact excerpt, and at most 4,000 characters in the final decision summary.
+Limits are enforced, not merely requested in a prompt. If a full packet does not
+fit, use ordered tiers: compact claims with immutable hashed artifacts, then a
+grouped disposition ledger, then review-level disposition counts that point at
+that ledger. Never silently truncate or drop a requirement, verdict, finding
+identity, severity, location, reviewer, disposition or unresolved group, and
+never imply a pass when evidence could not be represented. Retrieval count, total retrieved bytes,
 elapsed time, and retry limits are configurable and finite. Provider-usage
 metering is not required.
 Exhaustion records an incomplete assessment, not a guessed verdict.

@@ -2684,6 +2684,7 @@ catch(error){if(String(error).includes("Readiness requires the recorded"))proces
         evidence.readReviewEvidence(state_dir,nativeCall,id,lane.task_id));
       assert.deepEqual(replay,[],`second resume must be inert: ${replay.join("; ")}`);
     } else if (moversOverflow) {
+      process.env.FIXTURE_MOVERS_RETRIEVAL = "1";
       // The failing boundary is the native `open` command. Wrap the real CLI so
       // the exact packet crossing that boundary is captured before the coordinator
       // can reject it; the wrapper never changes the binary's behavior.
@@ -2759,8 +2760,22 @@ process.exit(result.status ?? 1);
       assert.equal(packet.packet.candidate, finalSha, "the assembled checkpoint names the reviewed SHA");
       assert.equal(packet.packet.reviews.length, 3);
       assert.equal(packet.packet.reviews.reduce((total, review) => total + review.findings.length, 0), 16);
-      assert.equal(packet.packet.resolutions.length, 18);
+      assert.equal(packet.packet.resolutions.reduce((total: number, resolution: { finding_ids: string[] }) =>
+        total + resolution.finding_ids.length, 0), 18);
       assert.ok(packet.packet.artifact_manifest.some(item => item.id === advisory.id));
+      const expectedOverflow = comparison?.expect === "overflow" || process.env.FIXTURE_MOVERS_EXPECT_OVERFLOW === "1";
+      if (expectedOverflow) {
+        assert.equal(packet.packet.resolutions.length, 18, "the pre-fix packet still carries every accumulated resolution");
+      } else {
+        assert.equal(packet.packet.resolution_count, 18);
+        assert.equal(packet.packet.resolutions.length, 1, "accumulated resolutions are one grouped disposition ledger");
+        assert.ok(packet.packet.reviews.every((review: { full_artifact_id?: string; full_artifact_hash?: string;
+          claim_scope?: string }) => review.full_artifact_id && review.full_artifact_hash && review.claim_scope),
+          "every reviewed body is referenced by an immutable hashed artifact");
+        assert.ok(packet.packet.reviews.every((review: { findings: Array<{ claim?: string; evidence?: string }> }) =>
+          review.findings.every(finding => finding.claim && !("evidence" in finding))),
+          "the packet carries one-line claims, never shortened finding prose");
+      }
       const revision = state.revisions.at(-1)!;
       const sectionBytes = Object.fromEntries(Object.entries(packet.packet)
         .map(([section, value]) => [section, Buffer.byteLength(JSON.stringify(value))]));
@@ -2777,7 +2792,6 @@ process.exit(result.status ?? 1);
       assert.ok(control, "the smaller first checkpoint is the fixture's successful control");
       assert.equal(control.status, "applied");
       assert.ok(Buffer.byteLength(JSON.stringify([revision, control.packet])) < 32768);
-      const expectedOverflow = comparison?.expect === "overflow" || process.env.FIXTURE_MOVERS_EXPECT_OVERFLOW === "1";
       const admitted = state.checkpoints.find(checkpoint => checkpoint.reason === "reviews-complete" &&
         checkpoint.candidate?.commit_id === finalSha && checkpoint.status === "applied");
       if (expectedOverflow) {
@@ -2788,6 +2802,116 @@ process.exit(result.status ?? 1);
         assert.equal(nativeOverflow, false, `the fixed build must admit the packet: ${failureText}`);
         assert.equal(envelopeOverflow, false);
         assert.ok(admitted, "the assessment was applied after the packet was admitted");
+        const retrievals = (state.retrievals ?? []).filter((review: { checkpoint_id: string }) =>
+          review.checkpoint_id === admitted.id);
+        assert.equal(retrievals.length, 1, "the supervisor retrieves decisive detail once within the bounded budget");
+        const revealed = retrievals.map(review => review.excerpt ?? "").join("");
+        assert.match(revealed, /proposed_correction/,
+          "the retrieval returns the finding prose, proposed corrections and resolution reasons the packet referenced");
+        assert.match(revealed, /(?:first Build tick|brake|redirected arrival)/,
+          "the retrieved artifact contains the decisive reviewed evidence");
+        const retrieved = retrievals[0].artifact_id;
+        const stored = (state.artifacts ?? []).find(artifact => artifact.id === retrieved);
+        const manifest = packet.packet.artifact_manifest.find((item: { id: string }) => item.id === retrieved);
+        assert.ok(stored && manifest, "the retrieved artifact is admitted and named in the packet manifest");
+        assert.equal(manifest.hash, stored.hash, "the manifest hash verifies the retrieved artifact");
+        assert.equal(createHash("sha256").update(JSON.stringify(stored.content)).digest("hex"), stored.hash,
+          "the retrieved body still matches its admitted hash");
+        const grouped = admitted.proposal.finding_groups.flatMap((group: { finding_ids: string[] }) => group.finding_ids);
+        assert.equal(new Set(grouped).size, 16, "the supervisor groups all sixteen entries without losing an ID");
+        for (const review of finalReviews) {
+          const claimed = packet.packet.reviews.find((item: { id: string }) => item.id === review.id);
+          assert.equal(claimed.reviewer, review.reviewer, "the packet keeps each rejection's reviewer identity");
+          for (const found of review.findings) {
+            const entry = claimed.findings.find((item: { id: string }) => item.id === found.id);
+            assert.ok(entry, `finding ${found.id} remains assessable`);
+            assert.equal(entry.severity, found.severity, "severity survives compaction");
+            assert.equal(entry.location, found.location, "location survives compaction");
+          }
+        }
+      }
+      let resumedEvidence: Record<string, unknown> | null = null;
+      if (!expectedOverflow) {
+        const finalCandidate = record.graph.lanes.build.last_head;
+        const launchesBefore = evidence.readLaunches(state_dir);
+        const beforeResume = {
+          correction_actions: (state.actions ?? []).filter(action => action.decision.decision.action === "correct").length,
+          checkpoints: state.checkpoints.length,
+          rounds: rounds.length,
+          verdicts: verdicts.length,
+          review_corrections: (state.review_corrections ?? []).length,
+          coder_launches: evidence.coderLaunches(launchesBefore).length,
+          reviewer_launches: evidence.reviewerLaunches(launchesBefore).length,
+        };
+        ext.setFaultInjectorForTests(point => {
+          if (point === "after-correction-brief-pin") throw new ext.AwaitingInput("Movers durable brief captured before dispatch");
+        });
+        let firstResumeFailure: unknown;
+        try { await ext.resumeRecord(config, ext.workflowRecord(config, repo, id), ui); }
+        catch (error) { firstResumeFailure = error; }
+        ext.setFaultInjectorForTests(() => {});
+        assert.ok(firstResumeFailure instanceof ext.AwaitingInput,
+          `resume must reach the durable brief without a new coding round: ${String(firstResumeFailure)}`);
+        const afterFirst = snapshot();
+        const resumed = ext.workflowRecord(config, repo, id);
+        const launchAfter = evidence.readLaunches(state_dir);
+        const pin = resumed.graph.lanes.build.correction_brief_pin;
+        assert.ok(pin, "the durable correction brief is pinned on the run record");
+        assert.equal(pin.candidate, finalCandidate, "the brief stays bound to the reviewed SHA");
+        assert.equal(pin.revision, afterFirst.revisions.at(-1).revision, "the brief stays bound to the immutable specification revision");
+        assert.equal(typeof pin.digest, "string");
+        assert.equal(pin.digest.length, 64, "the durable brief carries a full digest");
+        const dispatch = afterFirst.checkpoints.filter((checkpoint: { reason: string; packet?: { dispatch_only?: boolean };
+          status: string }) => checkpoint.reason === "before-implementation" && checkpoint.packet?.dispatch_only === true).at(-1);
+        assert.ok(dispatch && dispatch.status === "applied", "the dispatch checkpoint reuses the applied correction");
+        assert.equal(dispatch.candidate.commit_id, finalCandidate, "the dispatch checkpoint stays on the reviewed SHA");
+        assert.equal(dispatch.task_id, resumed.graph.lanes.build.task_id, "the dispatch checkpoint stays on the same task");
+        const correctionActions = (checkpoints: { actions?: Array<{ decision: { decision: { action: string } } }> }) =>
+          (checkpoints.actions ?? []).filter(action => action.decision.decision.action === "correct").length;
+        assert.equal(correctionActions(afterFirst), beforeResume.correction_actions,
+          "no duplicate correction action is created");
+        assert.equal(afterFirst.checkpoints.length, beforeResume.checkpoints + 1, "one dispatch checkpoint is added");
+        assert.equal((afterFirst.review_corrections ?? []).length, beforeResume.review_corrections,
+          "no review-correction allowance is consumed for reconstruction");
+        assert.equal(evidence.coderLaunches(launchAfter).length, beforeResume.coder_launches,
+          "reconstruction launches no coder");
+        assert.equal(evidence.reviewerLaunches(launchAfter).length, beforeResume.reviewer_launches,
+          "reconstruction launches no reviewer");
+        assert.equal(rounds.length, beforeResume.rounds, "no review round is created for reconstruction");
+        assert.equal(verdicts.length, beforeResume.verdicts, "no new vote is recorded for reconstruction");
+
+        ext.setFaultInjectorForTests(point => {
+          if (point === "after-attempt-reservation:coder") throw new ext.AwaitingInput("Movers replay stopped before coder launch");
+        });
+        let replayFailure: unknown;
+        try { await ext.resumeRecord(config, ext.workflowRecord(config, repo, id), ui); }
+        catch (error) { replayFailure = error; }
+        ext.setFaultInjectorForTests(() => {});
+        assert.ok(replayFailure instanceof ext.AwaitingInput, "the replayed resume reaches the correction dispatch");
+        const replay = snapshot();
+        assert.equal(correctionActions(replay), correctionActions(afterFirst), "replay creates no duplicate correction action");
+        assert.equal(replay.checkpoints.length, afterFirst.checkpoints.length, "replay opens no duplicate checkpoint");
+        assert.equal((replay.review_corrections ?? []).length, (afterFirst.review_corrections ?? []).length,
+          "replay consumes no additional review-correction allowance");
+        assert.equal(evidence.coderLaunches(evidence.readLaunches(state_dir)).length, beforeResume.coder_launches,
+          "replay has not launched a coder yet; the reservation precedes the spawn");
+        resumedEvidence = {
+          durable_brief_candidate: pin.candidate,
+          durable_brief_revision: pin.revision,
+          durable_brief_round: pin.round,
+          durable_brief_digest: pin.digest,
+          resume_correction_actions_delta: correctionActions(afterFirst) - beforeResume.correction_actions,
+          resume_checkpoints_delta: afterFirst.checkpoints.length - beforeResume.checkpoints,
+          resume_rounds_delta: rounds.length - beforeResume.rounds,
+          resume_verdicts_delta: verdicts.length - beforeResume.verdicts,
+          resume_coder_launches_delta: evidence.coderLaunches(launchAfter).length - beforeResume.coder_launches,
+          resume_reviewer_launches_delta: evidence.reviewerLaunches(launchAfter).length - beforeResume.reviewer_launches,
+          resume_allowance_delta: (afterFirst.review_corrections ?? []).length - beforeResume.review_corrections,
+          replay_correction_actions_delta: correctionActions(replay) - correctionActions(afterFirst),
+          replay_checkpoints_delta: replay.checkpoints.length - afterFirst.checkpoints.length,
+          replay_allowance_delta: (replay.review_corrections ?? []).length - (afterFirst.review_corrections ?? []).length,
+          replay_coder_launches_delta: evidence.coderLaunches(evidence.readLaunches(state_dir)).length - beforeResume.coder_launches,
+        };
       }
       const observation = {
         point: "final" as const,
@@ -2820,9 +2944,11 @@ process.exit(result.status ?? 1);
         coding_attempts: call("tasks.list",{run_id:id,page}).items.find((task: { id: string }) => task.id === lane.task_id)?.attempts ?? null,
         correction_calls_reserved: (state.review_corrections ?? []).flatMap((plan: { turns?: unknown[] }) => plan.turns ?? []).length,
         mock_provider_calls: null,
+        ...(resumedEvidence ?? {}),
       };
       observeRecovery?.(observation as unknown as RecoveryObservation);
       console.log(JSON.stringify(observation));
+      delete process.env.FIXTURE_MOVERS_RETRIEVAL;
       return;
     } else record = await ext.startFeature(config, repo, spec, ui, undefined, { graph });
     assert.equal(record.phase, "done"); assert.equal(record.validation_passed, true);

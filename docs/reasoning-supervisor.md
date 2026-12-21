@@ -428,8 +428,11 @@ new implementation run and not permission to fabricate a pass.
   are immutable, hashed artifacts with stable IDs; a decision packet carries
   candidate identity, verdicts, finding IDs, severity, location and short claims, and
   the supervisor retrieves supporting prose by ID within explicit bounds. An oversized
-  review is condensed by its author or admitted whole; it is never truncated. A packet
-  distinguishes a failing check from one that never ran.
+  review is condensed by its author or admitted whole; it is never truncated. The
+  complete input is measured before a checkpoint opens; when it crosses a ceiling the
+  packet degrades in ordered tiers (compact claims, grouped disposition ledger,
+  review-level counts) without dropping a verdict, finding identity or unresolved
+  group. A packet distinguishes a failing check from one that never ran.
 - A separate runner owns its child process group and absolute deadline, including
   after controller death. Its private terminal receipt pins attempt and log hash.
   Graceful zero-exit output after timeout remains timed out. Recovery does not
@@ -497,7 +500,10 @@ prerequisite prose. It includes contributing task heads that are ancestors of
 the delivered candidate, with review IDs, round IDs, candidate bindings, authors,
 required counts and actual verdicts. Missing/stale rounds, failed or unverified
 checks and insufficient distinct non-author passes block before a model launch.
-The normal 32 KiB packet limit remains; evidence is not silently truncated.
+The normal 32 KiB limit remains for the native tuple, supervisor envelope and
+prompt together; evidence is not silently truncated. A genuinely unrepresentable
+input names the stage, affected run/task/round/SHA, measured bytes, limit and safe
+remedy, and admits no proposal.
 
 The Driver may request reassessment of an applied stop while preserving the
 original packet, decision and spent attempt. A pending replacement readiness

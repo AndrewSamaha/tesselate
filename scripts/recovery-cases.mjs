@@ -211,6 +211,7 @@ export const cases = new Map([
     ],
   }],
   ['movers-checkpoint-overflow', {
+    group: 'checkpoint-overflow',
     expect: 'admitted',
     describe: observation => `${observation.failing_boundary}, ${observation.native_bytes} native bytes, ${observation.final_findings} findings, ${observation.prior_resolutions} resolutions`,
     checks: [
@@ -231,6 +232,23 @@ export const cases = new Map([
           && observation.native_bytes > observation.packet_limit_bytes)),
       check('admission leaves the boundary clear', observation => observation.recovery_outcome !== 'admitted'
         || (observation.failing_boundary === 'none' && observation.admitted_checkpoint === true)),
+      check('resume reuses the saved rejections without another coder, reviewer, vote or allowance',
+        observation => observation.recovery_outcome !== 'admitted'
+          || (observation.resume_coder_launches_delta === 0 && observation.resume_reviewer_launches_delta === 0
+            && observation.resume_rounds_delta === 0 && observation.resume_verdicts_delta === 0
+            && observation.resume_allowance_delta === 0 && observation.resume_correction_actions_delta === 0)),
+      check('the durable brief stays on the same run, task, round and SHA',
+        observation => observation.recovery_outcome !== 'admitted'
+          || (observation.durable_brief_candidate === observation.delivered_sha
+            && Number.isInteger(observation.durable_brief_revision)
+            && Number.isInteger(observation.durable_brief_round)
+            && typeof observation.durable_brief_digest === 'string'
+            && observation.durable_brief_digest.length === 64
+            && observation.resume_checkpoints_delta === 1)),
+      check('replay creates no duplicate correction action, checkpoint or allowance',
+        observation => observation.recovery_outcome !== 'admitted'
+          || (observation.replay_correction_actions_delta === 0 && observation.replay_checkpoints_delta === 0
+            && observation.replay_allowance_delta === 0 && observation.replay_coder_launches_delta === 0)),
     ],
   }],
   ['response-bound', {
@@ -271,6 +289,7 @@ export const groups = [
   { id: 'compile-failure', outcome: 'Compile failure', cases: ['probe-build-failure', 'probe-assertion'] },
   { id: 'invalid-implementation', outcome: 'Invalid implementation', cases: ['oracle-missed-defect', 'oracle-validation-blocks'] },
   { id: 'exhausted-budget', outcome: 'Exhausted budget', cases: ['response-bound'] },
+  { id: 'checkpoint-overflow', outcome: 'Checkpoint overflow', cases: ['movers-checkpoint-overflow'] },
 ];
 export const defaultSelection = ['response-auto', 'verdict-unrepairable'];
 export const extendedSelection = groups.flatMap(group => group.cases);

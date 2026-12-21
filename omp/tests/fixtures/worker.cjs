@@ -93,6 +93,16 @@ if(process.env.FIXTURE_SUPERVISION==='1') {
 }
 if(role==='supervisor') {
   const packet=JSON.parse(prompt.split('Current immutable specification and scoped evidence: ')[1].split('\n')[0]);
+  // The Movers incident proves the referenced body is retrievable without
+  // re-running a reviewer: request the first rejection's artifact, then decide.
+  if(process.env.FIXTURE_MOVERS_RETRIEVAL==='1' && packet.evidence.reason==='reviews-complete'
+    && !prompt.includes('proposed_correction')) {
+    const review=(packet.evidence.reviews ?? []).find(item=>item.full_artifact_id && item.findings?.length);
+    if(review) {
+      console.log(JSON.stringify({retrieval_request:{artifact_id:review.full_artifact_id,offset:0,length:8192}}));
+      process.exit(0);
+    }
+  }
   if(process.env.FIXTURE_REASONING_RETRIEVAL==='1' && packet.evidence.artifact_manifest.length) {
     const parts=process.env.FIXTURE_RETRIEVAL_NOTES==='1'?7:3;
     const known=Array.from({length:parts},(_,i)=>'Handoff part '+i+' verified').filter(marker=>prompt.includes(marker));

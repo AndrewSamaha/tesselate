@@ -490,10 +490,25 @@ assert.match(unmetObservations("movers-checkpoint-overflow", missingControl, { o
 const missingSections = { ...moversFinal, packet_sections: {} };
 assert.match(unmetObservations("movers-checkpoint-overflow", missingSections, { observations: [missingSections], replay: null }).join("; "),
   /spec and packet sections/);
-const admitted = { ...moversFinal, recovery_outcome: "admitted", failing_boundary: "none", admitted_checkpoint: true };
+const admitted = { ...moversFinal, recovery_outcome: "admitted", failing_boundary: "none", admitted_checkpoint: true,
+  durable_brief_candidate: moversFinal.delivered_sha, durable_brief_revision: 1, durable_brief_round: 3,
+  durable_brief_digest: "b".repeat(64), resume_checkpoints_delta: 1,
+  resume_correction_actions_delta: 0, resume_coder_launches_delta: 0, resume_reviewer_launches_delta: 0,
+  resume_rounds_delta: 0, resume_verdicts_delta: 0, resume_allowance_delta: 0,
+  replay_correction_actions_delta: 0, replay_checkpoints_delta: 0, replay_allowance_delta: 0,
+  replay_coder_launches_delta: 0 };
 assert.deepEqual(unmetObservations("movers-checkpoint-overflow", admitted, { observations: [admitted], replay: null }), []);
 const admittedWithoutCheckpoint = { ...admitted, admitted_checkpoint: false };
 assert.match(unmetObservations("movers-checkpoint-overflow", admittedWithoutCheckpoint,
   { observations: [admittedWithoutCheckpoint], replay: null }).join("; "), /admission leaves the boundary clear/);
+const admittedWithNewCoder = { ...admitted, resume_coder_launches_delta: 1 };
+assert.match(unmetObservations("movers-checkpoint-overflow", admittedWithNewCoder,
+  { observations: [admittedWithNewCoder], replay: null }).join("; "), /resume reuses the saved rejections/);
+const admittedWithStaleBrief = { ...admitted, durable_brief_candidate: "b".repeat(40) };
+assert.match(unmetObservations("movers-checkpoint-overflow", admittedWithStaleBrief,
+  { observations: [admittedWithStaleBrief], replay: null }).join("; "), /durable brief stays on the same run/);
+const admittedWithReplayAction = { ...admitted, replay_correction_actions_delta: 1 };
+assert.match(unmetObservations("movers-checkpoint-overflow", admittedWithReplayAction,
+  { observations: [admittedWithReplayAction], replay: null }).join("; "), /replay creates no duplicate correction action/);
 
 console.log("PASS recovery reports keep outcome categories, counters and replay deltas distinct");

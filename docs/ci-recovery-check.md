@@ -34,7 +34,8 @@ selection is computed from `git diff base...head`, not from a successful
 process exit. An unresolvable base or head fails the job instead of falling
 back to quick.
 
-The full extended selection has twelve cases in eight groups. Intentional stops
+The full extended selection has thirteen cases in nine groups, including the
+`checkpoint-overflow` regression for the Movers incident. Intentional stops
 remain expected results: `verdict-unrepairable` and `response-bound` stop,
 `verdict-truncated` idles, `probe-build-failure` stays in `coding` and
 `oracle-validation-blocks` stays in `integrating`. `oracle-missed-defect` stays
