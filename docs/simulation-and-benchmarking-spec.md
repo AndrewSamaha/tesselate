@@ -1,9 +1,10 @@
 # Tesselate simulation and benchmarking
 
 Status: the two-case quick check, schema-v2 JSON Lines report, opt-in
-ten-group extended selection, opt-in Movers comparison and paired
-baseline/candidate comparison are implemented. No new production CLI feature is
-required.
+eleven-group extended selection, opt-in Movers comparison and paired
+baseline/candidate comparison are implemented. The only production CLI addition
+is `call --params-file`, which carries paths for packets too large for one
+`argv` entry; it is exercised by the continuous run.
 
 ## Start with two tests, not a platform
 
@@ -77,9 +78,9 @@ wrapper log. This is a harness check, not a coordinator recovery case; for #45 i
 is the reminder opportunity before timeout, and it does not assert that a live
 model obeys a note or that incomplete work becomes complete.
 
-### Extended ten-group selection
+### Extended eleven-group selection
 
-`--extended` runs the ten groups below. No argument still runs only the
+`--extended` runs the eleven groups below. No argument still runs only the
 quick pair. Each row maps to a stable group and every constituent case is
 reported separately, so one failing crash variant cannot hide behind a passing
 sibling.
@@ -102,10 +103,12 @@ node scripts/check-recovery.mjs --extended --json > recovery-extended.jsonl
 | `exhausted-budget` | Exhausted budget | `response-bound` | The stop identifies the affected attempt and `correction_calls_exhausted`, reports 2 of 2 calls spent and no remaining call, offers no remedy or retry candidate, and restarting spends nothing more. |
 | `checkpoint-overflow` | Checkpoint overflow | `movers-checkpoint-overflow` | The pre-fix packet crosses the native 32 KiB boundary; the fixed packet keeps every verdict, reviewer, finding ID, severity, location and disposition, retrieves the decisive prose from a hash-verified artifact, resumes without a new coder, reviewer, vote, round, correction action or allowance, and replays without a duplicate action. |
 | `timeout-handoff` | Two-timeout handoff | `timeout-handoff` | The first coder leaves uncommitted work and times out; the second clears its checkout and times out; the third restores the first attempt from a private salvage ref. Reviewers time out once with an explicit partial and once without; only successful retries vote. Replay launches and restores nothing. |
+| `bitwars-scale` | Continuous Bitwars-scale run | `bitwars-scale` | One run ID covers the oversized rejection and corrected multi-stage start, five Foundation rounds and 23 findings, a stalled coder with a bounded retry, a controlled clock expiry and deadline-only extension, a scoped recheck of five unchanged findings, the Movers 16-entry incident with a durable-admission restart, a real revision, fresh passes, readiness and an independent oracle. The final observation carries a sanitized stage trace. |
 
 The runner starts every case in its own child process with a disposable `HOME`,
-`TMPDIR` and XDG directories, system Git configuration disabled, a 90-second
-watchdog and process-group cleanup. The fixtures create their own temporary Git
+`TMPDIR` and XDG directories, system Git configuration disabled, a bounded
+watchdog (90 seconds per case; 150 seconds for the continuous run) and
+process-group cleanup. The fixtures create their own temporary Git
 repositories, state, credentials and loopback providers. Installed bridges, live
 credentials and real projects are never used. Each case must emit a final
 structured observation; the runner checks the required fields above and fails on
@@ -129,6 +132,7 @@ PASS probe-assertion [compile-failure] 8484 ms (done): assertion control resolve
 PASS oracle-missed-defect [invalid-implementation] 3833 ms (done): readiness true, oracle detected fail
 PASS oracle-validation-blocks [invalid-implementation] 3761 ms (integrating): validation failed, oracle correctly-blocked
 PASS response-bound [exhausted-budget] 10411 ms (stopped): attempt a98dd6dc, 2/2 calls spent, 0 remain
+PASS bitwars-scale [bitwars-scale] 110010 ms (done): one run: 5 Foundation rounds, 23 findings, 16 Movers entries, delivered b58c4c9
 ```
 
 The non-terminal phases (`idle`, `coding`, `integrating`) are the expected
@@ -141,6 +145,63 @@ To rerun one constituent case or one group:
 node scripts/check-recovery.mjs crash-review
 node scripts/check-recovery.mjs --extended crash-recovery
 ```
+
+### One continuous Bitwars-scale run
+
+`bitwars-scale` is the integrated acceptance case. One durable run ID carries
+every stage; no stage resets state, creates a second run or edits SQLite:
+
+```sh
+node scripts/check-recovery.mjs bitwars-scale
+node scripts/check-recovery.mjs bitwars-scale --json > bitwars-scale.jsonl
+node scripts/check-recovery.mjs --validate-report bitwars-scale.jsonl
+```
+
+The state is the same disposable repository, supervisor ledger, review
+receipts, budget ledger and candidate history throughout:
+
+1. A 9,000-byte acceptance field is refused with the measured limit and a
+   supported remedy; no run, intent or idempotency record exists. The corrected,
+   multi-stage Foundation/Movers graph then creates exactly one run.
+2. Foundation accumulates five review rounds and 23 findings. Every correction
+   is resolved by a before-fix assertion failure and a passing post-fix probe;
+   the last round passes without claiming the five newest dispositions.
+3. One coder round stalls without progress. The bounded liveness warning fires
+   before the real three-second attempt cutoff; an attached Driver queues
+   narrower guidance, the timed-out checkout is salvaged, and one human-sourced
+   retry continues the same round.
+4. A controlled read-side clock boundary expires the run clock. Status names the
+   deadline and remedy, a detached Driver cannot extend it, a non-deadline policy
+   change is refused, and a one-hour deadline-only extension resumes without
+   changing attempts, checkpoints or the specification revision. Durable events
+   replay with their actors.
+5. A scoped recheck of the five omitted Foundation dispositions reuses the
+   unchanged SHA and launches no coder. One reviewer omits a required assessment;
+   exactly one bounded provider call supplies it, and all three reviewers confirm
+   the dispositions.
+6. Movers has three independent rejections with 16 overlapping entries, 23 prior
+   Foundation resolutions and a large retained advisory. The third verdict is
+   contradictory and its first clarification receipt truncates; one authorized
+   remaining call clarifies it, and the two peer rejections survive. The
+   correction is admitted durably, the process restarts, and the same action
+   dispatches a real revision with three fresh independent passes.
+7. Validation, independent review and the independent behavioral oracle all name
+   the exact delivered SHA. Every one of the 39 findings has a recorded
+   disposition and basis; the 21 scoped or revised findings are independently
+   reviewed and the earlier dispositions remain labeled. A second resume is
+   inert. Negative controls reject a corrupted candidate and a missing fault
+   trigger.
+
+Observed local sample: `done`, five Foundation rounds, 23 Foundation findings,
+16 Movers entries with eight overlapping locations, 23 prior resolutions, three
+provider calls, and about 110 seconds. The full stage trace, packet sizes and
+residual limits are in [the continuous run record](bitwars-scale-run.md).
+
+This case does not prove a live model obeys a prompt, that the Foundation defect
+set is exhaustive, or that Bitwars product behavior is correct. The build-failure
+rule that a compile error alone cannot resolve a finding remains covered by
+`probe-build-failure`; the continuous run's build-failure control is an oracle
+negative control, not a second coordinator correction cycle.
 
 ### Run any selection against a prebuilt target
 
@@ -690,9 +751,9 @@ observations; null evidence is never treated as zero. A well-formed failed
 record keeps its partial or empty observations. The schema is unchanged, so
 existing schema-v2 records need no format migration; validation re-runs the
 current case registry, so a record that predates a change to its case's required
-observations must be regenerated. A complete extended JSON run produced twelve
+observations must be regenerated. A complete extended JSON run produced fifteen
 parseable records, one per constituent case, and
-`VALID recovery-extended.jsonl: 12 passed, 0 failed, 12 attempted, 8 groups`.
+`VALID recovery-extended.jsonl: 15 passed, 0 failed, 15 attempted, 11 groups`.
 `bun test omp/tests/recovery-report.test.ts` validates representative records
 for normal readiness, expected refusal, exhausted budget, detected false
 readiness, crash/replay with no duplicate spend and harness failure before final

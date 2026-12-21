@@ -94,6 +94,137 @@ if(process.env.FIXTURE_SUPERVISION==='1') {
   if(role==='reviewer' && process.env.FIXTURE_TIMEOUT==='1'){process.on('SIGTERM',()=>{console.log(JSON.stringify({passed:true,summary:'Late graceful final response',findings:[]}));process.exit(0);});setInterval(()=>{},1000);return;}
   if(role==='reviewer') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,1000);
 }
+if(process.env.FIXTURE_BITWARS_SCALE==='1' && role!=='supervisor') {
+  // One continuous Bitwars-scale run: Foundation accumulates five rounds and 23
+  // findings, a scoped recheck confirms five on the unchanged SHA, then Movers
+  // raises three independent rejections with 16 overlapping entries. Every
+  // verdict below is derived from the files actually checked out; this fixture
+  // never supplies an expected coordinator outcome.
+  const marker='Prior unresolved findings for explicit reconciliation, each with a stable short reference: ';
+  const groups=prompt.includes(marker)
+    ? JSON.parse(prompt.split(marker)[1].split(/\. (?:Assess each prior finding|This is a scoped re-review)/)[0])
+    : [];
+  const scoped=/This is a scoped re-review of the unchanged submission/.test(prompt);
+  const round=Number(prompt.match(/round (\d+)/)?.[1] ?? 1);
+  const reviewer=/Independent reviewer (\d+)/.exec(prompt);
+  const reviewerIndex=reviewer?Number(reviewer[1]):1;
+  const assessment=(ref,subject)=>`Independently re-ran the scoped check for ${subject} on ${start.slice(0,7)}; the recorded disposition matches the checkout and the before/after evidence is unchanged.`;
+  if(role==='advisory') {
+    const artifact=Array.from({length:3},(_,i)=>'# Bitwars-scale advisory\n'+(i?'':'Foundation movement contract reviewed\n')
+      +'Acceleration, braking and redirected arrival remain one bounded behavior; no shared service is introduced.\n'
+      +'Handoff part '+i+' verified\n').map((part,i)=>part.padEnd(i===2?9000:8192,'.')).join('');
+    process.stdout.write(JSON.stringify({summary:'Foundation advisory: keep movement math local and verify the inclusive boundary.',artifact})+'\n');
+    return;
+  }
+  if(role==='coder') {
+    const movers=/Your assignment \(Movers/.test(prompt);
+    const briefText=prompt.split('Controller-approved current correction/clarification for this attempt (not evidence of completion): ')[1]?.split('\n')[0];
+    let actionId;
+    if(briefText) { try { actionId=JSON.parse(briefText)?.corrections?.find(c=>c.action_id)?.action_id; } catch {} }
+    const commit=(files)=>{
+      fs.writeFileSync(path.join(cwd,'foundation.txt'),files.foundation);
+      fs.writeFileSync(path.join(cwd,'shipping.cjs'),files.shipping);
+      if(files.movers!==undefined) fs.writeFileSync(path.join(cwd,'movers.cjs'),files.movers);
+      if(files.regression) {
+        fs.mkdirSync(path.join(cwd,'.tesselate-regressions'),{recursive:true});
+        fs.writeFileSync(path.join(cwd,files.regression.path),files.regression.source);
+        cp.execFileSync('git',['-C',cwd,'add',files.regression.path]);
+      }
+      cp.execFileSync('git',['-C',cwd,'add','foundation.txt','shipping.cjs',...(files.movers!==undefined?['movers.cjs']:[])]);
+      cp.execFileSync('git',['-C',cwd,'-c','user.name=Fixture Coder','-c','user.email=coder@example.invalid','commit','-qm',`feat: ${movers?'movers':'foundation'} round ${round}`]);
+      if(actionId && files.regression) process.stdout.write('TESSELATE_REGRESSION '+JSON.stringify({action_id:actionId,path:files.regression.path,command:'node '+files.regression.path})+'\n');
+      process.stdout.write(`Committed ${movers?'Movers':'Foundation'} round ${round}.\n`);
+    };
+    if(movers) {
+      const fixed='exports.advance = (position, velocity, dt) => Math.max(0, Math.min(10, position + velocity * dt));\n';
+      const broken='exports.advance = (position, velocity, dt) => position + velocity * dt;\n';
+      const regression=round>1?{path:'.tesselate-regressions/movers-clamp.cjs',
+        source:"const assert=require('node:assert/strict');\nconst {advance}=require('../movers.cjs');\nassert.equal(advance(9,2,3),10);\nassert.equal(advance(0,-5,1),0);\n"}:undefined;
+      commit({foundation:fs.existsSync(path.join(cwd,'foundation.txt'))?fs.readFileSync(path.join(cwd,'foundation.txt'),'utf8'):'',
+        shipping:fs.existsSync(path.join(cwd,'shipping.cjs'))?fs.readFileSync(path.join(cwd,'shipping.cjs'),'utf8'):'',
+        movers:round>1?fixed:broken,regression});
+      return;
+    }
+    const foundation=(note)=>`foundation=ok\n${note}`;
+    const shippingCorrect='exports.isAllowedWeight = n => Number.isFinite(n) && n >= 0 && n <= 10;\n';
+    const shippingBoundaryBug='exports.isAllowedWeight = n => Number.isFinite(n) && n >= 0 && n < 10;\n';
+    let files;
+    if(round===1) files={foundation:foundation(''),shipping:shippingBoundaryBug};
+    else if(round===2) files={foundation:foundation(''),shipping:shippingCorrect,
+      regression:{path:'.tesselate-regressions/foundation-boundary.cjs',source:"const assert=require('node:assert/strict');\nconst {isAllowedWeight}=require('../shipping.cjs');\nassert.equal(isAllowedWeight(10),true);\nassert.equal(isAllowedWeight(11),false);\n"}};
+    else if(round===3) files={foundation:foundation('clamp=inclusive\n'),shipping:shippingCorrect,
+      regression:{path:'.tesselate-regressions/foundation-clamp.cjs',source:"const assert=require('node:assert/strict');\nassert.match(require('node:fs').readFileSync(require('node:path').join(__dirname,'..','foundation.txt'),'utf8'),/clamp=inclusive/);\n"}};
+    else if(round===4) files={foundation:foundation('clamp=inclusive\nnan=reject\n'),shipping:shippingCorrect,
+      regression:{path:'.tesselate-regressions/foundation-nan.cjs',source:"const assert=require('node:assert/strict');\nassert.match(require('node:fs').readFileSync(require('node:path').join(__dirname,'..','foundation.txt'),'utf8'),/nan=reject/);\n"}};
+    else files={foundation:foundation('clamp=inclusive\nnan=reject\nsource=verified\n'),shipping:shippingCorrect,
+      regression:{path:'.tesselate-regressions/foundation-source.cjs',source:"const assert=require('node:assert/strict');\nassert.match(require('node:fs').readFileSync(require('node:path').join(__dirname,'..','foundation.txt'),'utf8'),/source=verified/);\n"}};
+    if(String(round)===process.env.FIXTURE_BITWARS_STALL_ROUND && !fs.existsSync(path.join(process.env.FIXTURE_STATE,'bitwars-stall.marker'))) {
+      fs.writeFileSync(path.join(process.env.FIXTURE_STATE,'bitwars-stall.marker'),String(round));
+      fs.writeFileSync(path.join(cwd,'partial.txt'),'uncommitted foundation work in progress\n');
+      setInterval(()=>{},1000);
+      return;
+    }
+    // The replacement owns the same checkout. Clear only the prior attempt's
+    // uncommitted probe file so the controller can capture a clean revision.
+    fs.rmSync(path.join(cwd,'partial.txt'),{force:true});
+    commit(files);
+    return;
+  }
+  const movers=fs.existsSync(path.join(cwd,'movers.cjs'));
+  const foundation=fs.existsSync(path.join(cwd,'foundation.txt'))?fs.readFileSync(path.join(cwd,'foundation.txt'),'utf8'):'';
+  let boundary=false;
+  try { const m=require(path.join(cwd,'shipping.cjs')); boundary=m.isAllowedWeight(10)===true&&m.isAllowedWeight(11)===false; } catch {}
+  let movement=false;
+  try { const m=require(path.join(cwd,'movers.cjs')); movement=m.advance(9,2,3)===10&&m.advance(0,-5,1)===0; } catch {}
+  const resolved=groups.map((group,index)=>({ref:index+1,reason:assessment(index+1,group.requirement_id??'the recorded disposition')}));
+  if(movers) {
+    if(!movement && round===1) {
+      const entries=[
+        {severity:'high',location:'src/movement/controller.rs:612',evidence:('After switching from Move to Build the first Build tick inherits the full Move velocity and moves past the anchor before the acceleration ramp applies. '+ 'The reported overshoot is 0.9 units on the test map. ').repeat(6),proposed_correction:'Reset inherited planar speed to the Build command initial speed and assert the first-tick displacement.'},
+        {severity:'high',location:'src/engine/combat.rs:358',evidence:('Same-tick combat resolves against the pre-snap position, so a melee attack can land one cell away from the committed destination. '+ 'The rendered and authoritative cells differ after the final Move. ').repeat(6),proposed_correction:'Publish the snapped position before combat and assert the exact attack cell.'},
+        {severity:'medium',location:'src/movement/brake.rs:301',evidence:('A diagonal redirect exceeds the declared lateral brake rate because the ceiling uses the pre-redirect heading. '+ 'The measured overshoot is 0.12 u/s. ').repeat(6),proposed_correction:'Derive the brake ceiling from the post-redirect heading and add a diagonal assertion.'},
+        {severity:'medium',location:'src/movement/route.rs:187',evidence:('Reverse waypoint ordering advances the segment index forward instead of backward, so the entity oscillates on the first reverse segment. '+ 'It never reaches the second waypoint. ').repeat(6),proposed_correction:'Advance by the signed segment direction and cover a two-segment reverse route.'},
+        {severity:'high',location:'src/sim/arrival.rs:214',evidence:('The simulation completes a redirected arrival at the redirect waypoint while the engine continues to the original endpoint. '+ 'The reported final positions differ by 1.4 units. ').repeat(6),proposed_correction:'Carry the original destination through the redirect and compare final positions.'},
+        {severity:'medium',location:'src/movement/formation.rs:322',evidence:('An off-axis formation slot loses its lateral offset during arrival projection and overshoots the stop point by 0.6 units. '+ 'The south-east approach reproduces it. ').repeat(6),proposed_correction:'Preserve the lateral offset in the arrival projection and add the south-east slot case.'},
+        {severity:'low',location:'tests/movement/placement.rs:58',evidence:('The placement test asserts only that the final distance is below the arrival threshold, not that the entity stopped on the correct cell. '+ 'It would not catch the boundary defect. ').repeat(6),proposed_correction:'Assert the exact cell and the final velocity for both engine and simulation.'},
+        {severity:'low',location:'docs/evidence/entity-acceleration/movers.md:31',evidence:('The regression inventory omits the reverse-route, same-tick combat and cancellation cases the submission claims. '+ 'The reported nine green cases do not cover them. ').repeat(6),proposed_correction:'Regenerate the inventory from the committed tests and name the reviewed commit.'}];
+      if(reviewerIndex===3) {
+        process.stdout.write(JSON.stringify({passed:true,summary:'Movers review found overlapping movement concerns but could not finish the verdict.',findings:[],unverified:['Boundary rerun not completed','Combat cell not checked']})+'\n');
+        return;
+      }
+      process.stdout.write('Working...\n'+JSON.stringify({passed:false,summary:'Movers review rejects the revision on overlapping movement findings.',resolved_findings:resolved,findings:entries})+'\n');
+      return;
+    }
+    process.stdout.write(JSON.stringify({passed:true,summary:'Movers review passes the revised candidate and confirms every recorded disposition.',resolved_findings:resolved,findings:[]})+'\n');
+    return;
+  }
+  const check={boundary,clamp:/clamp=inclusive/.test(foundation),nan:/nan=reject/.test(foundation),source:/source=verified/.test(foundation)};
+  const defect=!check.boundary?'boundary':!check.clamp?'clamp':!check.nan?'nan':!check.source?'source':undefined;
+  const templates={
+    boundary:{severity:'high',location:'shipping.cjs:1',evidence:'isAllowedWeight(10) does not return true or isAllowedWeight(11) does not return false; the inclusive boundary is absent.',proposed_correction:'Accept 10 and reject 11 while rejecting non-finite input.'},
+    clamp:{severity:'medium',location:'foundation.txt:1',evidence:'The foundation note does not record the clamp=inclusive contract.',proposed_correction:'Record clamp=inclusive in foundation.txt.'},
+    nan:{severity:'medium',location:'foundation.txt:2',evidence:'The foundation note does not record that non-finite input is rejected.',proposed_correction:'Record nan=reject in foundation.txt.'},
+    source:{severity:'low',location:'foundation.txt:3',evidence:'The foundation note does not record source=verified for the reviewed boundary.',proposed_correction:'Record source=verified in foundation.txt.'}};
+  if(defect) {
+    const counts={1:[2,2,2],2:[2,2,2],3:[2,2,2],4:[2,2,1]}[round]??[2,2,2];
+    const count=counts[Math.min(reviewerIndex,3)-1];
+    const findings=Array.from({length:count},(_,index)=>({...templates[defect],evidence:templates[defect].evidence+(index?` Variation ${index+1} on the same boundary.`:''),location:index?templates[defect].location.replace(/:(\d+)$/,(_,n)=>':'+(Number(n)+index)):templates[defect].location}));
+    // Round five passes the revision but leaves the five newest findings for an
+    // explicit scoped confirmation; it must not claim them resolved.
+    process.stdout.write('Working...\n'+JSON.stringify({passed:false,summary:'Foundation review rejects the current revision on the recorded contract defect.',resolved_findings:round>=2?resolved:[],findings})+'\n');
+    return;
+  }
+  if(scoped && reviewerIndex===1) {
+    // One required assessment is deliberately omitted; the bounded correction
+    // turn supplies it from the reviewer's own summary. This is the only provider
+    // call in the scoped recheck, and no coding round is launched.
+    resolved.pop();
+    process.stdout.write(JSON.stringify({passed:true,summary:'Scoped recheck confirms the unchanged Foundation behavior and the recorded dispositions.',resolved_findings:resolved,findings:[]})+'\n');
+    return;
+  }
+  process.stdout.write(JSON.stringify({passed:true,summary:'Foundation review passes the revised candidate and confirms every recorded disposition.',resolved_findings:round===5?[]:resolved,findings:[]})+'\n');
+  return;
+}
 if(role==='supervisor') {
   const packet=JSON.parse(prompt.split('Current immutable specification and scoped evidence: ')[1].split('\n')[0]);
   // The Movers incident proves the referenced body is retrievable without

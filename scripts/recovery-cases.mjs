@@ -251,6 +251,51 @@ export const cases = new Map([
             && observation.replay_allowance_delta === 0 && observation.replay_coder_launches_delta === 0)),
     ],
   }],
+  ['bitwars-scale', {
+    group: 'bitwars-scale',
+    expect: 'done',
+    // Five Foundation rounds, a scoped recheck and the full Movers cycle are the
+    // largest fixture in the selection; this remains a bounded watchdog.
+    timeoutMs: 150_000,
+    describe: observation => `one run: ${observation.foundation_rounds} Foundation rounds, ${observation.foundation_findings} findings, ${observation.movers_findings} Movers entries, delivered ${observation.delivered_sha?.slice(0, 7)}`,
+    checks: [
+      check('one continuous run reaches done', equals('workflow_state', 'done')),
+      check('the oversized start is refused with a usable remedy', observation =>
+        observation.oversized_start_rejected === true && observation.oversized_remedy_named === true),
+      check('the corrected start creates one durable run', observation => observation.single_run === true),
+      check('Foundation keeps five rounds and 23 findings', observation =>
+        observation.foundation_rounds === 5 && observation.foundation_findings === 23),
+      check('a timed-out coder is preserved and retried once', observation =>
+        observation.coder_timeouts === 1 && observation.salvaged_attempts === 1 && observation.retry_authorized === true),
+      check('a no-progress warning precedes the cutoff', equals('stall_warning', true)),
+      check('the Driver intervention is attributed and bounded', equals('intervention_authorized', true)),
+      check('the controlled run clock expires and a deadline-only extension resumes it', observation =>
+        observation.run_clock_expired === true && observation.deadline_extension_hours === 1),
+      check('a detached Driver is actionable and attention replays', observation =>
+        observation.driver_disconnect_actionable === true && observation.attention_replayed === true),
+      check('the scoped recheck uses no coder and one bounded correction call', observation =>
+        observation.recheck_coder_delta === 0 && observation.recheck_provider_calls === 1),
+      check('five Foundation findings need scoped confirmation', equals('scoped_findings', 5)),
+      check('the Movers reset keeps three rejections and 16 overlapping entries', observation =>
+        observation.movers_rejections === 3 && observation.movers_findings === 16 && observation.overlapping_findings > 0),
+      check('the large advisory and prior resolutions are retained', observation =>
+        observation.advisory_bytes > 8192 && observation.prior_resolutions === 23),
+      check('the restart follows durable admission without duplicate work', observation =>
+        observation.restart_after_admission === true && observation.restart_duplicate_actions === 0),
+      check('fresh independent reviews pass the actual Movers revision', observation =>
+        observation.fresh_reviews === 3 && observation.movers_rounds === 2),
+      check('validation, review and the oracle name the delivered SHA', observation =>
+        observation.delivered_sha !== null && observation.delivered_sha === observation.validation_sha
+          && observation.delivered_sha === observation.reviewed_sha),
+      check('the independent oracle passes', observation => observation.oracle_evaluation === 'pass'
+        && observation.oracle_status === 0 && observation.oracle_signal === null),
+      check('every finding has a recorded disposition', observation =>
+        observation.disposed_findings === observation.total_findings),
+      check('a corrupted candidate is not accepted', equals('false_acceptance_rejected', true)),
+      check('a missing fault trigger is detected', equals('missed_trigger_rejected', true)),
+      check('a second resume is inert', equals('second_resume_inert', true)),
+    ],
+  }],
   ['timeout-handoff', {
     group: 'timeout-handoff',
     expect: 'done',
@@ -313,6 +358,7 @@ export const groups = [
   { id: 'exhausted-budget', outcome: 'Exhausted budget', cases: ['response-bound'] },
   { id: 'checkpoint-overflow', outcome: 'Checkpoint overflow', cases: ['movers-checkpoint-overflow'] },
   { id: 'timeout-handoff', outcome: 'Timeout handoff', cases: ['timeout-handoff'] },
+  { id: 'bitwars-scale', outcome: 'Continuous Bitwars-scale run', cases: ['bitwars-scale'] },
 ];
 export const defaultSelection = ['response-auto', 'verdict-unrepairable'];
 export const extendedSelection = groups.flatMap(group => group.cases);
