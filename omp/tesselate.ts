@@ -1,9 +1,10 @@
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, closeSync, constants, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { accessSync, appendFileSync, closeSync, constants, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import type { Stats } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { listWorkflowTemplates, parseWorkflowGraph, producesCommit, readWorkflowTemplate, saveWorkflowTemplate, workflowDependencies } from "./workflow.ts";
 import { ROLE_PRESETS, rolePreset, rolePrompt } from "./roles.ts";
@@ -652,8 +653,8 @@ async function selectBase(repo: string, ui: UIOps, requested?: string): Promise<
   }
   return { branch, base };
 }
-function ensureWorkerEnv(): NodeJS.ProcessEnv {
-  const env = { ...process.env, TESSELATE_WORKER: "1" };
+function ensureWorkerEnv(extra?: Record<string, string>): NodeJS.ProcessEnv {
+  const env = { ...process.env, TESSELATE_WORKER: "1", ...extra };
   delete env.TESSELATE_CREDENTIAL;
   delete env.TESSELATE_CREDENTIAL_FILE;
   delete env.TESSELATE_SUPERVISOR_CREDENTIAL_FILE;
@@ -2205,13 +2206,111 @@ export function attemptBudget(input: AttemptBudgetInput): AttemptBudget {
   };
 }
 
-export function attemptBudgetPrompt(budget: AttemptBudget, snapshotPath: string): string {
+export function attemptBudgetPrompt(budget: AttemptBudget, snapshotPath: string, reminders = false): string {
   const limit = budget.limit_kind === "role"
     ? `${budget.limit_seconds}s from ${budget.limit_source}`
     : `${budget.limit_seconds}s because the ${budget.limit_kind} bound ends first (${budget.limit_source}; role allowance ${budget.role_limit_seconds}s from ${budget.role_limit_source})`;
   const soft = budget.soft_seconds === undefined ? "" : ` Soft target ${budget.soft_seconds}s is guidance, not a cutoff.`;
   return `\nAttempt budget for this invocation: role ${budget.role}; hard deadline ${budget.deadline_at}; ${limit}; ${budget.remaining_seconds_at_dispatch}s remaining when this prompt was written.${soft}\n`
-    + `The runner terminates this process group at the hard deadline and output after it is not accepted. Read the immutable read-only snapshot at ${snapshotPath} while you work. A budget or policy change takes effect only on a later invocation; this attempt's cutoff is not extended or restarted.\n`;
+    + `The runner terminates this process group at the hard deadline and output after it is not accepted. Read the immutable read-only snapshot at ${snapshotPath} while you work. A budget or policy change takes effect only on a later invocation; this attempt's cutoff is not extended or restarted.`
+    + (reminders ? ` A short labeled attempt-clock note may follow a tool result as the cutoff approaches; it is advisory and never grants more time or a pass.` : "")
+    + `\n`;
+}
+
+// Reminder delivery is stock-harness only: OMP gets an explicitly loaded
+// extension (`--no-extensions` stays off discovery), Freehand gets an
+// attempt-local `bash` wrapper on PATH. Both read the same immutable snapshot.
+// Missing assets or a JS runtime disable delivery and leave the prompt and
+// snapshot from the attempt budget work as the visible fallback.
+const DEADLINE_ASSET_ROOT = dirname(fileURLToPath(import.meta.url));
+function deadlineAsset(name: string): string { return join(DEADLINE_ASSET_ROOT, name); }
+function isExecutableFile(path: string): boolean {
+  try { return statSync(path).isFile() && (accessSync(path, constants.X_OK), true); }
+  catch { return false; }
+}
+function pathEntries(): string[] { return (process.env.PATH ?? "").split(":"); }
+function deadlineJsRuntime(): string | undefined {
+  if (process.env.TESSELATE_JS_RUNTIME && isExecutableFile(process.env.TESSELATE_JS_RUNTIME)) return process.env.TESSELATE_JS_RUNTIME;
+  if (/\/(node|bun)(\.exe)?$/.test(process.execPath) && isExecutableFile(process.execPath)) return process.execPath;
+  for (const dir of pathEntries()) for (const name of ["node", "bun"]) {
+    const candidate = join(dir || ".", name);
+    if (isExecutableFile(candidate)) return candidate;
+  }
+  return undefined;
+}
+function deadlineRealBash(): string | undefined {
+  for (const dir of pathEntries()) {
+    const candidate = join(dir || ".", "bash");
+    if (isExecutableFile(candidate)) return candidate;
+  }
+  for (const candidate of ["/bin/bash", "/usr/bin/bash"]) if (isExecutableFile(candidate)) return candidate;
+  return undefined;
+}
+function shellQuote(value: string): string { return `'${value.replaceAll("'", `'\\''`)}'`; }
+// Only the outer `bash -lc` Freehand runs per tool call reaches this wrapper:
+// it removes its own directory from PATH and the attempt variables before
+// handing control to the real bash, and nested shells therefore bypass it.
+export function freehandClockWrapper(realBash: string): string {
+  return `#!/bin/sh
+# Tesselate attempt clock for Freehand: run the command unchanged, then let the
+# attempt-local helper deliver one labeled note after normal completion.
+shim_dir=$(CDPATH= cd "$(dirname "$0")" 2>/dev/null && pwd) || shim_dir=.
+real_bash=${shellQuote(realBash)}
+if [ ! -x "$real_bash" ]; then
+  real_bash=
+  old_ifs=$IFS; IFS=:
+  for dir in $PATH; do
+    [ -n "$dir" ] || dir=.
+    [ "$dir" = "$shim_dir" ] && continue
+    if [ -x "$dir/bash" ]; then real_bash=$dir/bash; break; fi
+  done
+  IFS=$old_ifs
+fi
+[ -n "$real_bash" ] || real_bash=/bin/bash
+clean_path=
+old_ifs=$IFS; IFS=:
+for dir in $PATH; do
+  [ -n "$dir" ] || dir=.
+  [ "$dir" = "$shim_dir" ] && continue
+  clean_path=\${clean_path:+$clean_path:}$dir
+done
+IFS=$old_ifs
+PATH=$clean_path
+export PATH
+runtime=\${TESSELATE_DEADLINE_RUNTIME-}
+shim=\${TESSELATE_DEADLINE_SHIM-}
+if [ -n "$runtime" ] && [ -n "$shim" ] && [ -f "$shim" ] && [ -x "$runtime" ]; then
+  exec "$runtime" "$shim" "$real_bash" "$@"
+fi
+exec "$real_bash" "$@"
+`;
+}
+type ReminderSetup = { env: Record<string, string>; omp_args: string[]; available: boolean };
+export function prepareAttemptReminders(record: Pick<RunRecord, "harness">, worker: Pick<Worker, "log" | "attempt">): ReminderSetup | undefined {
+  const attempt = worker.attempt;
+  if (!attempt?.budget || !attempt.budget_path) return undefined;
+  const statePath = `${worker.log}.reminders.json`;
+  const env: Record<string, string> = {
+    TESSELATE_ATTEMPT_BUDGET: attempt.budget_path,
+    TESSELATE_ATTEMPT_REMINDERS: statePath,
+  };
+  if (record.harness === "freehand") {
+    const modulePath = deadlineAsset("deadline.mjs");
+    const shimPath = deadlineAsset("deadline-shim.mjs");
+    const runtime = deadlineJsRuntime();
+    const realBash = deadlineRealBash();
+    if (!existsSync(modulePath) || !existsSync(shimPath) || !runtime || !realBash) return { env, omp_args: [], available: false };
+    const dir = join(dirname(worker.log), `reminder-${attempt.id}`);
+    try {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      writeFileSync(join(dir, "bash"), freehandClockWrapper(realBash), { mode: 0o700, flag: "wx" });
+    } catch { return { env, omp_args: [], available: false }; }
+    return { env: { ...env, PATH: `${dir}:${process.env.PATH ?? ""}`,
+      TESSELATE_DEADLINE_RUNTIME: runtime, TESSELATE_DEADLINE_SHIM: shimPath }, omp_args: [], available: true };
+  }
+  const extensionPath = deadlineAsset("deadline-reminder.mjs");
+  if (!existsSync(extensionPath) || !existsSync(deadlineAsset("deadline.mjs"))) return { env, omp_args: [], available: false };
+  return { env, omp_args: ["-e", extensionPath], available: true };
 }
 
 export type DeadlineStatus = {
@@ -2380,8 +2479,11 @@ async function launchWorker(record: RunRecord, config: Config, label: string, ro
       worker.attempt.budget.remaining_seconds_at_dispatch = Math.max(0,
         Math.floor((Date.parse(worker.attempt.budget.deadline_at) - Date.now()) / 1000));
       worker.attempt.budget_path = `${worker.log}.budget.json`;
-      prompt += attemptBudgetPrompt(worker.attempt.budget, worker.attempt.budget_path);
     }
+    // The immutable snapshot exists before spawn; delivery reads it, never a
+    // second timer or the prospective limits a retry would receive.
+    const reminders = worker.attempt.budget ? prepareAttemptReminders(record, worker) : undefined;
+    if (worker.attempt.budget) prompt += attemptBudgetPrompt(worker.attempt.budget, worker.attempt.budget_path, reminders?.available === true);
     worker.attempt.prompt_hash = createHash("sha256").update(prompt).digest("hex");
     worker.attempt.prompt_path = `${worker.log}.request.json`;
     if (record.spec.supervision?.enabled && worker.attempt.manifest_hash) {
@@ -2395,6 +2497,7 @@ async function launchWorker(record: RunRecord, config: Config, label: string, ro
     const binary = freehand ? "freehand" : "omp";
     const args = freehand ? ["--json", "-p", "-"] :
       ["-p", "--cwd", cwd, "--session-dir", worker.session_dir, "--wait-async", "--max-time", "2h", "--no-extensions", "--no-skills"];
+    if (!freehand && reminders?.omp_args.length) args.push(...reminders.omp_args);
     if (model) {
       if (freehand) args.push(`--model=${model}`);
       else args.push("--model", model);
@@ -2424,7 +2527,7 @@ async function launchWorker(record: RunRecord, config: Config, label: string, ro
         launchCommitted = true;
       }
       faultInjector?.(`after-attempt-launch-commit:${role}`);
-      const child = spawn(process.execPath, [runnerPath, requestPath], {cwd, env:ensureWorkerEnv(), detached:true, stdio:["ignore",fd,stderr]});
+      const child = spawn(process.execPath, [runnerPath, requestPath], {cwd, env:ensureWorkerEnv(reminders?.env), detached:true, stdio:["ignore",fd,stderr]});
       const { promise, resolve } = Promise.withResolvers<WorkerExit>();
       child.once("error", error => resolve({ error }));
       child.once("close", code => resolve({ code }));

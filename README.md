@@ -264,6 +264,33 @@ Use `next_cursor` as `page.after` to continue until a page is empty. Older event
 are not backfilled. An interrupted attempt may lack a finish until OMP observes
 its outcome on resume.
 
+### Attempt-clock reminders
+
+Supervised workers get more than the dispatch-time budget. OMP workers are stock
+`omp -p` processes with discovery off (`--no-extensions`); Tesselate explicitly
+loads the installed `deadline-reminder.mjs` extension, which adds no tools and
+returns passive `additionalContext` after a tool result. Read-only
+reviewer/planner roles keep `read`/`grep`/`glob`, and the tool result itself is
+never rewritten. Freehand 0.1.4 gets an attempt-local `bash` wrapper first on
+`PATH`; it runs the real `bash -lc` unchanged and appends one clearly labeled
+note to the model-visible tool output after normal completion. Nested shells
+never reach the wrapper, and the note never enters a pipeline, redirected file,
+command substitution or the final JSONL result.
+
+Reminders use the immutable attempt snapshot from the dispatch budget: above 50%
+remaining every five minutes, 25-50% every two minutes, 10-25% every minute and
+the final 10% at every eligible boundary, with a final-report warning at 5%.
+Threshold crossings are delivered immediately, including in short attempts;
+missed bands coalesce to the most urgent note. Notes are role-specific and
+advisory: they never extend the cutoff, reset a budget, retry or cancel work,
+pass an unrun check, accept late output, or serve as Driver steering.
+
+If the attempt snapshot, installed assets, or the JS runtime for the Freehand
+wrapper are missing, delivery is disabled and the prompt plus read-only snapshot
+remain the visible fallback. No delivery receipt is fabricated. The focused
+check is `node scripts/check-deadline-reminders.mjs`; the Freehand model-visible
+case needs an installed Freehand 0.1.4 and is skipped otherwise.
+
 ### Compare two implementations
 
 In OMP, use `/feature --workflow compare <goal>`, or explicitly ask for two
@@ -435,7 +462,9 @@ cargo build --bin tesselate
 ./target/debug/tesselate install freehand
 ```
 
-Requires Freehand 0.1.2 or compatible and Node.js 22.18+ on `PATH`. The driver
+Requires Freehand 0.1.2 or compatible and Node.js 22.18+ on `PATH`.
+Attempt-clock delivery is verified against stock Freehand 0.1.4; older
+compatible releases keep the prompt and snapshot without live notes. The driver
 command and Freehand workers use the same Tesselate state as OMP by default
 (`~/Development/.tesselate`), but each run resumes in the harness it started
 with. Workers are separate `freehand -p --json` sessions in isolated Git

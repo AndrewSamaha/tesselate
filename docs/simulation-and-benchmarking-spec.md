@@ -56,6 +56,27 @@ failures. They do not test the installed Freehand launcher, real model behavior
 or arbitrary product correctness. Keep the separate [Freehand smoke test](../freehand/smoke.py)
 for the launcher and the [broader workflow suite](../omp/run-tests.ts) for coverage.
 
+### Focused harness check: attempt-clock reminders
+
+The reminder policy and both stock delivery paths have a focused, isolated
+check that needs no live model or credentials:
+
+```sh
+cargo build --locked --offline
+node scripts/check-deadline-reminders.mjs
+node scripts/check-deadline-reminders.mjs omp
+```
+
+It runs the policy and cadence cases, the Freehand wrapper against a real local
+`bash`, and a headless OMP process against a loopback Chat Completions provider.
+The stock Freehand case runs a real `freehand -p` process against the same
+kind of loopback provider. Either model-visible case is skipped when its stock
+harness (`omp` or Freehand 0.1.4) is not installed; the policy and wrapper cases
+always run. Each check inspects what the next provider request receives, not a
+wrapper log. This is a harness check, not a coordinator recovery case; for #45 it
+is the reminder opportunity before timeout, and it does not assert that a live
+model obeys a note or that incomplete work becomes complete.
+
 ### Extended ten-group selection
 
 `--extended` runs the ten groups below. No argument still runs only the
