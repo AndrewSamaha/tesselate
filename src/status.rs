@@ -45,6 +45,8 @@ struct RunRecord {
     #[serde(default)]
     error: Option<String>,
     #[serde(default)]
+    recovery_failure: Option<String>,
+    #[serde(default)]
     comparison: Option<ComparisonRecord>,
     #[serde(default)]
     supervisor_waiting: Option<serde_json::Value>,
@@ -194,6 +196,7 @@ struct RunView {
     agents: Vec<AgentView>,
     supervisor_stale: bool,
     error: Option<String>,
+    next: Option<String>,
     updated: SystemTime,
     recent: bool,
 }
@@ -457,6 +460,7 @@ fn build_run(dir: &Path, mut record: RunRecord) -> RunView {
             .and_then(|m| m.modified())
             .ok(),
     ]);
+    let next = next_action(&record);
     RunView {
         short: record.run_id.chars().take(8).collect(),
         repository: record.repository,
@@ -466,9 +470,54 @@ fn build_run(dir: &Path, mut record: RunRecord) -> RunView {
         agents,
         supervisor_stale,
         error: heartbeat_error.or(record.error),
+        next,
         updated,
         recent: false,
     }
+}
+
+/// The human view names the condition, who can act, and the supported operation.
+/// It deliberately does not promise automatic recovery: every stopped state below
+/// needs a checked command or a person's correction.
+fn next_action(record: &RunRecord) -> Option<String> {
+    let error = record.error.as_deref()?.to_ascii_lowercase();
+    let (condition, who, remedy) = if error.contains("reviewer hard execution budget exhausted")
+        || error.contains("assessment is incomplete, not a pass")
+        || error.contains("attempt budget exhausted")
+        || error.contains("timed out")
+    {
+        ("a review attempt reached its hard time budget", "driver or person",
+         "inspect the attempt log; an attached Driver may raise review_seconds with feature extend and re-authorize with feature repair retry_timed_out; no automatic retry")
+    } else if error.contains("checkpoint packet exceeds") || error.contains("packet ceiling") {
+        ("the checkpoint evidence exceeds its packet ceiling", "driver or person",
+         "no automatic recovery: the packet was refused rather than truncated; reduce or restructure the evidence, then resume")
+    } else if error.contains("reconciliation-blocked") || error.contains("active or ambiguous worker attempt")
+        || error.contains("reserved attempt")
+    {
+        ("an active or ambiguous attempt blocks recovery", "driver",
+         "use feature reconcile for an exact terminal receipt, or report the ambiguity; no automatic recovery")
+    } else if error.contains("unauthenticated") {
+        ("the coordinator rejected a stored credential", "operator",
+         "run tesselate install freehand for an expired Supervisor; a revoked or missing credential needs a private backup or another active Supervisor; then feature attach if detached; provider login is unrelated and no automatic recovery exists")
+    } else if error.contains("no driver attached") || error.contains("not authorized") {
+        ("the Driver is not attached or lacks authority", "driver",
+         "run feature attach with the configured Driver, then retry; no automatic attachment")
+    } else if error.contains("duration limit") {
+        ("the run duration limit was reached", "driver or person",
+         "an attached Driver may extend the run clock with run-wide human authorization, then resume separately")
+    } else if error.contains("invalid request") || error.contains("invalid or oversized")
+        || error.contains("utf-8 bytes")
+    {
+        ("the recorded specification or request was rejected", "person",
+         "correct the named field and use feature amend or adopt; a plain resume replays the same request")
+    } else {
+        ("the run stopped on the recorded error", "person or driver",
+         "inspect the named failure and log, correct it outside the run, then resume; automatic recovery: none")
+    };
+    let previous = record.recovery_failure.as_deref()
+        .map(|cause| format!("; the previous recovery attempt failed: {}", shorten(cause, 160)))
+        .unwrap_or_default();
+    Some(format!("{condition} · {who} can act: {remedy}{previous}"))
 }
 
 fn heartbeat_status(heartbeat: &Heartbeat, record: &RunRecord) -> String {
@@ -737,6 +786,12 @@ fn render(runs: &[RunView], frame: usize, width: usize) -> String {
             output.push_str(&line);
             output.push('\n');
         }
+        if let Some(next) = &run.next {
+            let mut line = format!("  next · {}", shorten(next, 220));
+            line = truncate(&line, width);
+            output.push_str(&line);
+            output.push('\n');
+        }
     }
     output
 }
@@ -996,6 +1051,26 @@ mod tests {
         assert_eq!(runs[0].agents.len(), 1);
         assert!(runs[0].agents[0].working);
         assert!(runs[0].agents[0].status.starts_with("editing files"));
+    }
+
+    #[test]
+    fn stopped_runs_name_the_condition_actor_and_supported_action() {
+        let temp = TempDir::new();
+        let run = temp.0.join("omp-runs/12345678-90ab-4cde-8f01-234567890abc");
+        fs::create_dir_all(run.join("heartbeat")).unwrap();
+        let record = r#"{"version":1,"run_id":"12345678-90ab-4cde-8f01-234567890abc","repository":"/tmp/demo","branch":"tesselate/demo","phase":"coding","round":2,"spec":{"goal":"Make idle units return after combat"},"workers":{},"error":"foundation: Reviewer 1: reviewer hard execution budget exhausted; assessment is incomplete, not a pass.","recovery_failure":"reconciliation-blocked: active or ambiguous worker attempt"}"#;
+        fs::write(run.join("record.json"), record).unwrap();
+        let runs = snapshot(&temp.0, true, None);
+        let next = runs[0].next.as_deref().expect("a stopped run names its next action");
+        assert!(next.contains("a review attempt reached its hard time budget"), "{next}");
+        assert!(next.contains("driver or person can act"), "{next}");
+        assert!(next.contains("feature extend"), "{next}");
+        assert!(next.contains("no automatic retry"), "{next}");
+        assert!(next.contains("previous recovery attempt failed"), "{next}");
+        let rendered = render(&runs, 0, 140);
+        assert!(rendered.contains("error · foundation"), "{rendered}");
+        assert!(rendered.contains("next · a review attempt reached its hard time budget"), "{rendered}");
+        assert!(!rendered.contains("idle ·"), "a stopped run is not reported as idle: {rendered}");
     }
 
     #[test]

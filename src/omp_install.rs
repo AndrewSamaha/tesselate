@@ -274,7 +274,14 @@ fn local_supervisor_context(app: &Application, path: &Path) -> Result<SessionCon
 }
 
 fn select_credential(app: &Application, state: &Path, explicit: Option<&Path>, prior: Option<&Manifest>) -> Result<PathBuf, CliError> {
-    if let Some(path) = explicit.or_else(|| prior.map(|manifest| manifest.credential_file.as_path())) {
+    if let Some(path) = explicit {
+        let path = credential_path(path)?;
+        local_supervisor_context(app, &path)?;
+        return Ok(path);
+    }
+    // A prior manifest may outlive its credential file. Fall through to the
+    // credential scan/bootstrap instead of making reinstallation impossible.
+    if let Some(path) = prior.map(|manifest| manifest.credential_file.as_path()).filter(|path| path.exists()) {
         let path = credential_path(path)?;
         local_supervisor_context(app, &path)?;
         return Ok(path);
@@ -307,8 +314,18 @@ fn select_credential(app: &Application, state: &Path, explicit: Option<&Path>, p
     if expired_candidates.len() > 1 {
         return Err(CoreError::Invalid("multiple inactive credentials found; select a supervisor with --credential-file".into()).into());
     }
+    let bootstrap = match app.prepare_bootstrap() {
+        Ok(secret) => secret,
+        Err(CoreError::Invalid(message)) if message.contains("bootstrap has already been initialized") => {
+            return Err(CoreError::Invalid(
+                "no active Supervisor credential remains; the initial bootstrap is single-use. Restore the missing Supervisor credential from a private backup before reinstalling.".into(),
+            )
+            .into());
+        }
+        Err(error) => return Err(error.into()),
+    };
     let response = credential_response(state, app.bootstrap_supervisor(
-        &app.prepare_bootstrap()?, "omp-supervisor", IdempotencyKey(format!("omp-bootstrap:{}", Uuid::new_v4())),
+        &bootstrap, "omp-supervisor", IdempotencyKey(format!("omp-bootstrap:{}", Uuid::new_v4())),
     )?)?;
     let file: PathBuf = serde_json::from_value(response["credential_file"].clone())?;
     Ok(file)

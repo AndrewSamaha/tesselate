@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import pathlib
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -114,6 +115,50 @@ with tempfile.TemporaryDirectory(prefix='tess-fh-smoke-') as temp:
                      node('compare', 'choose', alternatives=['alpha', 'beta'], owner='worker'),
                      node('pick', 'choose', alternatives=['alpha', 'beta'], owner='driver')]})
 
+    # A wrong-type field is named, and the value is not echoed. Without
+    # supervision the bridge runs in the foreground, so the error is the JSON body.
+    wrong = cli('feature', 'start', request={**start, 'acceptance_criteria': ['PRIVATE_CRITERION_A', 'PRIVATE_CRITERION_B']}, rc=2)
+    assert 'Invalid acceptance criteria' in wrong['error'], wrong
+    assert 'JSON array' in wrong['error'], wrong
+    assert 'PRIVATE_CRITERION' not in wrong['error'], wrong
+
+    # A missing supervisor credential is actionable from status. The supported
+    # remedy is restoring the private backup: the initial bootstrap is single-use
+    # and install cannot conjure a second supervisor.
+    bridge_path = state / 'freehand-bridge' / 'config.json'
+    bridge = json.loads(bridge_path.read_text())
+    supervisor = pathlib.Path(bridge['supervisor_credential_file'])
+    backup = supervisor.with_suffix('.backup')
+    supervisor.rename(backup)
+    missing = cli('feature', 'status')
+    assert missing['credential']['state'] == 'missing', missing
+    assert 'restore the Supervisor credential from a private backup' in missing['credential']['recovery'], missing
+    assert missing['runs'] == []
+    no_bootstrap = cli('install', 'freehand', rc=2)
+    assert 'initial bootstrap is single-use' in no_bootstrap, no_bootstrap
+    backup.rename(supervisor)
+    assert cli('feature', 'status')['runs'] == [], 'restoring the backup restores a usable supervisor'
+
+    # Expire the stored supervisor session in this disposable database, then
+    # verify the advertised install recovery renews it without changing history.
+    database = state / 'coordinator.sqlite3'
+    with sqlite3.connect(database) as connection:
+        rows = connection.execute('SELECT id, payload_json FROM credentials').fetchall()
+        expired = 0
+        for key, payload in rows:
+            record = json.loads(payload)
+            if record.get('role') == 'supervisor' and record.get('status') == 'active':
+                record['expires_at'] = '2000-01-01T00:00:00Z'
+                connection.execute('UPDATE credentials SET payload_json=? WHERE id=?',
+                                   (json.dumps(record), key))
+                expired += 1
+    assert expired == 1, 'one active supervisor session is expired'
+    expired_status = cli('feature', 'status')
+    assert expired_status['credential']['state'] == 'expired', expired_status
+    assert 'tesselate install freehand' in expired_status['credential']['recovery'], expired_status
+    cli('install', 'freehand')
+    assert cli('feature', 'status')['runs'] == [], 'reinstall renews an expired supervisor without a run'
+
     # A deterministic local rejection writes no setup intent and creates no run.
     # Supervised starts are detached, so wait for the bridge's own receipt.
     launch = cli('feature', 'start', request={**start, 'goal': 'x' * 4001, 'supervision': {'enabled': True}})
@@ -163,6 +208,11 @@ with tempfile.TemporaryDirectory(prefix='tess-fh-smoke-') as temp:
     assert 'successful final response' in failed['error'], failed
     assert 'Summary is 4001 characters; maximum is 4000' in failed['error'], failed
     ref = {'run_id': failed['run_id']}
+    # Driver attachment is distinct from credential validity: the credential
+    # exists, but a Driver operation before attachment reaches the attach boundary.
+    unattached = cli('feature', 'extend', request={**ref, 'reason': 'Raise the fixture review budget',
+                  'human_source': 'The fixture operator approved a bounded retry', 'review_seconds': 7200}, rc=2)
+    assert 'feature attach' in unattached['error'] or 'not attached' in unattached['error'], unattached
     cli('feature', 'attach', request={**ref, 'reason': 'Drive the isolated smoke fixture'})
     blocked = cli('feature', 'resume', request=ref, rc=2)
     assert 'retry=true' in blocked['error'], blocked

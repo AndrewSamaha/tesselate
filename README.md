@@ -88,6 +88,14 @@ node scripts/ci-recovery.mjs run --selection quick --artifacts .ci-recovery
 See [the CI check guide](docs/ci-recovery-check.md) for triggers, the extended
 selection, retained evidence and branch-protection setup.
 
+## Operating and recovering a run
+
+The [operator recovery guide](docs/operator-recovery.md) documents the start
+request contract and byte limits, the committed-specification-by-SHA pattern
+alongside the Bitwars synced-`main` guard, unfinished-run attestation, credential
+versus Driver-attachment versus authority failures, and the stopped-state matrix
+with its supported operations and explicit absence of automatic recovery.
+
 ## Quick start
 
 Bootstrap the first supervisor credential. Tesselate writes it to a private credential file and returns the credential once in the JSON response. Keep that response private.
