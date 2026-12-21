@@ -17,10 +17,16 @@ assert.ok(source.includes("REVIEW_ARTIFACT_LIMIT}-byte evidence ceiling; its ass
   "a review over the evidence ceiling fails as incomplete rather than being shortened");
 assert.ok(source.includes("async function admitReviewArtifacts("),
   "full review bodies are admitted as immutable artifacts");
-assert.ok(source.includes("full_artifact_id:fullArtifactId"),
+assert.ok(source.includes("full_artifact_id:artifact?.id ?? null"),
   "a referenced review names the artifact that holds its full body");
-assert.ok(source.includes("reviews: reviews.map(r => packetReview(r, reviewArtifacts[r.id] ?? null)),"),
+assert.ok(source.includes("full_artifact_hash:artifact?.hash ?? null"),
+  "the reference carries the hash that admission verified");
+assert.ok(source.includes("tier === 0 ? packetReview(r, reviewArtifacts[r.id] ?? null)"),
   "the packet references the full review instead of inlining an unbounded body");
+assert.ok(source.includes("supervisionPacketMeasures(spec, packet, identity)"),
+  "the complete input, not each review, is measured before opening a checkpoint");
+assert.ok(source.includes("supervisionPacketOverflow("),
+  "an unrepresentable input names its stage, object, measurement and remedy");
 assert.ok(source.includes('outcome: record.validation_execution?.outcome ?? (record.validation_log ? "unverified" : "not_run")'),
   "a packet distinguishes a failed check from one that never ran");
 console.log("PASS review size: evidence is stored whole or refused, never truncated");

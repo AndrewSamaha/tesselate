@@ -79,6 +79,8 @@ jobs:
             omp/tests/compare-recovery.test.ts \
             omp/tests/recovery-compare.test.ts \
             omp/tests/target-preflight.test.ts \
+            omp/tests/supervision-packet.test.ts \
+            omp/tests/review-size.test.ts \
             omp/tests/ci-recovery.test.ts
 
       - name: Build coordinator

@@ -1,7 +1,7 @@
 # Tesselate simulation and benchmarking
 
 Status: the two-case quick check, schema-v2 JSON Lines report, opt-in
-eight-outcome extended selection, opt-in Movers comparison and paired
+nine-group extended selection, opt-in Movers comparison and paired
 baseline/candidate comparison are implemented. No new production CLI feature is
 required.
 
@@ -13,9 +13,9 @@ coordinator fixtures. Then measure the work it took. Add a simulation feature
 only when it helps reproduce a specific incident or compare a specific change.
 
 The default remains a convenient, isolated way to run these two tests. The
-eight original outcomes are available as an opt-in extended selection below;
-they do not need a new project, scenario language, production CLI, mock
-framework, virtual clock or benchmark database.
+original eight outcomes plus the checkpoint-overflow regression are available as
+an opt-in extended selection below; they do not need a new project, scenario
+language, production CLI, mock framework, virtual clock or benchmark database.
 
 ### Quick check available now
 
@@ -56,9 +56,9 @@ failures. They do not test the installed Freehand launcher, real model behavior
 or arbitrary product correctness. Keep the separate [Freehand smoke test](../freehand/smoke.py)
 for the launcher and the [broader workflow suite](../omp/run-tests.ts) for coverage.
 
-### Extended eight-outcome selection
+### Extended nine-group selection
 
-`--extended` runs the eight outcomes below. No argument still runs only the
+`--extended` runs the nine groups below. No argument still runs only the
 quick pair. Each row maps to a stable group and every constituent case is
 reported separately, so one failing crash variant cannot hide behind a passing
 sibling.
@@ -79,6 +79,7 @@ node scripts/check-recovery.mjs --extended --json > recovery-extended.jsonl
 | `compile-failure` | Compile failure | `probe-build-failure`, `probe-assertion` | A real build error is inconclusive and resolves no finding even though the post-fix assertion passes; the assertion control does resolve its finding. |
 | `invalid-implementation` | Invalid implementation | `oracle-missed-defect`, `oracle-validation-blocks` | The first detects false readiness with a clean nonzero oracle exit rather than a crash; the second blocks validation before readiness and the oracle confirms correct blocking. |
 | `exhausted-budget` | Exhausted budget | `response-bound` | The stop identifies the affected attempt and `correction_calls_exhausted`, reports 2 of 2 calls spent and no remaining call, offers no remedy or retry candidate, and restarting spends nothing more. |
+| `checkpoint-overflow` | Checkpoint overflow | `movers-checkpoint-overflow` | The pre-fix packet crosses the native 32 KiB boundary; the fixed packet keeps every verdict, reviewer, finding ID, severity, location and disposition, retrieves the decisive prose from a hash-verified artifact, resumes without a new coder, reviewer, vote, round, correction action or allowance, and replays without a duplicate action. |
 
 The runner starts every case in its own child process with a disposable `HOME`,
 `TMPDIR` and XDG directories, system Git configuration disabled, a 90-second
@@ -184,7 +185,7 @@ Unknown or empty selections exit nonzero:
 
 ```text
 $ node scripts/check-recovery.mjs --extended ''
-Unknown extended group "". Groups: successful-feature, defect-and-revision, malformed-review, truncated-correction, crash-recovery, compile-failure, invalid-implementation, exhausted-budget
+Unknown extended group "". Groups: successful-feature, defect-and-revision, malformed-review, truncated-correction, crash-recovery, compile-failure, invalid-implementation, exhausted-budget, checkpoint-overflow
 ```
 
 A failed case prints its reason and an absolute rerun command. This deliberately
@@ -1046,18 +1047,19 @@ correction, 18 independently assessed findings, a retained large advisory, three
 distinct reviewer identities, and one Movers round whose 16 overlapping finding
 entries all name the same reviewed SHA.
 
-The case is intentionally opt-in and is not part of the default quick pair or
-the extended selection, because its default `admitted` expectation is red on the
-pre-fix build. Add it to an extended group when the fix lands so CI enforces the
-admission permanently. Run the pre-fix baseline from a checkout at `b2b6f44`:
+The case belongs to the extended `checkpoint-overflow` group, so CI enforces the
+admission permanently; the default quick pair is unchanged. Its default
+expectation is `admitted`, and the same probe can reproduce the pre-fix overflow
+against a prebuilt `b2b6f44` checkout:
 
 ```sh
-cargo build --locked --offline
-node scripts/check-recovery.mjs movers-checkpoint-overflow --expect overflow
+git worktree add /tmp/tesselate-baseline b2b6f44
+cargo build --locked --offline --manifest-path /tmp/tesselate-baseline/Cargo.toml
+node scripts/check-recovery.mjs movers-checkpoint-overflow --expect overflow \
+  --target /tmp/tesselate-baseline
 ```
 
-The default expectation is `admitted`, so the same command is the permanent
-regression expectation once the packet boundary is fixed:
+The permanent regression expectation is:
 
 ```sh
 node scripts/check-recovery.mjs movers-checkpoint-overflow
@@ -1109,6 +1111,36 @@ UTF-8 bytes in the failing packet were:
 | `operational_recovery` | 2 |
 | `round` | 1 |
 
+After the fix the same history remains fully assessable and fits every layer:
+
+| Section | Bytes |
+| --- | ---: |
+| native tuple (`[spec revision, packet]`) | 15,085 |
+| packet alone | 14,281 |
+| specification (included in both) | 801 |
+| `reviews` | 9,356 |
+| `resolutions` | 1,087 |
+| `evidence_refs` | 971 |
+| `prior_decisions` | 759 |
+| `artifact_manifest` | 645 |
+| `prerequisite_summaries` | 125 |
+| `limits` | 98 |
+| `assignment` | 63 |
+| `validation` | 47 |
+| `candidate` | 42 |
+| `reason` | 18 |
+| `unresolved_groups` | 2 |
+| `operational_recovery` | 2 |
+| `round` | 1 |
+
+The packet keeps all 16 finding IDs, severity and location under the reviewer
+that raised them, all 18 prior disposition finding IDs and the reviewed SHA. The
+36,515-byte review bodies are three immutable, hash-verified artifacts. One
+bounded 8,192-byte retrieval returns the decisive finding evidence, proposed
+corrections and resolution reasons; the manifest hash still matches the admitted
+body. The grouped disposition ledger replaces 18 repeated resolution records with
+one action entry, and the three reviewer identities remain distinct.
+
 The same history's smaller first `reviews-complete` checkpoint serialized to
 10,161 native bytes and was applied, so a missing verdict, worker crash or
 unrelated setup failure cannot count as the reproduction. The fixture also
@@ -1119,15 +1151,27 @@ of manufacturing a failure.
 The boundary is layered. On a disposable build that raised only the native
 `open` ceiling to 64 KiB, the same packet reached the TypeScript supervisor
 envelope and failed there. Raising that too moved the failure to the
-`supervisorRetrievalPrompt` 32 KiB ceiling. A disposable build with all three
-ceilings raised applied the review checkpoint and passed the default expectation
-with `failing_boundary: none`. A fix therefore has to make the assembled evidence
-fit or be referenced across all three paths, not just the first rejection.
+`supervisorRetrievalPrompt` 32 KiB ceiling. The production builder therefore
+measures the native `(specification, packet)` tuple, the supervisor envelope and
+the exact prompt, reserving room for one maximum retrieval and one rephrase turn.
+A packet that fits one layer but not the others is still an overflow.
 
-The case does not add a production workaround. Its `reviews`, `resolutions`,
-`evidence_refs` and `artifact_manifest` sections are the accumulated evidence a
-multi-round checkpoint must carry; the fix belongs in the packet boundary or
-evidence reference path.
+When the full packet crosses a ceiling, the same evidence is re-expressed in
+ordered tiers: compact review claims with immutable artifacts, then a grouped
+disposition ledger, then review-level disposition counts that point at that
+ledger. No tier drops a verdict, finding identity, severity, location, reviewer,
+candidate or unresolved group. A genuinely unrepresentable input throws before
+anything is opened, naming the stage, run/task/round/SHA, measured prompt, packet,
+native and specification bytes, the 32 KiB limit, the retrieval reserve and a
+safe remedy.
+
+The fixture resumes the disposable stopped state without a new coder, reviewer,
+vote, review round, correction action or correction allowance. The supervisor
+decision is applied to the same run, task, reviewed SHA and specification
+revision, and the next dispatch pins a durable brief digest before any coder
+launch. A second resume adds no correction action, checkpoint, allowance or coder
+launch. The permanent checks compare the launch log and supervision ledger before
+and after both resumes.
 
 The [schema-v2 report](#report-schema-v2)'s `fixture_sha256` covers the test
 module, every `omp/tests/fixtures/*.{cjs,ts}` helper and every
