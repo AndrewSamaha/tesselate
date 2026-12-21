@@ -2,7 +2,7 @@ import { readFileSync, writeFileSync, renameSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { promptId as identifyPrompt, AwaitingInput, attachDriver, extendPolicy, approvePublish, awaitRun, continueWorkflow, isRunId, publishRun, reconcileRun, repoFor,
   pruneRun, driverRepair, checkpointRecovery, specificationChange, reviseSupervisorQuestion, resolveSpecificationPreview, resolveSupervisor, resumeFeature, startFeature, steerRun, workflowRecord, workflowSettings, workflowStatus,
-  salvageInventory, restoreRecordSalvage, validateIntakeFields } from "./tesselate.ts";
+  salvageInventory, restoreRecordSalvage, validateIntakeFields, attentionForRun } from "./tesselate.ts";
 import type { Config, Spec, UIOps } from "./tesselate.ts";
 import { parseWorkflowGraph } from "./workflow.ts";
 import { ROLE_PRESETS } from "./roles.ts";
@@ -65,6 +65,7 @@ async function main(): Promise<void> {
     "approve-publish": ["run_id", "accept", "reason"],
     approve_publish: ["run_id", "accept", "reason"],
     await: ["run_id", "until", "timeout_seconds"],
+    attention: ["run_id", "cursor", "timeout_seconds", "limit", "include_trace", "replay"],
     reconcile: ["run_id", "apply"],
     steer: ["run_id", "worker", "kind", "note"], prune: ["run_id"],
     extend: ["run_id","reason","grant_id","human_source","extend_run_hours","review_seconds","worker_seconds","retry_timed_out","attempts_per_label","review_quorum","task_id","repair","min_independent_reviewers","max_review_rounds","max_task_retries","max_concurrent_assignments"],
@@ -206,6 +207,28 @@ async function main(): Promise<void> {
     const until = Array.isArray(request.until) ? request.until.map(value => string(value, "until")!) : undefined;
     const timeout = typeof request.timeout_seconds === "number" ? request.timeout_seconds : 600;
     print(await awaitRun(config, repo, id, until as never, timeout));
+    return;
+  } else if (action === "attention") {
+    if (!id) throw new Error("A full run UUID is required.");
+    runId = id;
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    process.on("SIGINT", cancel);
+    process.on("SIGTERM", cancel);
+    try {
+      const result = await attentionForRun(config, repo, id, {
+        cursor: string(request.cursor, "cursor", true),
+        timeoutSeconds: numberValue(request.timeout_seconds, "timeout_seconds"),
+        limit: numberValue(request.limit, "limit"),
+        includeTrace: request.include_trace === true,
+        replay: request.replay === true,
+      }, controller.signal);
+      print(result);
+      if (result.cancelled) process.exitCode = 130;
+    } finally {
+      process.off("SIGINT", cancel);
+      process.off("SIGTERM", cancel);
+    }
     return;
   } else if (action === "reconcile") {
     if (!id) throw new Error("A full run UUID is required.");

@@ -47,6 +47,8 @@ pub const TOOLS: &[&str] = &[
     "tesselate.v1.workspaces.commits.capture",
     "tesselate.v1.workspaces.cleanup",
     "tesselate.v1.timeline.read",
+    "tesselate.v1.timeline.head",
+    "tesselate.v1.timeline.wait",
     "tesselate.v1.artifacts.locate",
 ];
 

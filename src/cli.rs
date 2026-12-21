@@ -887,6 +887,18 @@ fn dispatch(
             let request = decode::<Request>(params)?;
             to_value(app.timeline(ctx, request.scope, request.page)?)
         }
+        "tesselate.v1.timeline.head" => {
+            #[derive(Deserialize)]
+            struct Request {
+                scope: EventScope,
+            }
+            let request = decode::<Request>(params)?;
+            to_value(app.timeline_head(ctx, request.scope)?)
+        }
+        "tesselate.v1.timeline.wait" => {
+            let request = decode::<TimelineWait>(params)?;
+            to_value(app.timeline_wait(ctx, request)?)
+        }
         "tesselate.v1.artifacts.locate" => {
             #[derive(Deserialize)]
             struct Request {
@@ -922,6 +934,8 @@ pub fn is_mutation(tool: &str) -> bool {
             | "tesselate.v1.human.list"
             | "tesselate.v1.workspaces.inspect"
             | "tesselate.v1.timeline.read"
+            | "tesselate.v1.timeline.head"
+            | "tesselate.v1.timeline.wait"
             | "tesselate.v1.artifacts.locate"
     )
 }

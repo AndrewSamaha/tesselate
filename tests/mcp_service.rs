@@ -188,6 +188,15 @@ impl Coordination for PersistedCoordination {
             .events_after(scope, page.after.as_ref(), page.limit)
             .map_err(internal)
     }
+    fn timeline_head(&self, _: &SessionContext, scope: EventScope) -> CoreResult<TimelineHead> {
+        let (sequence, cursor) = self.db.events_head(scope).map_err(internal)?;
+        Ok(TimelineHead { sequence, cursor })
+    }
+    fn timeline_wait(&self, _: &SessionContext, request: TimelineWait) -> CoreResult<Page<Event>> {
+        self.db
+            .events_after(request.scope, request.after.as_ref(), request.limit)
+            .map_err(internal)
+    }
     fn list_human_requests(
         &self,
         ctx: &SessionContext,

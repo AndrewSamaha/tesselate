@@ -547,6 +547,11 @@ are not silently adopted; existing choices and approvals keep their owners.
 without checking it out; `approve-publish` records the capability for that exact
 branch and SHA. `feature await` blocks until a run reaches `needs-driver`,
 `needs-approval`, `needs-retry`, `finished`, `stopped`, or `failed`.
+`feature attention` is the replayable alternative: it takes a status snapshot
+with a durable event cursor, then waits on the authoritative event history for
+the next decision, approval, retry, stall, exhaustion, stop, or completion.
+Reusing a cursor replays the same event identities; an unknown cursor is refused
+and requires an explicit status resynchronization.
 `feature reconcile` reports or clears a stale record left by a dead driver, and
 `feature steer` queues an attempt-scoped control. In supervised stock runs,
 NARROW_SCOPE/RETURN_VERDICT are carried as guidance to the next invocation;

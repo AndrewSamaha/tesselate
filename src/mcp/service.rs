@@ -8,7 +8,7 @@ use crate::{
         InspectWorkspace, ListHumanRequests, ListReviewRounds, ListReviews, PageRequest,
         ReadMessages, ReleaseTask, RepairTask, ResolveHumanRequest, ReviewRequest, SelectCandidate,
         SendMessage, SessionAuthenticator, SessionContext, SubmitReview, SubmitTask, TaskId,
-        UpdateProgress, WorkspaceRequest,
+        TimelineWait, UpdateProgress, WorkspaceRequest,
     },
 };
 use rmcp::{
@@ -309,6 +309,8 @@ fn is_mutation(tool: &str) -> bool {
             | "tesselate.v1.human.list"
             | "tesselate.v1.workspaces.inspect"
             | "tesselate.v1.timeline.read"
+            | "tesselate.v1.timeline.head"
+            | "tesselate.v1.timeline.wait"
             | "tesselate.v1.artifacts.locate"
     )
 }
@@ -496,6 +498,18 @@ fn invoke(
         "tesselate.v1.timeline.read" => {
             let r = decode::<TimelinePage>(params)?;
             encode(service.timeline(ctx, r.scope, r.page)?)
+        }
+        "tesselate.v1.timeline.head" => {
+            #[derive(Deserialize)]
+            struct Request {
+                scope: EventScope,
+            }
+            let r = decode::<Request>(params)?;
+            encode(service.timeline_head(ctx, r.scope)?)
+        }
+        "tesselate.v1.timeline.wait" => {
+            let r = decode::<TimelineWait>(params)?;
+            encode(service.timeline_wait(ctx, r)?)
         }
         "tesselate.v1.artifacts.locate" => {
             let r = decode::<ArtifactPage>(params)?;
@@ -729,6 +743,13 @@ fn page_schema() -> Value {
     )
 }
 
+fn event_scope_schema() -> Value {
+    object_schema(
+        json!({"project_id":nullable(id_schema()),"run_id":nullable(id_schema()),"task_id":nullable(id_schema())}),
+        &[],
+    )
+}
+
 fn commit_ref_schema() -> Value {
     object_schema(
         json!({"repository_id":id_schema(),"commit_id":string_schema()}),
@@ -906,11 +927,13 @@ fn params_schema(tool: &str) -> Value {
             &["workspace_id", "expected_head"],
         ),
         "tesselate.v1.timeline.read" => object_schema(
-            json!({"scope":object_schema(
-                json!({"project_id":nullable(project_id),"run_id":nullable(id_schema()),"task_id":nullable(task_id)}),
-                &[],
-            ),"page":page_schema()}),
+            json!({"scope":event_scope_schema(),"page":page_schema()}),
             &["scope", "page"],
+        ),
+        "tesselate.v1.timeline.head" => object_schema(json!({"scope":event_scope_schema()}), &["scope"]),
+        "tesselate.v1.timeline.wait" => object_schema(
+            json!({"scope":event_scope_schema(),"after":nullable(string_schema()),"limit":{"type":"integer","minimum":1,"maximum":500},"timeout_ms":{"type":"integer","minimum":0,"maximum":600000},"event_types":array_schema(string_schema())}),
+            &["scope", "limit", "timeout_ms"],
         ),
         "tesselate.v1.artifacts.locate" => run_page_schema(),
         _ => unreachable!("every public MCP tool must define its params schema"),

@@ -18,7 +18,12 @@ use crate::{
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{collections::HashSet, path::Path, sync::Arc};
+use std::{
+    collections::HashSet,
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use uuid::Uuid;
 
 const PAGE_SIZE: u32 = 500;
@@ -465,6 +470,40 @@ impl Application {
             .ok_or(CoreError::NotFound)
     }
 
+    /// A history read is authenticated and authorized. Supervisors and the CLI may
+    /// inspect any scope; a Driver sees only the run it is attached to; project
+    /// roles may read a named run's project or a project scope. An empty or
+    /// unmatched scope is denied instead of leaking unrelated runs.
+    fn authorize_timeline(&self, ctx: &SessionContext, scope: &EventScope) -> CoreResult<()> {
+        match ctx.role() {
+            Role::Supervisor | Role::Cli => Ok(()),
+            Role::Driver => {
+                let run = self.load_run(scope.run_id.ok_or(CoreError::Forbidden)?)?;
+                match run.driver.as_ref() {
+                    Some(driver)
+                        if driver.detached_at.is_none()
+                            && driver.actor_id == ctx.actor_id()
+                            && driver.session_id == ctx.session_id() =>
+                    {
+                        Ok(())
+                    }
+                    _ => Err(CoreError::Forbidden),
+                }
+            }
+            Role::Coder | Role::Reviewer => {
+                let project = match scope.run_id {
+                    Some(run_id) => self.load_run(run_id)?.project_id,
+                    None => scope.project_id.ok_or(CoreError::Forbidden)?,
+                };
+                if can_read_project(ctx, project) {
+                    Ok(())
+                } else {
+                    Err(CoreError::Forbidden)
+                }
+            }
+        }
+    }
+
     fn all_entities<T: for<'de> Deserialize<'de>>(
         &self,
         kind: EntityKind,
@@ -890,13 +929,85 @@ impl Coordination for Application {
 
     fn timeline(
         &self,
-        _ctx: &SessionContext,
+        ctx: &SessionContext,
         scope: EventScope,
         page: PageRequest,
     ) -> CoreResult<Page<Event>> {
+        self.authorize_timeline(ctx, &scope)?;
         self.db
             .events_after(scope, page.after.as_ref(), page.limit)
-            .map_err(storage_error)
+            .map_err(timeline_error)
+    }
+
+    fn timeline_head(&self, ctx: &SessionContext, scope: EventScope) -> CoreResult<TimelineHead> {
+        self.authorize_timeline(ctx, &scope)?;
+        let (sequence, cursor) = self.db.events_head(scope).map_err(timeline_error)?;
+        Ok(TimelineHead { sequence, cursor })
+    }
+
+    fn timeline_wait(&self, ctx: &SessionContext, request: TimelineWait) -> CoreResult<Page<Event>> {
+        self.authorize_timeline(ctx, &request.scope)?;
+        if request.limit == 0 || request.limit > PAGE_SIZE {
+            return Err(CoreError::Invalid(format!(
+                "page limit must be between 1 and {PAGE_SIZE}"
+            )));
+        }
+        if request.timeout_ms > 600_000 {
+            return Err(CoreError::Invalid(
+                "timeout_ms must be at most 600000".into(),
+            ));
+        }
+        if request.event_types.len() > 64
+            || request
+                .event_types
+                .iter()
+                .any(|event_type| event_type.is_empty() || event_type.len() > 128)
+        {
+            return Err(CoreError::Invalid(
+                "event_types must contain at most 64 nonempty names of at most 128 bytes".into(),
+            ));
+        }
+        let deadline = Instant::now() + Duration::from_millis(request.timeout_ms);
+        let mut after = request.after;
+        loop {
+            let page = self
+                .db
+                .events_after(request.scope.clone(), after.as_ref(), request.limit)
+                .map_err(timeline_error)?;
+            let mut matching = page
+                .items
+                .into_iter()
+                .filter(|event| {
+                    request.event_types.is_empty()
+                        || request.event_types.iter().any(|kind| kind == &event.event_type)
+                })
+                .collect::<Vec<_>>();
+            if !matching.is_empty() {
+                matching.sort_by_key(|event| event.sequence);
+                let cursor = self
+                    .db
+                    .cursor_at(matching.last().unwrap().sequence)
+                    .map_err(timeline_error)?;
+                return Ok(Page {
+                    items: matching,
+                    next_cursor: Some(cursor),
+                });
+            }
+            // Drain the backlog before sleeping, so a busy history cannot hide a
+            // relevant transition behind unrelated progress events.
+            if let Some(next) = page.next_cursor {
+                after = Some(EventCursor(next));
+                continue;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(Page {
+                    items: Vec::new(),
+                    next_cursor: None,
+                });
+            }
+            std::thread::sleep(Duration::from_millis(100).min(deadline - now));
+        }
     }
 
     fn locate_artifacts(
@@ -1010,6 +1121,15 @@ fn parse_artifact_cursor(cursor: &str, run_id: RunId) -> CoreResult<usize> {
         .ok_or_else(|| CoreError::Invalid("artifact cursor does not match this run".into()))
 }
 
+/// An unknown or stale subscription cursor is a client-visible invalid request,
+/// not an internal failure; the caller must resynchronize explicitly.
+fn timeline_error(error: PersistenceError) -> CoreError {
+    match error {
+        PersistenceError::Invalid(message) => CoreError::Invalid(message),
+        other => storage_error(other),
+    }
+}
+
 fn storage_error(error: PersistenceError) -> CoreError {
     match error {
         PersistenceError::IdempotencyConflict => CoreError::IdempotencyConflict,
@@ -1023,3 +1143,6 @@ fn storage_error(error: PersistenceError) -> CoreError {
 fn artifact_error(error: ArtifactError) -> CoreError {
     CoreError::Internal(error.to_string())
 }
+
+#[cfg(test)]
+mod tests;
