@@ -26,7 +26,7 @@ function loadState(path, budget) {
   return state ?? initialReminderState(budget);
 }
 
-export default function deadlineReminder(pi) {
+export default function deadlineReminder(pi, now = Date.now) {
   const budgetPath = process.env.TESSELATE_ATTEMPT_BUDGET;
   const statePath = process.env.TESSELATE_ATTEMPT_REMINDERS;
   const budget = parseAttemptBudget(readText(budgetPath) ?? "");
@@ -34,7 +34,7 @@ export default function deadlineReminder(pi) {
   let state = loadState(statePath, budget);
 
   pi.on("tool_result", () => {
-    const decision = reminderDecision(budget, state, Date.now());
+    const decision = reminderDecision(budget, state, now());
     state = decision.state;
     if (!decision.note) return;
     if (statePath) {
