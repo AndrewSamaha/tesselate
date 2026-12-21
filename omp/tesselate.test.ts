@@ -127,6 +127,11 @@ function git(repo: string, ...args: string[]): string {
 
 function copyExtension(dir: string, source = here): string {
   for (const name of ["tesselate.ts", "workflow.ts", "roles.ts"]) copyFileSync(join(source, name), join(dir, name));
+  // A prebuilt target checkout may predate the reminder assets; delivery then
+  // falls back to the prompt and snapshot.
+  for (const name of ["deadline.mjs", "deadline-reminder.mjs"]) {
+    if (existsSync(join(source, name))) copyFileSync(join(source, name), join(dir, name));
+  }
   return join(dir, "tesselate.ts");
 }
 
@@ -1633,11 +1638,19 @@ process.exit(result.status ?? 1);
         assert.ok(prompt.includes(`hard deadline ${attempt.deadline_at}`), "the prompt names the same hard deadline as the runner");
         assert.ok(prompt.includes(attempt.budget_path!), "the prompt names the readable snapshot");
         assert.match(prompt, /takes effect only on a later invocation/);
+        assert.match(prompt, /short labeled attempt-clock note may follow a tool result/,
+          "the prompt discloses the reminder boundary without promising more time");
         if (worker.role === "reviewer") {
           assert.equal(attempt.budget!.soft_seconds, 15);
           assert.match(prompt, /Soft target 15s/);
         }
       }
+      const launched = readFileSync(join(state_dir, "worker-launches.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+      assert.ok(launched.length >= 4);
+      assert.ok(launched.every(worker => worker.extension?.endsWith("deadline-reminder.mjs")),
+        `stock OMP keeps discovery off and loads the reminder extension explicitly: ${JSON.stringify(launched.map(worker => ({ role: worker.role, extension: worker.extension })))}`);
+      assert.ok(launched.every(worker => worker.reminderEnv === true),
+        `each launch gets its own immutable budget snapshot path for delivery: ${JSON.stringify(launched.filter(worker => !worker.reminderEnv).map(worker => ({ role: worker.role, extension: worker.extension })))}`);
       assert.ok(workerEntries.some(([, worker]) => (worker.capacity_wait_ms ?? 0) > 0),
         "capacity queuing is recorded rather than shortening an attempt");
       const listed = await ext.workflowStatus(config, repo, record.run_id);

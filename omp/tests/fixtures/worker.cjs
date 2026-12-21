@@ -77,7 +77,7 @@ const session=a[a.indexOf('--session-dir')+1];
 const slot=path.basename(session).match(/^session-candidate-([ab])-/)?.[1];
 const start=cp.execFileSync('git',['-C',cwd,'rev-parse','HEAD'],{encoding:'utf8'}).trim();
 const brief=prompt.split('\n').find(line=>line.startsWith('Agreed UX brief: '))?.slice('Agreed UX brief: '.length);
-fs.appendFileSync(path.join(process.env.FIXTURE_STATE,'worker-launches.jsonl'),JSON.stringify({role,cwd,session,slot,start,brief,readOnly:a.includes('--tools=read,grep,glob'),workerEnv:process.env.TESSELATE_WORKER,prompt:process.env.FIXTURE_SUPERVISION==='1'?prompt:undefined,model:a[a.indexOf('--model')+1],correction:role==='coder'?prompt.split('Controller-approved current correction/clarification for this attempt (not evidence of completion): ')[1]?.split('\n')[0]:undefined})+'\n');
+fs.appendFileSync(path.join(process.env.FIXTURE_STATE,'worker-launches.jsonl'),JSON.stringify({role,cwd,session,slot,start,brief,readOnly:a.includes('--tools=read,grep,glob'),workerEnv:process.env.TESSELATE_WORKER,extension:a.includes('-e')?a[a.indexOf('-e')+1]:null,reminderEnv:Boolean(process.env.TESSELATE_ATTEMPT_BUDGET),prompt:process.env.FIXTURE_SUPERVISION==='1'?prompt:undefined,model:a[a.indexOf('--model')+1],correction:role==='coder'?prompt.split('Controller-approved current correction/clarification for this attempt (not evidence of completion): ')[1]?.split('\n')[0]:undefined})+'\n');
 const round = Number(prompt.match(/round (\d+)/)?.[1] ?? 1);
 const custom = process.env.FIXTURE_CUSTOM_WORKFLOW==='1';
 if(process.env.FIXTURE_SUPERVISION==='1') {

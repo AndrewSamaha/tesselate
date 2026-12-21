@@ -340,6 +340,27 @@ injection channel or controller credential. A queued launch starts its allowance
 when it receives the attempt; a retry is derived again from the currently
 authorized limits.
 
+### Attempt-clock reminders
+
+While the invocation runs, the runner delivers short role-specific time notes at
+eligible feedback boundaries. The cadence follows the remaining fraction of the
+actual capped attempt: every five minutes above 50%, every two minutes from 25%
+to 50%, every minute from 10% to 25%, and every eligible boundary in the final
+10%, with a final-report warning at 5%. A threshold crossing is delivered at the
+next boundary even in a short attempt; missed bands collapse into one note for
+the most urgent band. The attempt snapshot and persisted state keep the clock
+stable across a restart, retry or extension reload.
+
+OMP workers keep `--no-extensions` and load the installed reminder extension
+explicitly; it adds no tools, leaves tool output untouched and supplies passive
+context for the next provider request. Freehand 0.1.4 workers get an
+attempt-local `bash` wrapper that runs the outer `bash -lc` unchanged and appends
+one labeled note after a normal completion, outside pipelines, redirections,
+captured substitutions and the final JSONL result. If the snapshot, assets or
+runtime are missing, delivery is disabled and the prompt plus snapshot remain the
+only disclosure. Notes never extend or reset a budget, retry or cancel work,
+pass an unrun check, accept late output, or act as Driver steering.
+
 ### Resume Reconciliation
 
 Ordinary resume checks active checkpoints before provisioning, resetting validation

@@ -7,6 +7,8 @@ use std::process::ExitStatus;
 const FREEHAND_MANIFEST: &str = "freehand-install.json";
 const BRIDGE: &str = include_str!("../freehand/bridge.ts");
 const ROLES_MODULE: &str = include_str!("../omp/roles.ts");
+const DEADLINE_MODULE: &str = include_str!("../omp/deadline.mjs");
+const DEADLINE_SHIM: &str = include_str!("../omp/deadline-shim.mjs");
 const FREEHAND_SKILL: &str = include_str!("../freehand/SKILL.md");
 
 fn freehand_home() -> Result<PathBuf, CliError> {
@@ -17,7 +19,7 @@ fn freehand_home() -> Result<PathBuf, CliError> {
     Ok(std::path::absolute(path)?)
 }
 
-fn paths(state: &Path, user: &Path) -> [PathBuf; 6] {
+fn paths(state: &Path, user: &Path) -> [PathBuf; 8] {
     let runtime = state.join("freehand-bridge");
     [
         runtime.join("workflow.ts"),
@@ -26,6 +28,8 @@ fn paths(state: &Path, user: &Path) -> [PathBuf; 6] {
         runtime.join("bridge.ts"),
         runtime.join("config.json"),
         user.join("skills/tesselate-workflow/SKILL.md"),
+        runtime.join("deadline.mjs"),
+        runtime.join("deadline-shim.mjs"),
     ]
 }
 
@@ -35,19 +39,29 @@ fn manifest(state: &Path) -> Result<Option<Manifest>, CliError> {
         .transpose()
 }
 
-/// A prior install may predate `roles.ts`; its files are still owned by path.
+/// A prior install may predate `roles.ts` or the deadline assets; its files are
+/// still owned by path, so an upgrade can adopt them without treating the
+/// install as foreign.
 fn legacy_paths(state: &Path, user: &Path) -> Vec<PathBuf> {
     paths(state, user)
         .into_iter()
         .filter(|path| path.file_name().is_some_and(|name| name != "roles.ts"))
         .collect()
 }
+fn pre_reminder_paths(state: &Path, user: &Path) -> Vec<PathBuf> {
+    paths(state, user)
+        .into_iter()
+        .filter(|path| path.file_name().is_some_and(|name| !matches!(name.to_str(), Some("deadline.mjs" | "deadline-shim.mjs"))))
+        .collect()
+}
 
 fn check_targets(state: &Path, prior: &Manifest, user: &Path) -> Result<(), CliError> {
     let paths = paths(state, user);
     let legacy = legacy_paths(state, user);
+    let pre_reminder = pre_reminder_paths(state, user);
     let matches = (prior.files.len() == paths.len() && manifest_matches(prior, user, &paths))
-        || (prior.files.len() == legacy.len() && manifest_matches(prior, user, &legacy));
+        || (prior.files.len() == legacy.len() && manifest_matches(prior, user, &legacy))
+        || (prior.files.len() == pre_reminder.len() && manifest_matches(prior, user, &pre_reminder));
     if !matches {
         return Err(CoreError::Invalid(
             "Freehand installation belongs to a different home or has unexpected paths".into(),
@@ -85,6 +99,8 @@ pub(in crate::cli) fn install(
         ("omp/workflow.ts", WORKFLOW_MODULE),
         ("omp/roles.ts", ROLES_MODULE),
         ("freehand/bridge.ts", BRIDGE),
+        ("omp/deadline.mjs", DEADLINE_MODULE),
+        ("omp/deadline-shim.mjs", DEADLINE_SHIM),
         ("freehand/SKILL.md", FREEHAND_SKILL),
     ])?;
     let user = freehand_home()?;
@@ -136,6 +152,8 @@ pub(in crate::cli) fn install(
         BRIDGE.as_bytes(),
         config.as_slice(),
         skill.as_bytes(),
+        DEADLINE_MODULE.as_bytes(),
+        DEADLINE_SHIM.as_bytes(),
     ];
     let mut next = Manifest {
         agent_dir: user,

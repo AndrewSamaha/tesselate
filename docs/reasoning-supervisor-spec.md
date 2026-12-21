@@ -421,6 +421,46 @@ changes are serialized under the controller, and that they apply only to a later
 invocation: an extension never rewrites a running attempt, restarts a timed-out
 process, or accepts its late output.
 
+### 6.5 Attempt-clock reminders
+
+The runner also delivers a concise, role-specific clock note at eligible feedback
+boundaries; the dispatch prompt and snapshot remain the first disclosure. One
+policy derives the note from the same immutable attempt snapshot and the current
+time, never from a second timer, the uncapped role default or prospective limits:
+
+- Above 50% remaining, at most every five minutes; 25-50%, every two minutes;
+  10-25%, every minute; the final 10%, at every eligible boundary, with a
+  distinct final-report warning at 5%.
+- A crossing into a more urgent band is delivered at the next boundary even in a
+  short attempt. A command that spans several bands produces one note for the
+  most urgent band. Parallel results carry identical text where the harness can
+  collapse them, and the per-attempt state is persisted so a restart or extension
+  reload cannot replay an older cadence.
+- Coder notes ask for preserved partial work, actual check results and named
+  unfinished checks. Reviewer notes ask for current findings and every unverified
+  item. Supervisor notes ask for unresolved decisions and missing evidence.
+  Every note says only the runner enforces the cutoff, a change applies to a later
+  invocation, and earlier notes are superseded. It never passes a check, changes
+  scope, resets a budget, cancels work, authorizes a retry, accepts late output or
+  serves as Driver steering or progress evidence.
+
+Delivery is harness-specific and adds no authority. OMP keeps ambient discovery
+off (`--no-extensions`) and loads an attempt-selected, trusted extension
+explicitly; the extension registers no tools, leaves tool results unchanged, and
+returns passive `tool_result.additionalContext` before the next provider request.
+Read-only roles keep their read/grep/glob tool set. Freehand 0.1.4 keeps its
+observational `post_bash` hook unused; an attempt-local `bash` wrapper on `PATH`
+runs the outer `bash -lc` with the original arguments, working directory,
+environment, stdio, exit status and signals, then appends one labeled note after
+normal completion. Nested shells bypass the wrapper, so the note cannot enter a
+pipeline, redirection, captured substitution or the final JSONL result.
+
+A missing snapshot, asset or runtime disables delivery instead of blocking the
+launch; the prompt and read-only snapshot are the visible fallback. Nothing
+records a delivery acknowledgment that was not observed. `scripts/check-deadline-reminders.mjs`
+runs the policy, wrapper, OMP and Freehand model-visible checks with isolated
+headless harnesses and scripted providers.
+
 ## 7. Review reconciliation and correction
 
 For each review round, the supervisor must:
