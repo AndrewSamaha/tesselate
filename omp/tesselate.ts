@@ -506,14 +506,22 @@ function credentialPath(config: Config, issued: CredentialState): string {
   if (!metadata.isFile() || (metadata.mode & 0o077) !== 0) throw new Error("Role credential file is not private; preserve run for manual recovery.");
   return path;
 }
-function runProcess(binary: string, args: string[], cwd?: string, env?: NodeJS.ProcessEnv): Promise<string> {
+function runProcess(binary: string, args: string[], cwd?: string, env?: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<string> {
   const { promise, resolve: accept, reject } = Promise.withResolvers<string>();
   const child = spawn(binary, args, { cwd, env: env ?? process.env, stdio: ["ignore", "pipe", "pipe"] });
-  let out = ""; let err = "";
+  let out = ""; let err = ""; let settled = false;
+  const finish = (settle: () => void) => { if (settled) return; settled = true; signal?.removeEventListener("abort", cancel); settle(); };
+  const cancel = () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+    const error = Object.assign(new Error("Tesselate attention wait cancelled."), { name: "AbortError" });
+    finish(() => reject(error));
+  };
+  if (signal?.aborted) cancel();
+  else signal?.addEventListener("abort", cancel, { once: true });
   child.stdout!.on("data", (chunk: Buffer) => { out += chunk; });
   child.stderr!.on("data", (chunk: Buffer) => { err += chunk; });
-  child.on("error", reject);
-  child.on("close", code => code === 0 ? accept(out.trim()) : reject(new Error(`${binary} exited ${code}: ${err.slice(-1200)}`)));
+  child.on("error", error => finish(() => reject(error)));
+  child.on("close", code => finish(() => code === 0 ? accept(out.trim()) : reject(new Error(`${binary} exited ${code}: ${err.slice(-1200)}`))));
   return promise;
 }
 async function git(repo: string, ...args: string[]): Promise<string> {
@@ -521,12 +529,14 @@ async function git(repo: string, ...args: string[]): Promise<string> {
 }
 // Coordinator mutations fence run revisions; only model processes run in parallel.
 let cliTail: Promise<unknown> = Promise.resolve();
-async function cli<T = Record<string, unknown>>(config: Config, credential: string, command: string[], params?: unknown, key?: string): Promise<T> {
+async function cli<T = Record<string, unknown>>(config: Config, credential: string, command: string[], params?: unknown, key?: string, signal?: AbortSignal): Promise<T> {
   const args = ["--state-dir", config.state_dir, "--credential-file", credential, ...command];
   if (params !== undefined) args.push("--params", JSON.stringify(params));
   if (key !== undefined) args.push("--idempotency-key", key);
-  const pending = cliTail.then(() => runProcess(config.binary, args));
-  cliTail = pending.catch(() => undefined);
+  // A bounded wait must not sit in the mutation queue: another driver read has to
+  // remain possible while it blocks, and abort must kill only this child.
+  const pending = signal ? runProcess(config.binary, args, undefined, undefined, signal) : cliTail.then(() => runProcess(config.binary, args));
+  if (!signal) cliTail = pending.catch(() => undefined);
   const response: unknown = JSON.parse(await pending);
   if (response === null) return response as T;
   if (typeof response !== "object") throw new Error("Unexpected Tesselate CLI response.");
@@ -534,10 +544,11 @@ async function cli<T = Record<string, unknown>>(config: Config, credential: stri
   delete (response as Record<string, unknown>).credential;
   return response as T;
 }
-async function call<T = Record<string, unknown>>(config: Config, credential: string, op: string, params: unknown, key?: string): Promise<T> {
+async function call<T = Record<string, unknown>>(config: Config, credential: string, op: string, params: unknown, key?: string, signal?: AbortSignal): Promise<T> {
   try {
-    return await cli<T>(config, credential, ["call", `tesselate.v1.${op}`], params, key);
+    return await cli<T>(config, credential, ["call", `tesselate.v1.${op}`], params, key, signal);
   } catch (error) {
+    if ((error as { name?: string }).name === "AbortError") throw error;
     const text = cleanError(error);
     const role = credentialRoleFor(config, credential);
     if (/unauthenticated session/i.test(text)) {
@@ -555,6 +566,22 @@ async function call<T = Record<string, unknown>>(config: Config, credential: str
 function value<T>(result: { value: T }): T {
   if (result.value === undefined) throw new Error("Tesselate mutation response is missing its value.");
   return result.value;
+}
+// A detached Driver may still inspect its run. Timeline reads therefore fall back
+// to the Supervisor only for authorization, never for an invalid cursor or a
+// transport failure that a second credential could not repair.
+async function readCoordinator<T = Record<string, unknown>>(config: Config, op: string, params: unknown, signal?: AbortSignal): Promise<T> {
+  const credentials = [...new Set([config.driver_credential_file, config.supervisor_credential_file].filter((path): path is string => Boolean(path)))];
+  let last: unknown;
+  for (const credential of credentials) {
+    try { return await call<T>(config, credential, op, params, undefined, signal); }
+    catch (error) {
+      if ((error as { name?: string }).name === "AbortError") throw error;
+      if (!isCredentialFailure(error) && !/not authorized|no driver attached/i.test(cleanError(error))) throw error;
+      last = error;
+    }
+  }
+  throw last instanceof Error ? last : new Error(`${op} failed: no readable role credential is available.`);
 }
 async function listed<T = Record<string, unknown>>(config: Config, credential: string, op: string, params: Record<string, unknown>): Promise<T[]> {
   let after: string | null = null; const items: T[] = [];
@@ -5899,12 +5926,224 @@ export function statusBlock(record: RunRecord, state: RunState, waiting: unknown
     remedies: deadlineRecovery ? [deadlineRecovery.driverReady ? "feature extend" : "feature attach"] : guidance ? guidance.remedies : state === "idle" ? ["resume"] : state === "needs-approval" ? ["resolve", "amend"] : state === "needs-driver" ? ["continue"] : state === "needs-retry" ? ["resume with reason"] : [],
   };
 }
+// The durable position of the authoritative event history. Status captures it
+// before assembling the snapshot, so a subscription started from it cannot miss a
+// transition that happened while the snapshot was being read.
+export type TimelineHead = { sequence: number; cursor: string };
+export type AttentionKind = "request" | "candidate" | "evidence" | "decision" | "approval" | "retry" | "stall" | "exhaustion" | "stopped" | "completed" | "lifecycle";
+export type AttentionEvent = {
+  schema_version: 1; run_id: string; event_id: string; sequence: number; transition: string;
+  kind: AttentionKind; attention: boolean; condition: string | null; object: string | null;
+  actor: { id: string; role: string } | null; unblocked_by: string | null; remedies: string[];
+  at: string; links: Record<string, string>;
+};
+export type TimelineEvent = {
+  schema_version: number; sequence: number; event_id: string; occurred_at: string;
+  actor?: { id?: string; display_name?: string; role?: string } | null;
+  run_id?: string | null; task_id?: string | null; event_type: string; payload?: unknown;
+};
 // A machine-readable attention signal, derived from the authoritative status rather
 // than a second account of it. A driver can subscribe to this instead of polling.
-export function attentionSignal(run: { run_id: string; state: RunState; updated: number } & ReturnType<typeof statusBlock>) {
+export function attentionSignal(run: { run_id: string; state: RunState; updated: number } & ReturnType<typeof statusBlock>,
+  head?: TimelineHead | null) {
   if (!["needs-approval", "needs-driver", "needs-retry", "stopped"].includes(run.state)) return null;
-  return { run_id: run.run_id, sequence: run.updated, event: `attention.${run.state}`, condition: run.blocked?.condition ?? null,
+  return { run_id: run.run_id, sequence: head?.sequence ?? run.updated, cursor: head?.cursor ?? null,
+    event: `attention.${run.state}`, condition: run.blocked?.condition ?? null,
     object: run.blocked?.object ?? null, unblocked_by: run.unblocked_by, remedies: run.remedies };
+}
+
+const ATTENTION_KINDS = new Set<AttentionKind>(["decision", "approval", "retry", "stall", "exhaustion", "stopped", "completed"]);
+// Event types that can produce a transition a driver must see. Unrelated stream
+// chatter such as task.progress is excluded, so a wait returns the next relevant
+// transition rather than waking for every heartbeat.
+const ATTENTION_EVENT_TYPES = ["run.created", "task.created", "task.submitted", "run.candidate_selected",
+  "review.round_requested", "review.recheck_requested", "review.submitted", "review.findings_dispositioned",
+  "human.requested", "human.resolved", "human.resolution_reaffirmed", "human.expired", "human.escalated",
+  "human.transition_requested", "human.review_deferral_requested",
+  "run.driver_attached", "run.driver_detached", "run.driver_choice", "run.driver_retry", "run.publish_approved",
+  "task.repaired", "run.limit_reached", "run.limit_expired", "run.completed",
+  "worker.attempt_finished", "supervision.changed"];
+const TRACE_EVENT_TYPES = [...ATTENTION_EVENT_TYPES, "task.assigned", "run.resumed", "notification.delivered",
+  "controller.projection_recorded"];
+
+function payloadObject(event: TimelineEvent): Record<string, unknown> {
+  const value = event.payload;
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+function safeText(value: unknown, maximum = 200): string | null {
+  return typeof value === "string" && value.length > 0 && value.length <= maximum && !/[\u0000-\u001f\u007f]/.test(value)
+    ? value : null;
+}
+function lastCandidate(value: unknown): string | null {
+  if (!Array.isArray(value)) return null;
+  const last = value.at(-1);
+  return last && typeof last === "object" ? safeText((last as { commit_id?: unknown }).commit_id, 64) : null;
+}
+// Project an authoritative event into the notification shape. Only named
+// identifiers, actor attribution, bounded conditions and remedies cross this
+// boundary: payload evidence, credentials, questions and raw logs do not.
+export function projectAttentionEvent(event: TimelineEvent, runId: string): AttentionEvent | null {
+  if (!event || event.run_id !== runId || typeof event.event_type !== "string" ||
+      !Number.isSafeInteger(event.sequence) || typeof event.event_id !== "string") return null;
+  const payload = payloadObject(event);
+  const links: Record<string, string> = {};
+  if (event.task_id && safeText(event.task_id, 64)) links.task_id = event.task_id;
+  const object = (value: unknown) => safeText(value, 200);
+  const actor = event.actor && safeText(event.actor.id, 64) && safeText(event.actor.role, 32)
+    ? { id: event.actor.id!, role: event.actor.role! } : null;
+  const emit = (kind: AttentionKind, condition: string, blockedObject: string | null, unblocked_by: string | null,
+    remedies: string[], attention: boolean): AttentionEvent => ({
+      schema_version: 1, run_id: runId, event_id: event.event_id, sequence: event.sequence,
+      transition: event.event_type, kind, attention, condition, object: blockedObject,
+      actor, unblocked_by, remedies, at: event.occurred_at, links,
+    });
+  switch (event.event_type) {
+    case "run.created":
+      return emit("request", "a run was requested", runId, "no one", ["feature status"], false);
+    case "task.created":
+      return emit("request", "a task was requested", event.task_id ?? null, "no one", ["feature status"], false);
+    case "task.assigned":
+      return emit("request", "a task was assigned", event.task_id ?? null, "no one", [], false);
+    case "task.submitted": {
+      const candidate = lastCandidate(payload.commits);
+      if (candidate) links.candidate = candidate;
+      return emit("candidate", "a candidate was submitted for review", candidate ?? event.task_id ?? null, "no one", [], false);
+    }
+    case "run.candidate_selected": {
+      const candidate = safeText(payload.commit_id, 64);
+      if (candidate) links.candidate = candidate;
+      return emit("decision", "a candidate was selected", candidate ?? event.task_id ?? null, "no one", ["feature publish"], false);
+    }
+    case "review.round_requested":
+    case "review.recheck_requested": {
+      const candidate = lastCandidate(payload.commit_refs);
+      if (candidate) links.candidate = candidate;
+      return emit("evidence", event.event_type === "review.recheck_requested" ? "a re-review was requested" : "a review was requested",
+        candidate ?? event.task_id ?? null, "reviewer", [], false);
+    }
+    case "review.submitted": {
+      const passed = payload.passed === true;
+      const review = safeText(payload.review_id, 64);
+      const round = safeText(payload.round_id, 64);
+      if (review) links.review_id = review;
+      if (round) links.round_id = round;
+      return emit("evidence", passed ? "a review passed" : "a review did not pass", review ?? event.task_id ?? null,
+        passed ? "no one" : "driver", passed ? [] : ["feature repair", "feature status"], !passed);
+    }
+    case "review.findings_dispositioned": {
+      const dispositions = Array.isArray(payload.dispositions) ? payload.dispositions.length : 0;
+      return emit("evidence", "review findings were dispositioned", event.task_id ?? null, "no one",
+        dispositions ? ["feature status"] : [], false);
+    }
+    case "human.requested": {
+      const request = safeText(payload.request_id, 64);
+      if (request) links.request_id = request;
+      const choices = Array.isArray(payload.choices) ? payload.choices.filter(choice => typeof choice === "string") : [];
+      const approval = choices.some(choice => /approve|reject|accept|decline/i.test(choice as string));
+      return emit(approval ? "approval" : "decision", "a person must decide", request ?? "pending human request",
+        "person", ["feature resolve", "feature status"], true);
+    }
+    case "human.resolved":
+    case "human.resolution_reaffirmed": {
+      const request = safeText(payload.request_id, 64);
+      if (request) links.request_id = request;
+      return emit("decision", "a person recorded a decision", request ?? "human request", "no one", [], false);
+    }
+    case "human.expired":
+    case "human.escalated": {
+      const request = safeText(payload.request_id, 64);
+      if (request) links.request_id = request;
+      return emit("decision", event.event_type === "human.expired" ? "a human request expired" : "a human request was escalated",
+        request ?? "human request", "person", ["feature question", "feature status"], true);
+    }
+    case "human.transition_requested":
+    case "human.review_deferral_requested": {
+      const request = safeText(payload.request_id, 64);
+      if (request) links.request_id = request;
+      return emit("approval", "a human approval was requested", request ?? "human request", "person",
+        ["feature resolve", "feature status"], true);
+    }
+    case "run.driver_attached":
+    case "run.driver_detached":
+      return emit("lifecycle", event.event_type === "run.driver_attached" ? "a driver attached" : "a driver detached",
+        actor?.id ?? null, "driver", [], false);
+    case "run.driver_choice":
+      return emit("decision", "a driver chose the next step", object(payload.selection), "no one",
+        ["feature continue"], false);
+    case "run.driver_retry":
+      return emit("retry", "a driver authorized a retry", null, "no one", ["feature resume"], false);
+    case "run.publish_approved":
+      return emit("approval", "publication was approved", null, "no one", ["feature publish"], false);
+    case "task.repaired":
+      return emit("retry", "a task was repaired after an exhausted budget", event.task_id ?? null, "driver",
+        ["feature resume", "feature status"], false);
+    case "run.limit_reached":
+      return emit("exhaustion", "a run limit was reached", object(payload.reason) ?? runId, "driver or person",
+        ["feature status", "feature extend", "feature resume"], true);
+    case "run.limit_expired":
+      return emit("stopped", "the run duration limit was reached", object(payload.reason) ?? runId, "driver or person",
+        ["feature extend", "feature resume", "feature status"], true);
+    case "run.completed":
+      return emit("completed", "the run completed", runId, "person or driver",
+        ["feature publish", "feature status"], true);
+    case "worker.attempt_finished": {
+      const attempt = safeText(payload.attempt_id, 64);
+      if (attempt) links.attempt_id = attempt;
+      const outcome = safeText(payload.outcome, 32);
+      if (outcome === "timed_out") return emit("stall", "a worker attempt reached its time budget", attempt ?? event.task_id ?? null,
+        "driver", ["feature status", "feature repair"], true);
+      if (["failed", "interrupted", "unknown", "exit_failure", "launch_failure", "no_final_result", "invalid_output"].includes(outcome ?? "")) {
+        return emit("retry", "a worker attempt failed", attempt ?? event.task_id ?? null, "driver",
+          ["feature status", "feature repair"], true);
+      }
+      return emit("evidence", "a worker attempt finished", attempt ?? event.task_id ?? null, "no one", [], false);
+    }
+    case "supervision.changed": {
+      const command = payload.command && typeof payload.command === "object" && !Array.isArray(payload.command)
+        ? payload.command as Record<string, unknown> : {};
+      switch (safeText(command.kind, 64)) {
+        case "driver_repair":
+          return emit("decision", "a driver repair was recorded", null, "no one", ["feature status"], false);
+        case "extend_policy":
+        case "grant_authority":
+        case "set_review_quorum":
+          return emit("approval", "a delegated policy change was recorded", null, "no one", ["feature status"], false);
+        case "retry_review_correction":
+        case "reconcile_attempt":
+          return emit("retry", "a bounded retry was authorized", null, "no one", ["feature status"], false);
+        case "preview_recovery":
+        case "preview_alternative":
+        case "preview":
+        case "refresh_checkpoint":
+        case "revise_question":
+          return emit("decision", "a checkpoint decision needs a response", null, "driver or person",
+            ["feature status", "feature resolve"], true);
+        case "resolve_recovery":
+        case "resolve_alternative":
+        case "resolve_preview":
+        case "resolve_findings":
+        case "apply_recovery":
+        case "apply_preview":
+          return emit("decision", "a checkpoint decision was recorded", null, "no one", ["feature resume"], false);
+        case "deliver_integration":
+          return emit("candidate", "an integration candidate was delivered", null, "no one", ["feature status"], false);
+        case "record_projection":
+        case "admit_artifact":
+        case "retrieve":
+          return emit("evidence", "supervision evidence was recorded", null, "no one", [], false);
+        default:
+          return emit("lifecycle", "supervision state changed", null, "no one", [], false);
+      }
+    }
+    case "run.resumed":
+      return emit("lifecycle", "the run resumed", null, "no one", [], false);
+    case "notification.delivered":
+      return emit("lifecycle", "a completion notification was delivered", null, "no one", [], false);
+    case "controller.projection_recorded":
+      return emit("evidence", "a controller projection was recorded", null, "no one", [], false);
+    default:
+      return null;
+  }
 }
 
 function provisioningPolicy(config: Config, repo: string): string[] {
@@ -6763,6 +7002,7 @@ async function statusWithoutAuthorization(config: Config, repo: string, id?: str
     const status = { ...recorded, blocked, unblocked_by: "operator", remedies };
     return [{ run_id: runId, harness: record.harness ?? "omp", goal: record.spec.goal, status,
       attention: attentionSignal({ run_id: runId, updated: recordUpdated(config, runId), ...status }),
+      attention_cursor: null,
       phase: record.phase, state: recorded.state, driver: record.driver,
       driver_attached: Boolean(record.driver && !record.driver.detached_at),
       waiting: record.supervisor_waiting ?? record.pending_input ?? record.graph?.waiting,
@@ -6786,6 +7026,22 @@ async function workflowStatusFromCoordinator(config: Config, repo: string, id?: 
     // look identical to an empty repository.
     const credential = await inspectCredential(config, config.supervisor_credential_file, "supervisor");
     if (credential.state !== "ok") return await statusWithoutAuthorization(config, repo, id, credential);
+  }
+  // Capture the durable position before reading state. A status snapshot is only
+  // race-free together with a cursor taken at or before the state it describes;
+  // events that arrive during assembly are then replayed, never lost.
+  const heads = new Map<string, TimelineHead>();
+  for (const runId of ids) {
+    const record = load(config, runId);
+    if (record?.repository !== repo) continue;
+    try {
+      const head = await readCoordinator<TimelineHead>(config, "timeline.head", { scope: { run_id: runId } });
+      if (!Number.isSafeInteger(head?.sequence) || typeof head?.cursor !== "string") throw new Error("Invalid timeline head.");
+      heads.set(runId, head);
+    } catch (error) {
+      if (isCredentialFailure(error)) throw error;
+      // Status stays available; this run's stream is explicitly unavailable.
+    }
   }
   const projects = new Set(ids.map(id => load(config, id)).filter(record => record?.repository === repo).map(record => record!.project_id));
   const canonical = new Map<string, RunSummary>();
@@ -6823,8 +7079,10 @@ async function workflowStatusFromCoordinator(config: Config, repo: string, id?: 
       state?.checkpoints.find(c => c.status === "needs-human"), deadlineBlocked ? {
         at: deadlineAt, driverReady: Boolean(config.driver_credential_file && record.driver && !record.driver.detached_at),
       } : undefined) : undefined;
+    const head = heads.get(id);
     return record?.repository === repo ? [{ run_id: id, harness: record.harness ?? "omp", goal: record.spec.goal,
-      ...(reported ? { status: reported, attention: attentionSignal({ run_id: id, updated: recordUpdated(config, id), ...reported }) } : {}),
+      ...(reported ? { status: reported, attention: attentionSignal({ run_id: id, updated: recordUpdated(config, id), ...reported }, head) } : {}),
+      attention_cursor: head ? { sequence: head.sequence, cursor: head.cursor } : null,
       phase: record.phase, state: reported?.state ?? runState(record),
       ...(deadlineAt ? { deadline: { effective_at: deadlineAt, needs_extension: deadlineBlocked, ...budget } } : {}), driver: record.driver, driver_attached: Boolean(record.driver && !record.driver.detached_at), waiting: previewWaiting ?? record.supervisor_waiting ?? record.pending_input ?? record.graph?.waiting, supervision: state ? { spec_revision: state.revisions.at(-1)?.revision, previews:state.previews, recovery_previews:state.recovery_previews, driver_repairs:state.driver_repairs, verification_alternatives:state.verification_alternatives, pending_questions:state.checkpoints.filter(c => c.status === "needs-human"), instruction_evidence:"prompt-bound / launch-observed / model-acknowledged; not runtime-certified", startup_acknowledgment:"optional legacy evidence only", attempts:state.attempts, milestones:state.milestones?.slice(-20), milestone_cursor:state.milestones?.at(-1)?.sequence, checkpoints: state.checkpoints.map(c => ({ id: c.id, reason: c.reason, status: c.status, attempts:c.attempts, attempt_limit:c.attempt_limit ?? 2, summary: c.proposal?.summary })), delivery_blocked: state.deliveries.filter(d => d.blocked).map(d => d.attempt_id), live_delivery: "unavailable", guidance_delivery:"next-invocation" } : undefined, error: record.error, branch: record.branch,
       ...(live ? { liveness: live } : {}), interventions: record.interventions?.slice(-50) ?? [],
@@ -6918,8 +7176,8 @@ async function workflowStatusFromCoordinator(config: Config, repo: string, id?: 
       ? await findingVerification(config, record).catch(error => ({ status: "unavailable", reason: cleanError(error) })) : undefined;
     const answerStatus = prompt && status && { ...status, remedies: ["resume"], blocked: {
       condition: "a person must decide", object: prompt.id, remedy: "Show waiting.question and choices, then resume with answers keyed by waiting.id" } };
-    return { ...runs[0], ...(state ? { checkpoint_supersessions: checkpointSupersessions(state) } : {}), ...(verification ? { finding_verification: verification } : {}), ...(correctionStatus ? {status: correctionStatus, attention: attentionSignal({run_id:id, updated:runs[0].updated, ...correctionStatus})} : {}), ...(feedback.length ? {submission_feedback: feedback} : {}), ...(summary.length || eligible.length ? { response_corrections: { plans: summary, preview_candidates: eligible, retry_candidates: retryCandidates, metrics: correctionMetrics(summary) } } : {}), ...(prompt && answerStatus ? { waiting: prompt, status: answerStatus,
-      attention: attentionSignal({run_id:id, updated:runs[0].updated, ...answerStatus}) } : {}), spec: record.spec, graph: record.graph?.graph, results: record.graph?.results,
+    return { ...runs[0], ...(state ? { checkpoint_supersessions: checkpointSupersessions(state) } : {}), ...(verification ? { finding_verification: verification } : {}), ...(correctionStatus ? {status: correctionStatus, attention: attentionSignal({run_id:id, updated:runs[0].updated, ...correctionStatus}, heads.get(id))} : {}), ...(feedback.length ? {submission_feedback: feedback} : {}), ...(summary.length || eligible.length ? { response_corrections: { plans: summary, preview_candidates: eligible, retry_candidates: retryCandidates, metrics: correctionMetrics(summary) } } : {}), ...(prompt && answerStatus ? { waiting: prompt, status: answerStatus,
+      attention: attentionSignal({run_id:id, updated:runs[0].updated, ...answerStatus}, heads.get(id)) } : {}), spec: record.spec, graph: record.graph?.graph, results: record.graph?.results,
       output_set: record.graph?.graph.output !== undefined,
       ...(record.graph && !record.graph.graph.output && record.graph.waiting?.kind === "batch"
         ? { warning: "The graph has no output node; set one with continue when the final assignment exists." } : {}),
@@ -6951,6 +7209,96 @@ export async function workflowStatus(config: Config, repo: string, id?: string) 
   } catch (error) {
     if (!isCredentialFailure(error)) throw error;
     return await statusWithoutAuthorization(config, repo, id);
+  }
+}
+
+export type AttentionOptions = { cursor?: string; timeoutSeconds?: number; limit?: number; includeTrace?: boolean; replay?: boolean };
+type AttentionStatusRun = { run_id?: string; state?: RunState; attention?: ReturnType<typeof attentionSignal>;
+  attention_cursor?: { sequence: number; cursor: string } | null; runs?: AttentionStatusRun[] };
+export type AttentionResult = {
+  run_id: string; state: RunState; cursor: string | null; snapshot: ReturnType<typeof attentionSignal>;
+  events: AttentionEvent[]; timed_out: boolean; cancelled: boolean; include_trace: boolean; replay: boolean;
+};
+function timelinePage(value: unknown): { items: TimelineEvent[]; next_cursor: string | null } {
+  if (!value || typeof value !== "object") throw new Error("Unexpected Tesselate timeline response.");
+  const page = value as { items?: unknown; next_cursor?: unknown };
+  if (!Array.isArray(page.items) || (page.next_cursor !== null && typeof page.next_cursor !== "string")) {
+    throw new Error("Unexpected Tesselate timeline page.");
+  }
+  return { items: page.items as TimelineEvent[], next_cursor: page.next_cursor };
+}
+function projectEvents(events: TimelineEvent[], runId: string, includeTrace: boolean): AttentionEvent[] {
+  return events.flatMap(event => {
+    const projected = projectAttentionEvent(event, runId);
+    if (!projected) return [];
+    return includeTrace || ATTENTION_KINDS.has(projected.kind) ? [projected] : [];
+  });
+}
+// A bounded replay of the authoritative history. It is a read from the first
+// events the coordinator retained, capped by `limit` and never inferred from logs.
+export async function replayAttention(config: Config, repo: string, id: string, limit = 100, includeTrace = false): Promise<AttentionResult> {
+  const record = workflowRecord(config, repo, id);
+  const bounded = Math.max(1, Math.min(200, Math.trunc(limit)));
+  const page = timelinePage(await readCoordinator(config, "timeline.read",
+    { scope: { run_id: id }, page: { limit: bounded, after: null } }));
+  return { run_id: id, state: runState(record), cursor: page.next_cursor,
+    snapshot: null, events: projectEvents(page.items, id, includeTrace), timed_out: false,
+    cancelled: false, include_trace: includeTrace, replay: true };
+}
+// Wait on the authoritative event stream. The first call takes a status snapshot
+// with the durable cursor captured before it; later calls pass that cursor back,
+// so a disconnected driver resumes where it stopped instead of polling status.
+export async function attentionForRun(config: Config, repo: string, id: string,
+  options: AttentionOptions = {}, signal?: AbortSignal): Promise<AttentionResult> {
+  const record = workflowRecord(config, repo, id);
+  const includeTrace = options.includeTrace === true;
+  const timeoutSeconds = Math.max(0, Math.min(600, options.timeoutSeconds ?? 60));
+  const limit = Math.max(1, Math.min(100, Math.trunc(options.limit ?? 50)));
+  if (options.replay === true) return replayAttention(config, repo, id, limit, includeTrace);
+  let cursor = options.cursor?.trim() || undefined;
+  if (cursor && (cursor.length > 200 || /\s/.test(cursor))) throw new Error("The attention cursor is invalid; resynchronize with feature status.");
+  let snapshot: ReturnType<typeof attentionSignal> = null;
+  let state = runState(record);
+  if (!cursor) {
+    // A run-specific status is the run object; a repository status wraps runs.
+    const status = await workflowStatus(config, repo, id) as AttentionStatusRun;
+    const run: AttentionStatusRun = Array.isArray(status.runs)
+      ? status.runs.find(candidate => candidate.run_id === id) ?? status.runs[0] : status;
+    if (!run) throw new Error(`Run ${id} was not found for ${repo}.`);
+    if (!run.attention_cursor?.cursor) {
+      throw new Error("The authoritative attention cursor is unavailable. Status is a local projection or the event history is unreachable; repair coordinator access, then call feature status before subscribing. Do not infer transitions from logs.");
+    }
+    cursor = run.attention_cursor.cursor;
+    snapshot = run.attention ?? null;
+    state = run.state ?? state;
+  }
+  const eventTypes = includeTrace ? TRACE_EVENT_TYPES : ATTENTION_EVENT_TYPES;
+  const deadline = Date.now() + timeoutSeconds * 1000;
+  let current = cursor;
+  for (;;) {
+    if (signal?.aborted) return { run_id: id, state, cursor: current, snapshot, events: [], timed_out: false, cancelled: true, include_trace: includeTrace, replay: false };
+    const remaining = deadline - Date.now();
+    const waitMs = Math.max(0, Math.min(remaining, 600_000));
+    let page: { items: TimelineEvent[]; next_cursor: string | null };
+    try {
+      page = timelinePage(await readCoordinator(config, "timeline.wait",
+        { scope: { run_id: id }, after: current, limit, timeout_ms: waitMs, event_types: eventTypes }, signal));
+    } catch (error) {
+      if ((error as { name?: string }).name === "AbortError") {
+        return { run_id: id, state, cursor: current, snapshot, events: [], timed_out: false, cancelled: true, include_trace: includeTrace, replay: false };
+      }
+      throw error;
+    }
+    const events = projectEvents(page.items, id, includeTrace);
+    if (events.length) {
+      return { run_id: id, state, cursor: page.next_cursor ?? current, snapshot, events,
+        timed_out: false, cancelled: false, include_trace: includeTrace, replay: false };
+    }
+    if (page.next_cursor) { current = page.next_cursor; continue; }
+    if (Date.now() >= deadline) {
+      return { run_id: id, state, cursor: current, snapshot, events: [], timed_out: true,
+        cancelled: false, include_trace: includeTrace, replay: false };
+    }
   }
 }
 
@@ -7258,7 +7606,7 @@ export default function tesselateExtension(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "tesselate_feature_workflow",
     label: "Manage Tesselate workflows",
-   description: "Manage a driver-authored Tesselate run: attach or detach a driver with a reason; continue a batch or decision; await a state (needs-driver, needs-approval, needs-retry, finished, stopped, failed) instead of polling; resume with retry when validation was interrupted; inspect preserved timed-out coder work or restore it with an explicit attempt_id after attaching the Driver; inspect a worker's liveness, recorded progress evidence and bounded stall warning; queue narrowed guidance or cancel a verified owned process with a reason; authorize a later replacement with a different permitted model or brief; publish a completed run to a human-readable branch; approve-publish; repair operational gates and verified probe receipts as the attached Driver; reconcile a stale record; or steer a live worker with STOP_AND_REPORT, NARROW_SCOPE, or RETURN_VERDICT. Inspect, save, and revise workflow templates here too.",
+   description: "Manage a driver-authored Tesselate run: attach or detach a driver with a reason; inspect authoritative status with its durable attention cursor; wait on the replayable event stream for the next decision, approval, retry, stall, exhaustion, stop or completion without polling status, resuming from a durable cursor and returning the same event identities on duplicate delivery; continue a batch or decision; await a state (needs-driver, needs-approval, needs-retry, finished, stopped, failed) instead of polling; resume with retry when validation was interrupted; inspect preserved timed-out coder work or restore it with an explicit attempt_id after attaching the Driver; inspect a worker's liveness, recorded progress evidence and bounded stall warning; queue narrowed guidance or cancel a verified owned process with a reason; authorize a later replacement with a different permitted model or brief; publish a completed run to a human-readable branch; approve-publish; repair operational gates and verified probe receipts as the attached Driver; reconcile a stale record; or steer a live worker with STOP_AND_REPORT, NARROW_SCOPE, or RETURN_VERDICT. Inspect, save, and revise workflow templates here too.",
     parameters: pi.zod.object({
       action: pi.zod.string(), reference: pi.zod.string().optional(), name: pi.zod.string().optional(),
       run_id: pi.zod.string().optional(), workflow_graph: pi.zod.string().optional(),
@@ -7274,6 +7622,8 @@ export default function tesselateExtension(pi: ExtensionAPI): void {
       retry_timed_out: pi.zod.array(pi.zod.string()).optional(), attempts_per_label: pi.zod.number().optional(),
       review_quorum: pi.zod.number().optional(),
       attempt_id: pi.zod.string().optional(), paths: pi.zod.array(pi.zod.string()).optional(),
+      cursor: pi.zod.string().optional(), include_trace: pi.zod.boolean().optional(), replay: pi.zod.boolean().optional(),
+      limit: pi.zod.number().optional(),
     }),
     async execute(_id, params, _signal, _update, ctx) {
       const reply = (text: string, isError = false, details?: { completedRunId: string }) =>
@@ -7300,6 +7650,18 @@ export default function tesselateExtension(pi: ExtensionAPI): void {
         }
         const record = run_id ? (await runsForRepo(config, repo)).find(item => item.run.id === run_id)?.record : undefined;
         if (run_id && !record) throw new Error(`Run ${run_id} was not found for this repository.`);
+        if (action === "status") {
+          if (!run_id) throw new Error("Specify a run ID to inspect authoritative status and its attention cursor.");
+          return reply(JSON.stringify(await workflowStatus(config, repo, run_id), null, 2));
+        }
+        if (action === "attention") {
+          if (!run_id) throw new Error("Specify a run ID to wait for its next relevant transition.");
+          const result = await attentionForRun(config, repo, run_id, {
+            cursor: params.cursor, timeoutSeconds: params.timeout_seconds, limit: params.limit,
+            includeTrace: params.include_trace === true, replay: params.replay === true,
+          }, _signal);
+          return reply(JSON.stringify(result, null, 2));
+        }
         if (action === "save" || action === "revise") {
           if (!name || (action === "revise" && !reference) || (action === "save" && reference)) {
             throw new Error("Use save with a new name or revise with a name and exact latest revision.");
@@ -7374,7 +7736,7 @@ export default function tesselateExtension(pi: ExtensionAPI): void {
           return reply(`${completionSummary(resumed)}\nReport this result to the user. Do not start another run or modify files unless the user asks.`,
             false, resumed.phase === "done" ? { completedRunId: resumed.run_id } : undefined);
         }
-        if (action !== "continue") throw new Error("Actions: list, inspect, inspect-worker, save, revise, attach, detach, continue, await, salvage, publish, approve-publish, repair, reconcile, steer, replace, resume.");
+        if (action !== "continue") throw new Error("Actions: list, inspect, inspect-worker, status, attention, save, revise, attach, detach, continue, await, salvage, publish, approve-publish, repair, reconcile, steer, replace, resume.");
         if (!record) throw new Error("Choose an unfinished driver-authored run to continue.");
         return workflowReply(await continueWorkflow(config, record, ctx.ui, {
           batch: workflow_graph === undefined ? undefined : JSON.parse(workflow_graph), decision, reason,

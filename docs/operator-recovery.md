@@ -159,13 +159,50 @@ If the last supported recovery attempt failed, that cause is preserved in
 checkpoint question is waiting. A failed recovery must not disappear behind a
 generic waiting message.
 
+## Driver attention without polling
+
+`feature attention` is a bounded read over the coordinator's authoritative event
+history. It does not derive a second state or replay logs.
+
+- Call it with `run_id` and no `cursor` for the first wait. Status captures the
+  durable `attention_cursor` before assembling its snapshot, then the wait starts
+  from that cursor. A transition that lands during snapshot assembly is replayed,
+  not lost; it may therefore appear both in the snapshot and the first event page.
+- Stop waiting by disconnecting or cancelling. The last returned `cursor` can be
+  stored and passed back after reconnect, a coordinator restart, or a new Driver
+  session. Cursor rows and event history are retained for the lifetime of the
+  coordinator database; there is no automatic pruning.
+- Delivery is at-least-once across reconnects: the same cursor returns the same
+  `event_id` and `sequence`. Deduplicate by `event_id`. Replay is a read-only
+  operation and cannot approve, retry, or publish anything.
+- A known but old cursor replays every matching transition after it, so it is
+  safe to store and reuse. An unknown cursor (for example after a replaced
+  coordinator database) fails with `unknown event cursor` instead of silently
+  skipping. Resynchronize explicitly with `feature status`: take the new
+  `attention_cursor` and accept that transitions between the old cursor and the
+  new snapshot are not replayed. The full history remains available with
+  `include_trace: true` or `replay: true` for audit.
+- Each event names its run identity and sequence and distinguishes `decision`,
+  `approval`, `retry`, `stall`, `exhaustion`, `stopped`, `completed`, `request`,
+  `candidate`, `evidence`, and `lifecycle`. Decision and approval events name the
+  blocked object, the attributed actor, who can unblock it, and the supported
+  remedy. Payload evidence, credentials, questions, and raw worker logs are not
+  copied into the notification.
+- Run-scoped subscriptions do not cross-deliver. A Driver may read only the run
+  it is attached to; an unscoped Driver read, an unattached run, or another run
+  is denied. Supervisor and CLI credentials may inspect any run.
+- Timeouts return `timed_out: true` with the unchanged cursor. Cancellation
+  returns `cancelled: true` and no events. A quiet idle run produces no event
+  and is never reported as a human decision.
+
 ## Verifying these remedies
 
 The deterministic checks are:
 
 ```sh
-bun test omp/tests/intake-validation.test.ts omp/tests/intake-guidance.test.ts omp/tests/credential-status.test.ts omp/tests/status-signal.test.ts
+bun test omp/tests/intake-validation.test.ts omp/tests/intake-guidance.test.ts omp/tests/credential-status.test.ts omp/tests/status-signal.test.ts omp/tests/attention-stream.test.ts
 cargo test --lib status
+cargo test --lib coordination::application::tests
 cargo build
 python3 freehand/smoke.py target/debug/tesselate
 ```

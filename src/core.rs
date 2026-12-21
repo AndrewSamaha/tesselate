@@ -695,6 +695,25 @@ pub struct EventScope {
     pub run_id: Option<RunId>,
     pub task_id: Option<TaskId>,
 }
+/// The durable position of the authoritative event history for a scope. A
+/// subscription starts from this cursor so no transition can arrive between an
+/// initial status snapshot and the first replay.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TimelineHead {
+    pub sequence: u64,
+    pub cursor: String,
+}
+/// A bounded long-poll over the authoritative event history. The request is a
+/// read: replaying it never performs the transition it reports.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TimelineWait {
+    pub scope: EventScope,
+    pub after: Option<EventCursor>,
+    pub limit: u32,
+    pub timeout_ms: u64,
+    #[serde(default)]
+    pub event_types: Vec<String>,
+}
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Event {
     pub schema_version: u16,

@@ -408,6 +408,28 @@ impl Database {
         Ok(Page { items, next_cursor })
     }
 
+    /// A durable cursor at an exact, already observed sequence.
+    pub fn cursor_at(&self, sequence: u64) -> Result<String, PersistenceError> {
+        let connection = self.connection()?;
+        issue_cursor(&connection, sequence)
+    }
+
+    /// The current durable position of a scope, with a cursor a subscriber can
+    /// pass back to `events_after`.
+    pub fn events_head(&self, scope: EventScope) -> Result<(u64, String), PersistenceError> {
+        let connection = self.connection()?;
+        let project_id = scope.project_id.map(|id| id.0.to_string());
+        let run_id = scope.run_id.map(|id| id.0.to_string());
+        let task_id = scope.task_id.map(|id| id.0.to_string());
+        let sequence = connection.query_row(
+            "SELECT COALESCE(MAX(sequence),0) FROM events WHERE (?1 IS NULL OR project_id=?1) AND (?2 IS NULL OR run_id=?2) AND (?3 IS NULL OR task_id=?3)",
+            params![project_id, run_id, task_id],
+            |row| row.get::<_, u64>(0),
+        )?;
+        let cursor = issue_cursor(&connection, sequence)?;
+        Ok((sequence, cursor))
+    }
+
     pub fn messages_after(
         &self,
         project_id: crate::core::ProjectId,

@@ -147,7 +147,11 @@ const original = { ...process.env };
 try {
   const budgetPath = join(root, "attempt.budget.json");
   const statePath = join(root, "attempt.reminders.json");
-  const now = Date.now();
+  // The extension takes an optional clock so delivery and reload assertions do
+  // not depend on wall-clock progress between writing the snapshot and the
+  // tool-result boundary. Production still defaults to Date.now.
+  const now = started;
+  const clock = () => now;
   writeFileSync(budgetPath, JSON.stringify({ ...budget(), attempt_id: "attempt-omp",
     started_at: new Date(now - 99_000).toISOString(), deadline_at: new Date(now + 1_000).toISOString(),
     limit_seconds: 100, immutable: true }));
@@ -155,7 +159,7 @@ try {
   const pi = { on: (event: string, fn: () => unknown) => { assert.equal(event, "tool_result"); handler = fn; } };
   process.env.TESSELATE_ATTEMPT_BUDGET = budgetPath;
   process.env.TESSELATE_ATTEMPT_REMINDERS = statePath;
-  deadlineReminder(pi as never);
+  deadlineReminder(pi as never, clock);
   assert.ok(handler, "the extension listens at the tool-result boundary");
   const result = handler!() as { additionalContext?: string; content?: unknown };
   assert.ok(result?.additionalContext, "the next request receives a reminder outside the tool result");
@@ -167,13 +171,13 @@ try {
   // or reset the clock.
   handler = undefined;
   const reloaded = { on: (_event: string, fn: () => unknown) => { handler = fn; } };
-  deadlineReminder(reloaded as never);
+  deadlineReminder(reloaded as never, clock);
   assert.equal(handler!(), undefined, "a reloaded extension does not replay the same note");
 
   handler = undefined;
   delete process.env.TESSELATE_ATTEMPT_BUDGET;
   const inert = { on: (_event: string, fn: () => unknown) => { handler = fn; } };
-  deadlineReminder(inert as never);
+  deadlineReminder(inert as never, clock);
   assert.equal(handler, undefined, "no budget means no extension behavior, only the prompt fallback");
 } finally {
   process.env = original;

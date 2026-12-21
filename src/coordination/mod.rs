@@ -239,6 +239,12 @@ pub trait Coordination: Send + Sync {
         scope: EventScope,
         page: PageRequest,
     ) -> CoreResult<Page<Event>>;
+    /// The durable position a snapshot was taken at. Reading it before a status
+    /// snapshot closes the gap between "what is true now" and "what happened next".
+    fn timeline_head(&self, ctx: &SessionContext, scope: EventScope) -> CoreResult<TimelineHead>;
+    /// A bounded long-poll over the same authoritative history. It reads; it
+    /// never performs the transition it returns.
+    fn timeline_wait(&self, ctx: &SessionContext, request: TimelineWait) -> CoreResult<Page<Event>>;
     fn locate_artifacts(
         &self,
         ctx: &SessionContext,
