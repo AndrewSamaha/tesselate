@@ -2729,6 +2729,7 @@ fn an_amended_specification_can_raise_the_checkpoint_window() {
         max_review_seconds: None,
         max_worker_seconds: None,
         review_soft_seconds: None,
+        stall_warning_fraction: None,
         retrieval_limits: None,
     });
     let mut revision = state.current().clone();
@@ -2750,10 +2751,33 @@ fn amended_supervision_terms_are_validated() {
             max_review_seconds: None,
             max_worker_seconds: None,
             review_soft_seconds: None,
+            stall_warning_fraction: None,
             retrieval_limits: None,
         };
         assert!(terms.validate().is_err(), "{value} must be rejected");
     }
+    for value in [0.0f64, 0.05, 0.76, 1.0] {
+        let terms = SupervisionTerms {
+            enabled: true,
+            max_checkpoint_seconds: None,
+            max_review_seconds: None,
+            max_worker_seconds: None,
+            review_soft_seconds: None,
+            stall_warning_fraction: Some(value),
+            retrieval_limits: None,
+        };
+        assert!(terms.validate().is_err(), "{value} must be rejected");
+    }
+    let bounded = SupervisionTerms {
+        enabled: true,
+        max_checkpoint_seconds: None,
+        max_review_seconds: None,
+        max_worker_seconds: None,
+        review_soft_seconds: None,
+        stall_warning_fraction: Some(0.35),
+        retrieval_limits: None,
+    };
+    assert!(bounded.validate().is_ok(), "a bounded fraction is accepted");
 }
 
 #[test]
@@ -3336,6 +3360,7 @@ fn configured_role_ceilings_bound_attempts_and_authorized_reviewer_extension_app
         max_review_seconds: Some(60),
         max_worker_seconds: Some(120),
         review_soft_seconds: None,
+        stall_warning_fraction: None,
         retrieval_limits: None,
     });
     f.command(Command::Initialize { specification, source: "approved intake".into() });

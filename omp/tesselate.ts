@@ -18,7 +18,7 @@ function requireHarness(config: Config, handoff: { harness?: Harness }): void {
 }
 type UXMode = "design" | "checklist" | "none";
 export type Spec = { goal: string; acceptance_criteria: string; constraints: string; validation_command: string; base_branch: string; ux?: UXMode;
-  accept_provisioning?: boolean; publish_branch?: string; independent_work?:boolean; predecessor_run_id?:string; supervision?: { enabled: true; phase?: "planning" | "implementation"; max_checkpoint_seconds?: number; max_review_seconds?: number; max_worker_seconds?: number; review_soft_seconds?:number; retrieval_limits?:{max_count:number;max_bytes:number;max_seconds:number} } };
+  accept_provisioning?: boolean; publish_branch?: string; independent_work?:boolean; predecessor_run_id?:string; supervision?: { enabled: true; phase?: "planning" | "implementation"; max_checkpoint_seconds?: number; max_review_seconds?: number; max_worker_seconds?: number; review_soft_seconds?:number; stall_warning_fraction?:number; retrieval_limits?:{max_count:number;max_bytes:number;max_seconds:number} } };
 type IntakeSpecification = {
   goal: string;
   phase: "planning" | "implementation";
@@ -68,6 +68,10 @@ export function intakeSpecification(spec: Spec, repository_id: string, base: str
 }
 export function validateIntakeFields(spec: Spec): void {
   boundedIntake(spec.goal, INTAKE_GOAL_BYTES, "goal");
+  const fraction = spec.supervision?.stall_warning_fraction;
+  if (fraction !== undefined && (!Number.isFinite(fraction) || fraction < 0.1 || fraction > 0.75)) {
+    throw new IntakeRejected("stall_warning_fraction must be between 0.1 and 0.75 of the attempt allowance.");
+  }
   const phase = spec.supervision?.phase ?? "implementation";
   const constraints = spec.constraints.toLowerCase();
   const restriction = phase === "implementation"
@@ -117,6 +121,50 @@ export type SalvageBlocked = {
 export type SalvageOutcome = SalvagedWork | SalvageBlocked;
 type SalvageSummary = { status: SalvageOutcome["status"]; ref?: string; commit?: string; files?: number; omitted?: number; bytes?: number; reason?: string };
 type AttemptResult = { outcome: "interrupted" | "timed_out" | "unknown" | "succeeded" | "invalid_output" | "exit_failure" | "launch_failure" | "no_final_result"; exit_code?: number; failure_code?: "usage_limit_reached"; incomplete_review?: IncompleteReview; salvage?: SalvageSummary };
+// Meaningful evidence attributed to one immutable attempt. Observed facts come from
+// the checkout or a structured tool receipt; worker-reported claims come from the
+// worker's own bounded checkpoint or final response. Log growth and heartbeats are
+// liveness, never progress.
+export type ProgressKind = "checkpoint_commit" | "completed_check" | "partial_review" | "worker_report";
+export type ProgressEvidence = {
+  version: 1; attempt_id: string; kind: ProgressKind; source: "observed" | "worker-reported";
+  at: string; summary: string; ref?: string; detail?: Record<string, string | number | boolean>;
+};
+export type AttemptProcessIdentity = "owned-child" | "terminal-receipt" | "unverified-observation" | "not-running";
+export type AttemptLiveness = {
+  process_identity: AttemptProcessIdentity; alive: boolean; exit_receipt_observed: boolean;
+  last_activity_at: string | null; last_activity_age_seconds: number | null; last_tool: string | null;
+  active_check: { tool: string; command?: string; started_at: string | null; age_seconds: number } | null;
+};
+export type AttemptProgress = {
+  status: "recorded" | "none-recorded" | "insufficient-evidence" | "terminal";
+  latest: ProgressEvidence | null; evidence: ProgressEvidence[];
+};
+export type StallWarning = {
+  warning: boolean; state: "warning" | "suppressed" | "within-threshold" | "insufficient-evidence"
+    | "terminal" | "queued" | "not-running" | "disabled";
+  reason: "no-progress-evidence" | "progress-recorded" | "active-long-check" | "unknown-progress"
+    | "no-live-process" | "attempt-terminal" | "capacity-wait" | "within-threshold";
+  id: string | null; fraction: number; threshold_seconds: number; since: string | null;
+  elapsed_seconds: number | null; attempted_seconds: number | null; alerted_at: string | null;
+  message: string;
+};
+export type AttemptLivenessAssessment = {
+  observed_at: string; label: string; role: string; attempt_id: string; model?: string;
+  deadline_at: string | null; remaining_seconds: number | null;
+  liveness: AttemptLiveness; progress: AttemptProgress; stall: StallWarning;
+};
+export type Intervention = {
+  version: 1; id: string; run_id: string; worker: string; kind: "inspect" | "narrow" | "cancel" | "replace";
+  status: "inspected" | "queued" | "cancellation-requested" | "authorized" | "reconciliation-blocked";
+  actor: string | null; driver_attached: boolean; human_source?: string; reason: string;
+  attempt_id: string | null; from_attempt_id?: string | null; model?: string; brief?: string;
+  approvals: { driver_attached: boolean; attached_at?: string; human_source?: string };
+  spent: { attempts: number; limit?: number; model?: string };
+  note: string; at: string;
+};
+export type WorkerOverride = { model?: string; brief?: string; from_attempt_id: string; reason: string;
+  actor: string; human_source?: string; at: string };
 type AttemptSettlement = { id: string; label: string; outcome: string; receipt?: string | null };
 export type AttemptLimitKind = "role" | "run" | "checkpoint";
 // The immutable derivation a worker receives with its prompt and a Driver can
@@ -130,7 +178,10 @@ export type AttemptBudget = {
   role_limit_seconds: number; role_limit_source: string;
   run_deadline_at?: string; checkpoint_deadline_at?: string;
 };
-type WorkerAttempt = { review_diagnostic?: string; prompt_hash?: string; retry_authorized?: boolean; prompt_path?: string; budget?: AttemptBudget; budget_path?: string; id: string; model?: string; result?: AttemptResult; manifest_hash?: string; acknowledged?: boolean; finished_at?:string; deadline_at?: string; receipt?: string; transport_receipt?:RunnerReceipt };
+type WorkerAttempt = { review_diagnostic?: string; prompt_hash?: string; retry_authorized?: boolean; prompt_path?: string; budget?: AttemptBudget; budget_path?: string; id: string; model?: string; result?: AttemptResult; manifest_hash?: string; acknowledged?: boolean; finished_at?:string; deadline_at?: string; receipt?: string; transport_receipt?:RunnerReceipt;
+  start_head?: string; progress_baseline_at?: string; progress?: ProgressEvidence[];
+  stall_warning?: { id: string; at: string; threshold_seconds: number; since: string };
+  replaces_attempt_id?: string; replacement?: { from_attempt_id: string; reason: string; actor: string; human_source?: string; model?: string; at: string } };
 type Worker = { capacity_wait_ms?: number; role: "planner" | "UX designer" | "plan selector" | "design reconciler" | "coder" | "reviewer" | "comparison reviewer" | "advisory" | "decision" | "supervisor"; job_role?: string; cwd: string; credential_file?: string; log: string; session_dir: string; pid?: number; finished?: boolean; assignment?: string; started_at?: string; session_id?: string; attempt?: WorkerAttempt };
 type Heartbeat = { version: 1; run_id: string; agent: string; role: string; assignment: string; status: string; state: "working" | "waiting" | "finished" | "failed" | "stopped"; pid?: number; started_at: string; updated_at: string; working: boolean; error?: string };
 type Review = { resolved_findings?:Array<{finding_id?:string;reason:string;ref?:number}>; unverified?: string[]; passed: boolean; summary: string; findings: Array<{ severity: "low" | "medium" | "high" | "critical"; location: string; evidence: string; proposed_correction: string }> };
@@ -213,6 +264,8 @@ export type RunRecord = TaskLane & ValidationState & {
   attempts_per_label_override?: number;
   incomplete_reviews?: Record<string, IncompleteReview>;
   salvaged_work?: Record<string, SalvageOutcome>;
+  worker_overrides?: Record<string, WorkerOverride>;
+  interventions?: Intervention[];
   deadline_extensions?: Array<{grant_id:string;hours:number;reason:string;at:string}>;
   grants?: Array<{id:string;human_source:string;scope:unknown;expires_at:string;one_shot:boolean;consumed_at?:string|null;revoked_at?:string|null}>;
 };
@@ -263,8 +316,16 @@ function cleanError(error: unknown): string {
 function save(record: RunRecord, config: Config): void {
   // Projections are keyed by content. A restore after a crash can reproduce an
   // earlier record exactly, so a monotonic revision keeps that projection from
-  // being replayed as a no-op over the intervening failure record.
-  record.controller_revision = (record.controller_revision ?? 0) + 1;
+  // being replayed as a no-op over the intervening failure record. Read the file
+  // first: an intervention and the owning runner can both hold a record, and a
+  // local-only counter could otherwise write a lower revision after a higher one
+  // and let a stale projection mask a terminal attempt observation.
+  let observedRevision = record.controller_revision ?? 0;
+  try {
+    const current = JSON.parse(readFileSync(join(config.state_dir, "omp-runs", record.run_id, "record.json"), "utf8")) as { controller_revision?: number };
+    observedRevision = Math.max(observedRevision, current.controller_revision ?? 0);
+  } catch { /* First write, or a record that cannot be read yet. */ }
+  record.controller_revision = observedRevision + 1;
   if(record.spec.supervision?.enabled && record.supervision_revision) {
     execFileSync(config.binary,["--state-dir",config.state_dir,"--credential-file",config.supervisor_credential_file,"call","tesselate.v1.supervision.command","--params",JSON.stringify({run_id:record.run_id,expected_version:0,command:{kind:"record_projection",record}}),"--idempotency-key",`projection:${createHash("sha256").update(JSON.stringify(record)).digest("hex")}`],{encoding:"utf8",maxBuffer:16*1024*1024});
   }
@@ -281,8 +342,11 @@ function load(config: Config, id: string): RunRecord | undefined {
   if(existsSync(join(config.state_dir,"coordinator.sqlite3"))) {
     const raw=execFileSync(config.binary,["--state-dir",config.state_dir,"--credential-file",config.supervisor_credential_file,"call","tesselate.v1.supervision.snapshot","--params",JSON.stringify({run_id:id})],{encoding:"utf8",maxBuffer:16*1024*1024});
     const authoritative=JSON.parse(raw) as (SupervisionSnapshot & {controller_record?:RunRecord})|null;
+    // save() projects first and then writes the raw record. On an equal revision
+    // the raw file is the later write and must win; otherwise a concurrent
+    // intervention projection can mask a terminal attempt observation.
     if(authoritative?.controller_record
-      && (authoritative.controller_record.controller_revision ?? 0) >= (derived?.controller_revision ?? 0)) {
+      && (authoritative.controller_record.controller_revision ?? 0) > (derived?.controller_revision ?? 0)) {
       derived=authoritative.controller_record;
     }
     if (derived && authoritative?.revisions.length) for (const attempt of authoritative.attempts ?? []) {
@@ -945,6 +1009,294 @@ function activityStatus(activity: SessionActivity): { working: boolean; status: 
     ? { working: true, status: `${phrase} · ${ago(activity.age_ms)}` }
     : { working: false, status: `quiet · ${ago(activity.age_ms)}` };
 }
+// --- Attempt liveness, meaningful progress, and the bounded stall warning ---
+// Liveness answers "is a process observed?". Progress answers "what evidence
+// advanced the attempt?". They are deliberately separate: a growing log, a
+// heartbeat, tool calls and PID reuse are not progress.
+export const LIVENESS_LIMITS = {
+  default_fraction: 0.35,
+  min_fraction: 0.1,
+  max_fraction: 0.75,
+  min_threshold_seconds: 30,
+  long_check_seconds: 30,
+  max_evidence: 24,
+  log_tail_bytes: 128 * 1024,
+  max_log_events: 4_000,
+} as const;
+const STALL_FRACTIONS = [LIVENESS_LIMITS.min_fraction, LIVENESS_LIMITS.max_fraction] as const;
+const CHECK_COMMAND = /\b(?:test|tests|check|build|validate|verify|lint|typecheck|compile|reproduce|regression)\b/i;
+const TERMINAL_OUTCOMES = new Set(["succeeded", "failed", "timed_out", "interrupted", "unknown"]);
+const boundedText = (text: string | undefined, limit: number): string | undefined => {
+  if (!text) return undefined;
+  const oneLine = text.replace(/\s+/g, " ").trim();
+  return oneLine ? (oneLine.length <= limit ? oneLine : `${oneLine.slice(0, Math.max(0, limit - 1))}…`) : undefined;
+};
+function readTailBytes(path: string, limit: number): string {
+  try {
+    const size = statSync(path).size;
+    const length = Math.min(size, limit);
+    if (!length) return "";
+    const buffer = Buffer.allocUnsafe(length);
+    const fd = openSync(path, "r");
+    try { readSync(fd, buffer, 0, length, Math.max(0, size - length)); } finally { closeSync(fd); }
+    return buffer.toString("utf8");
+  } catch { return ""; }
+}
+function eventSeconds(event: Record<string, unknown>, fallback: number): number {
+  for (const key of ["at", "time", "timestamp", "ts"]) {
+    const value = event[key];
+    if (typeof value === "number" && Number.isFinite(value)) return value < 1e12 ? value * 1000 : value;
+    if (typeof value === "string") {
+      const parsed = Date.parse(value);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+  }
+  return fallback;
+}
+function eventCommand(event: Record<string, unknown>): string | undefined {
+  for (const source of [event.input, event.args, event.toolInput, event.arguments]) {
+    if (source && typeof source === "object") {
+      const command = (source as Record<string, unknown>).command;
+      if (typeof command === "string" && command.trim()) return command;
+    }
+  }
+  const direct = event.command;
+  return typeof direct === "string" && direct.trim() ? direct : undefined;
+}
+function eventExit(event: Record<string, unknown>): number | undefined {
+  for (const key of ["exitCode", "exit_code", "code"]) {
+    const value = event[key];
+    if (typeof value === "number" && Number.isFinite(value)) return value;
+  }
+  if (event.error === true || event.isError === true) return 1;
+  return undefined;
+}
+function workerLogScan(worker: Worker, now: number): { evidence: ProgressEvidence[]; active: AttemptLiveness["active_check"] } {
+  const text = readTailBytes(worker.log, LIVENESS_LIMITS.log_tail_bytes);
+  const fallback = (() => { try { return statSync(worker.log).mtimeMs; } catch { return now; } })();
+  const lines = text.split(/\r?\n/).filter(Boolean).slice(-LIVENESS_LIMITS.max_log_events);
+  const evidence: ProgressEvidence[] = [];
+  let pending: { tool: string; command?: string; at: number } | undefined;
+  for (const line of lines) {
+    let event: Record<string, unknown>;
+    try { event = JSON.parse(line) as Record<string, unknown>; } catch { continue; }
+    const type = String(event.type ?? "");
+    if (type === "tool_start") {
+      const tool = String(event.toolName ?? event.tool ?? event.name ?? "command");
+      const command = eventCommand(event);
+      pending = { tool, command, at: eventSeconds(event, fallback) };
+      continue;
+    }
+    if (type !== "tool_end") continue;
+    if (!pending) continue;
+    const command = eventCommand(event) ?? pending.command;
+    const exit = eventExit(event);
+    if (exit !== undefined && command && CHECK_COMMAND.test(command)) {
+      const attempt_id = worker.attempt?.id ?? "";
+      evidence.push({ version: 1, attempt_id, kind: "completed_check", source: "observed",
+        at: new Date(eventSeconds(event, pending.at)).toISOString(),
+        summary: `${boundedText(command, 160) ?? "check"} exited ${exit}`,
+        detail: { exit_code: exit, tool: pending.tool } });
+    }
+    pending = undefined;
+  }
+  const active = pending
+    ? { tool: pending.tool, ...(pending.command ? { command: boundedText(pending.command, 200) } : {}),
+        started_at: new Date(pending.at).toISOString(),
+        age_seconds: Math.max(0, Math.floor((now - pending.at) / 1000)) }
+    : null;
+  return { evidence, active };
+}
+function commitEvidence(worker: Worker, attempt: WorkerAttempt): ProgressEvidence[] {
+  if (worker.role !== "coder" || !attempt.start_head || !worker.cwd) return [];
+  try {
+    const head = gitBuffer(worker.cwd, ["rev-parse", "HEAD"]).toString("utf8").trim();
+    if (!head || head === attempt.start_head) return [];
+    const log = gitBuffer(worker.cwd, ["log", "-1", "--format=%cI%x00%s", head]).toString("utf8").trim();
+    const [at, subject] = log.split("\0");
+    const count = Number(gitBuffer(worker.cwd, ["rev-list", "--count", `${attempt.start_head}..${head}`]).toString("utf8").trim());
+    return [{ version: 1, attempt_id: attempt.id, kind: "checkpoint_commit", source: "observed",
+      at: Number.isFinite(Date.parse(at)) ? new Date(Date.parse(at)).toISOString() : new Date().toISOString(),
+      summary: `checkpoint commit ${head.slice(0, 12)}: ${boundedText(subject, 160) ?? "(no subject)"}`,
+      ref: head, detail: { commit: head, commits: Number.isFinite(count) ? count : 1 } }];
+  } catch { return []; }
+}
+function partialEvidence(record: RunRecord, attempt: WorkerAttempt): ProgressEvidence[] {
+  const partial = record.incomplete_reviews?.[attempt.id];
+  if (!partial || partial.status !== "incomplete") return [];
+  return [{ version: 1, attempt_id: attempt.id, kind: "partial_review", source: "worker-reported",
+    at: partial.captured_at, summary: `partial review: ${partial.observations.length} observation(s), ${partial.unverified.length} unverified`,
+    ref: partial.hash, detail: { observations: partial.observations.length, unverified: partial.unverified.length } }];
+}
+function observedProgress(record: RunRecord, worker: Worker, now: number): ProgressEvidence[] {
+  const attempt = worker.attempt;
+  if (!attempt) return [];
+  return [...commitEvidence(worker, attempt), ...workerLogScan(worker, now).evidence, ...partialEvidence(record, attempt)];
+}
+function evidenceKey(item: ProgressEvidence): string {
+  return [item.attempt_id, item.kind, item.source, item.ref ?? "", item.at, item.summary].join("\0");
+}
+function mergeProgress(attempt: WorkerAttempt, extra: ProgressEvidence[]): boolean {
+  const existing = attempt.progress ?? [];
+  const known = new Set(existing.map(evidenceKey));
+  const added = extra.filter(item => !known.has(evidenceKey(item)));
+  if (!added.length) return false;
+  attempt.progress = [...existing, ...added].sort((a, b) => a.at.localeCompare(b.at)).slice(-LIVENESS_LIMITS.max_evidence);
+  return true;
+}
+function stallFraction(record: RunRecord): number {
+  const configured = record.spec.supervision?.stall_warning_fraction;
+  return typeof configured === "number" && Number.isFinite(configured)
+    ? Math.min(STALL_FRACTIONS[1], Math.max(STALL_FRACTIONS[0], configured))
+    : LIVENESS_LIMITS.default_fraction;
+}
+function formatDuration(seconds: number): string {
+  if (seconds < 60) return `${Math.max(0, Math.round(seconds))}s`;
+  const minutes = Math.floor(seconds / 60);
+  return minutes < 60 ? `${minutes}m` : `${Math.floor(minutes / 60)}h${minutes % 60 ? ` ${minutes % 60}m` : ""}`;
+}
+function attemptLimitSeconds(attempt: WorkerAttempt): number | null {
+  if (attempt.budget?.limit_seconds !== undefined) return attempt.budget.limit_seconds;
+  if (!attempt.started_at || !attempt.deadline_at) return null;
+  const seconds = Math.floor((Date.parse(attempt.deadline_at) - Date.parse(attempt.started_at)) / 1000);
+  return Number.isFinite(seconds) ? Math.max(0, seconds) : null;
+}
+export function attemptLivenessAssessment(record: RunRecord, label: string, worker: Worker, now = Date.now()): AttemptLivenessAssessment {
+  const attempt = worker.attempt;
+  if (!attempt) throw new Error(`Worker ${label} has no attempt to assess.`);
+  const scan = workerLogScan(worker, now);
+  const merged = [...(attempt.progress ?? []), ...observedProgress(record, worker, now)];
+  const byKey = new Map(merged.map(item => [evidenceKey(item), item]));
+  const evidence = [...byKey.values()].sort((a, b) => a.at.localeCompare(b.at)).slice(-LIVENESS_LIMITS.max_evidence);
+  const latest = evidence.at(-1) ?? null;
+  const alive = Boolean(worker.pid && !worker.finished && running(worker));
+  const receiptObserved = Boolean(attempt.receipt && existsSync(attempt.receipt));
+  const processIdentity: AttemptProcessIdentity = receiptObserved ? "terminal-receipt"
+    : worker.pid && liveWorkers.has(worker.pid) ? "owned-child"
+    : worker.pid && alive ? "unverified-observation" : "not-running";
+  const activity = sessionActivity(worker.session_dir);
+  const liveness: AttemptLiveness = {
+    process_identity: processIdentity, alive, exit_receipt_observed: receiptObserved,
+    last_activity_at: activity.age_ms === undefined ? null : new Date(now - activity.age_ms).toISOString(),
+    last_activity_age_seconds: activity.age_ms === undefined ? null : Math.floor(activity.age_ms / 1000),
+    last_tool: activity.tool ?? null,
+    active_check: alive ? scan.active : null,
+  };
+  const terminal = Boolean(worker.finished || attempt.result && TERMINAL_OUTCOMES.has(attempt.result.outcome));
+  const progress: AttemptProgress = {
+    status: terminal ? "terminal" : evidence.length ? "recorded"
+      : attempt.start_head || attempt.progress_baseline_at ? "none-recorded" : "insufficient-evidence",
+    latest, evidence,
+  };
+  const fraction = stallFraction(record);
+  const limit = attemptLimitSeconds(attempt);
+  const threshold = limit === null ? 0 : Math.max(LIVENESS_LIMITS.min_threshold_seconds, Math.ceil(limit * fraction));
+  const started = attempt.started_at ? Date.parse(attempt.started_at) : NaN;
+  const baseline = attempt.progress_baseline_at ? Date.parse(attempt.progress_baseline_at) : started;
+  const evidenceAt = latest ? Date.parse(latest.at) : NaN;
+  const since = Math.max(...[baseline, evidenceAt].filter(Number.isFinite));
+  const elapsed = Number.isFinite(since) ? Math.max(0, Math.floor((now - since) / 1000)) : null;
+  const attempted = Number.isFinite(started) ? Math.max(0, Math.floor((now - started) / 1000)) : null;
+  const remaining = attempt.deadline_at && Number.isFinite(Date.parse(attempt.deadline_at))
+    ? Math.max(0, Math.floor((Date.parse(attempt.deadline_at) - now) / 1000)) : null;
+  const base = { fraction, threshold_seconds: threshold, since: Number.isFinite(since) ? new Date(since).toISOString() : null,
+    elapsed_seconds: elapsed, attempted_seconds: attempted, alerted_at: null as string | null };
+  const warningId = Number.isFinite(since) ? hashText(JSON.stringify([attempt.id, new Date(since).toISOString(), threshold])).slice(0, 32) : null;
+  const alert = attempt.stall_warning?.id === warningId ? attempt.stall_warning : undefined;
+  const make = (state: StallWarning["state"], reason: StallWarning["reason"], message: string): StallWarning => ({
+    ...base, id: warningId, warning: state === "warning", state, reason, message });
+  let stall: StallWarning;
+  if (terminal) stall = make("terminal", "attempt-terminal", "Attempt is terminal; no stall warning applies.");
+  else if (!worker.pid) stall = make("queued", "capacity-wait", "Attempt has no process yet; queue time is not execution time.");
+  else if (!alive) stall = make("not-running", "no-live-process", "No live process is observed; resume reconciles the attempt before any replacement.");
+  else if (progress.status === "insufficient-evidence") stall = make("insufficient-evidence", "unknown-progress",
+    "Progress is not observable for this attempt; absence of evidence is not proof of a stall.");
+  else if (worker.role !== "coder") stall = make("insufficient-evidence", "unknown-progress",
+    "Worker-reported partials are the only progress signal for this role; absence is not proof of a stall.");
+  else if (liveness.active_check && liveness.active_check.age_seconds >= LIVENESS_LIMITS.long_check_seconds) {
+    stall = make("suppressed", "active-long-check",
+      `A long-running ${liveness.active_check.tool} command is still active; it may be a legitimate check.`);
+  } else if (threshold === 0 || elapsed === null) stall = make("insufficient-evidence", "unknown-progress",
+    "The attempt allowance is unavailable; no stall warning is derived.");
+  else if (elapsed < threshold) stall = make("within-threshold", "within-threshold",
+    `No meaningful progress for ${formatDuration(elapsed)}; the warning threshold is ${formatDuration(threshold)}.`);
+  else stall = make("warning", "no-progress-evidence",
+    `No meaningful progress evidence for ${formatDuration(elapsed)} of a ${formatDuration(limit ?? 0)} attempt (threshold ${formatDuration(threshold)}). Log growth, heartbeats and tool calls do not count. No automatic cancellation or spend was made.`);
+  if (stall.warning && alert) stall.alerted_at = alert.at;
+  return { observed_at: new Date(now).toISOString(), label, role: worker.job_role ?? worker.role, attempt_id: attempt.id,
+    ...(attempt.model ? { model: attempt.model } : {}), deadline_at: attempt.deadline_at ?? null, remaining_seconds: remaining,
+    liveness, progress, stall };
+}
+export function livenessSummary(assessment: AttemptLivenessAssessment): string {
+  if (assessment.stall.warning) return `no progress evidence · ${assessment.stall.reason}${assessment.stall.elapsed_seconds === null ? "" : ` for ${formatDuration(assessment.stall.elapsed_seconds)}`}`;
+  if (assessment.stall.state === "suppressed" && assessment.liveness.active_check)
+    return `${assessment.liveness.active_check.tool} check in progress · ${formatDuration(assessment.liveness.active_check.age_seconds)}`;
+  if (assessment.progress.latest) {
+    const age = Math.max(0, Math.floor((Date.parse(assessment.observed_at) - Date.parse(assessment.progress.latest.at)) / 1000));
+    return `last progress ${age === 0 ? "just now" : `${formatDuration(age)} ago`} · ${assessment.progress.latest.kind.replaceAll("_", " ")}`;
+  }
+  if (assessment.liveness.alive) return assessment.liveness.last_tool ? `${assessment.liveness.last_tool} activity · ${assessment.liveness.last_activity_age_seconds ?? 0}s ago` : "process observed · no progress evidence yet";
+  return "no verified live process";
+}
+export function livenessStatus(record: RunRecord, now = Date.now()) {
+  const attempts = Object.entries(record.workers).flatMap(([label, worker]) => {
+    if (!worker.attempt) return [];
+    const assessment = attemptLivenessAssessment(record, label, worker, now);
+    if (assessment.progress.status === "terminal" && !worker.attempt.stall_warning) return [];
+    return [{ ...assessment, worker_running: Boolean(worker.pid && !worker.finished && running(worker)) }];
+  });
+  const queued = Object.entries(record.capacity_waits ?? {}).map(([label, wait]) => ({
+    label, role: wait.role, since: wait.since,
+    waited_seconds: Number.isFinite(Date.parse(wait.since)) ? Math.max(0, Math.floor((now - Date.parse(wait.since)) / 1000)) : 0,
+    execution_started: false, warning: false,
+  }));
+  return {
+    observed_at: new Date(now).toISOString(),
+    limits: { fraction: stallFraction(record), min_fraction: LIVENESS_LIMITS.min_fraction,
+      max_fraction: LIVENESS_LIMITS.max_fraction, long_check_seconds: LIVENESS_LIMITS.long_check_seconds },
+    attempts,
+    queued,
+    warnings: attempts.filter(item => item.stall.warning).map(item => ({ label: item.label, attempt_id: item.attempt_id, ...item.stall })),
+    note: "Liveness and progress are separate. Only recorded evidence advances the stall threshold; no heuristic cancels work or spends budget.",
+  };
+}
+export async function refreshWorkerLiveness(config: Config, record: RunRecord, label: string, now = Date.now()): Promise<AttemptLivenessAssessment | undefined> {
+  const worker = record.workers[label];
+  const attempt = worker?.attempt;
+  if (!worker || !attempt) return undefined;
+  let changed = false;
+  if (worker.role === "coder" && !attempt.start_head && !attempt.progress_baseline_at) {
+    try {
+      attempt.start_head = gitBuffer(worker.cwd, ["rev-parse", "HEAD"]).toString("utf8").trim();
+      attempt.progress_baseline_at = new Date(now).toISOString();
+      changed = true;
+    } catch { /* A missing checkout cannot establish a baseline; never warn from an unknown baseline. */ }
+  }
+  if (mergeProgress(attempt, observedProgress(record, worker, now))) changed = true;
+  const assessment = attemptLivenessAssessment(record, label, worker, now);
+  const prior = attempt.stall_warning?.id;
+  if (assessment.stall.warning && assessment.stall.id && prior !== assessment.stall.id) {
+    attempt.stall_warning = { id: assessment.stall.id, at: new Date(now).toISOString(),
+      threshold_seconds: assessment.stall.threshold_seconds, since: assessment.stall.since ?? new Date(now).toISOString() };
+    changed = true;
+  } else if (!assessment.stall.warning && prior && (assessment.stall.state === "terminal" || assessment.progress.status === "recorded")) {
+    // Only new evidence or a terminal outcome closes the epoch. A transient
+    // suppression (for example a long active check) must not re-alert later.
+    attempt.stall_warning = undefined;
+    changed = true;
+  }
+  if (changed) save(record, config);
+  return assessment;
+}
+export async function refreshLiveness(config: Config, record: RunRecord, ui?: UIOps): Promise<void> {
+  for (const label of Object.keys(record.workers)) {
+    const prior = record.workers[label]?.attempt?.stall_warning?.id;
+    const assessment = await refreshWorkerLiveness(config, record, label);
+    if (!assessment?.stall.warning || assessment.stall.alerted_at || prior === assessment.stall.id) continue;
+    try { ui?.notify(`Tesselate ${label} (attempt ${assessment.attempt_id}): ${assessment.stall.message} Inspect with feature workflow inspect-worker; usage guidance for the next invocation or cancel the verified process.`, "warning"); }
+    catch { /* Status remains authoritative when notification delivery fails. */ }
+  }
+}
 function fallbackAssignment(label: string): string {
   const coder = label.match(/^coder-round-(\d+)$/);
   if (coder) return `implementation · round ${coder[1]}`;
@@ -991,8 +1343,12 @@ function writeHeartbeats(config: Config, record: RunRecord, final = false): void
       if (finished) { workerState = "finished"; status = "finished"; }
       else if (alive) {
         const evaluated = activityStatus(sessionActivity(worker.session_dir));
-        working = evaluated.working; status = evaluated.status;
-        workerState = working ? "working" : "waiting";
+        const assessed = worker.attempt ? attemptLivenessAssessment(record, label, worker) : undefined;
+        const evidence = assessed && (assessed.stall.warning || assessed.progress.latest || assessed.stall.state === "suppressed")
+          ? livenessSummary(assessed) : undefined;
+        working = evaluated.working; status = evidence ? `${evaluated.status} · ${evidence}` : evaluated.status;
+        // A bounded warning does not change the process state or authorize any action.
+        workerState = working || assessed?.stall.warning ? "working" : "waiting";
       }
       writeHeartbeat(dir, label, { version: 1, run_id: record.run_id, agent: label, role: worker.job_role ?? worker.role,
         assignment: worker.assignment ?? fallbackAssignment(label), status, state: workerState, pid: worker.pid,
@@ -1935,7 +2291,7 @@ async function projectSpecification(config: Config, record: RunRecord, state: Su
   record.spec.supervision.phase = revision.content.phase as "planning" | "implementation";
   // Timing budgets travel with the revision so an amendment can change them.
   const terms = (revision.content as {supervision?: Record<string, unknown>}).supervision;
-  if (terms) for (const key of ["max_checkpoint_seconds","max_review_seconds","max_worker_seconds","review_soft_seconds","retrieval_limits"] as const) {
+  if (terms) for (const key of ["max_checkpoint_seconds","max_review_seconds","max_worker_seconds","review_soft_seconds","stall_warning_fraction","retrieval_limits"] as const) {
     if (key in terms) (record.spec.supervision as Record<string, unknown>)[key] = terms[key];
   }
   record.supervision_revision = revision.revision;
@@ -2413,6 +2769,14 @@ async function launchWorker(record: RunRecord, config: Config, label: string, ro
     if (worker?.finished && !record.spec.supervision?.enabled) return workerResult(worker.log, record.harness);
     if (worker?.attempt?.result && worker.attempt.result.outcome !== "succeeded") {
       if (worker.attempt.result.outcome === "unknown") throw new Error(`Worker ${label} has unknown exit/launch identity; run resume to reconcile it from its receipt instead of relaunching.`);
+      // A cancelled or timed-out coder may still hold uncommitted work. Preserve it
+      // before the record and checkout are reused by a replacement.
+      if (role === "coder" && ["interrupted", "timed_out"].includes(worker.attempt.result.outcome)) {
+        await requirePreservedCoderWork(record, config, label, worker);
+        // The salvage ref is verified; only now may the explicit replacement
+        // reuse the checkout. A failed capture above leaves it intact.
+        await resetCoderWorkspaceAfterSalvage(record, label, worker);
+      }
       const failures = record.failed_worker_attempts ??= {};
       // Count the immutable attempt once; re-reading a failed record must not charge another retry.
       const ledger = record.spec.supervision?.enabled ? (await supervisionSnapshot(config, record))?.attempts ?? [] : [];
@@ -2430,8 +2794,16 @@ async function launchWorker(record: RunRecord, config: Config, label: string, ro
     const root = join(config.state_dir, "omp-runs", record.run_id);
     const session_dir = join(root, `session-${label}`);
     mkdirSync(session_dir, { recursive: true, mode: 0o700 });
+    const override = record.worker_overrides?.[label];
+    const startHead = (() => { if (role !== "coder") return undefined;
+      try { return gitBuffer(cwd, ["rev-parse", "HEAD"]).toString("utf8").trim() || undefined; } catch { return undefined; } })();
     worker = { role, job_role: profile?.role, cwd, credential_file: credential, log: join(root, `${label}-${randomUUID()}.log`), session_dir, assignment,
-      started_at: new Date().toISOString(), attempt: { id: randomUUID(), model: profile?.model ?? record.worker_model } };
+      started_at: new Date().toISOString(), attempt: { id: randomUUID(),
+        model: override?.model ?? profile?.model ?? record.worker_model,
+        ...(startHead ? { start_head: startHead, progress_baseline_at: new Date().toISOString() } : {}),
+        ...(override ? { replaces_attempt_id: override.from_attempt_id,
+          replacement: { from_attempt_id: override.from_attempt_id, reason: override.reason, actor: override.actor,
+            ...(override.human_source ? { human_source: override.human_source } : {}), ...(override.model ? { model: override.model } : {}), at: override.at } } : {}) } };
     const settings = record.spec.supervision;
     const runs = settings ? await listed<RunSummary & {started_at: string}>(config, config.supervisor_credential_file, "runs.list", {project_id:record.project_id}) : [];
     const run = runs.find(r => r.id === record.run_id);
@@ -3100,13 +3472,13 @@ async function preserveAttemptWork(record: RunRecord, config: Config, label: str
     .find(item => item.id === lane.task_id);
   if (!task || !["assigned", "coding"].includes(task.status)) return;
   await mutate(config, record, "tasks.release", { task_id: lane.task_id,
-    reason: "Timed-out coder attempt preserved; release the assignment for an authorized replacement without clearing its checkout." },
+    reason: "Stopped coder attempt preserved; release the assignment for an authorized replacement without clearing its checkout." },
     `timeout-release:${worker.attempt?.id ?? label}`);
 }
-async function releaseAuthorizedTimedOutCoderTasks(config: Config, record: RunRecord): Promise<void> {
+async function releaseAuthorizedStoppedCoderTasks(config: Config, record: RunRecord): Promise<void> {
   if (!record.spec.supervision?.enabled) return;
   const candidates = Object.entries(record.workers).filter(([, worker]) =>
-    worker.role === "coder" && worker.attempt?.result?.outcome === "timed_out");
+    worker.role === "coder" && ["timed_out", "interrupted"].includes(worker.attempt?.result?.outcome ?? ""));
   if (!candidates.length) return;
   const snapshot = await supervisionSnapshot(config, record);
   if (!snapshot) return;
@@ -3121,6 +3493,20 @@ async function releaseAuthorizedTimedOutCoderTasks(config: Config, record: RunRe
     changed = true;
   }
   if (changed) save(record, config);
+}
+async function resetCoderWorkspaceAfterSalvage(record: RunRecord, label: string, worker: Worker): Promise<void> {
+  const attempt = worker.attempt;
+  if (!attempt) return;
+  const preserved = record.salvaged_work?.[attempt.id];
+  if (preserved?.status !== "preserved") {
+    throw new Error("Coder work is not verifiably preserved; the checkout is left intact and no replacement may reuse it.");
+  }
+  const lane = laneForWorkerRecord(record, label);
+  const base = lane?.last_head ?? record.base;
+  await git(worker.cwd, "reset", "--hard", base);
+  await git(worker.cwd, "clean", "-fd");
+  const head = (await git(worker.cwd, "rev-parse", "HEAD")).trim();
+  if (head !== base) throw new Error(`Coder checkout did not return to its replacement base ${base}; no replacement was launched.`);
 }
 async function requirePreservedCoderWork(record: RunRecord, config: Config, label: string, worker: Worker): Promise<SalvageOutcome> {
   const attempt = worker.attempt!;
@@ -4783,6 +5169,7 @@ async function supervise(config: Config, record: RunRecord, ui: UIOps): Promise<
   }
   let heartbeat: NodeJS.Timeout | undefined;
   let statusHeartbeat: NodeJS.Timeout | undefined;
+  let livenessTimer: NodeJS.Timeout | undefined;
   let heartbeatError: unknown;
   let renewing = false;
   let lastSessionRenewal = 0;
@@ -4852,6 +5239,10 @@ async function supervise(config: Config, record: RunRecord, ui: UIOps): Promise<
   try {
     writeHeartbeats(config, record);
     statusHeartbeat = setInterval(() => writeHeartbeats(config, record), 2_000);
+    // Progress evidence is observed outside the model: commits, completed checks and
+    // explicit partials. A warning is recorded once per evidence epoch; the monitor
+    // never cancels, retries, or spends a budget.
+    livenessTimer = setInterval(() => { void refreshLiveness(config, record, ui).catch(() => undefined); }, 2_000);
     if (record.spec.supervision?.enabled) await initializeSupervision(config, record);
     await renew(true);
     heartbeat = setInterval(() => {
@@ -4903,6 +5294,7 @@ async function supervise(config: Config, record: RunRecord, ui: UIOps): Promise<
   } finally {
     clearInterval(heartbeat);
     clearInterval(statusHeartbeat);
+    clearInterval(livenessTimer);
     writeHeartbeats(config, record, true);
     supervisorStarts.delete(record.run_id);
   }
@@ -5579,7 +5971,7 @@ export async function resumeRecord(config: Config, record: RunRecord, ui: UIOps,
   }
   // A timed-out coder task is still assigned/coding; checked recovery requires a
   // quiescent task. Preserve and release it before any checkpoint repair or launch.
-  try { await releaseAuthorizedTimedOutCoderTasks(config, record); }
+  try { await releaseAuthorizedStoppedCoderTasks(config, record); }
   catch (error) { record.error = cleanError(error); save(record, config); throw error; }
   await reconcileResumeCheckpointsOrPause(config, record,
     retry ? () => recoverResumeCheckpoints(config, record, reason, humanSource) : undefined);
@@ -5827,7 +6219,187 @@ export async function reconcileRun(config: Config, repo: string, id: string, app
   return { run_id: id, state: runState(record), repaired: true, reason: "Cleared the stale error on a run with no live supervisor or worker." };
 }
 
-export async function steerRun(config: Config, repo: string, id: string, label: string, kind: string, note?: string) {
+function interventionTaskId(record: RunRecord, label: string): string | undefined {
+  return record.graph?.lanes?.[laneForWorker(record, label)]?.task_id ?? record.task_id ?? undefined;
+}
+async function resolvedDriver(config: Config, record: RunRecord) {
+  if (record.driver && !record.driver.detached_at) return record.driver;
+  // The coordinator, not a possibly stale runner projection, owns attachment.
+  try {
+    const run = (await listed<RunSummary>(config, config.supervisor_credential_file, "runs.list",
+      { project_id: record.project_id })).find(item => item.id === record.run_id);
+    return run?.driver && !run.driver.detached_at ? run.driver : undefined;
+  } catch { return undefined; }
+}
+function interventionAuthority(record: RunRecord, config: Config, driver: DriverAttachment | undefined,
+                               reason: string | undefined, humanSource: string | undefined) {
+  if (!record.spec.supervision?.enabled) return { actor: null, approvals: { driver_attached: false } };
+  if (!config.driver_credential_file || !driver || driver.detached_at) {
+    throw new Error("Attach a configured Driver before narrowing, cancelling, or replacing a supervised worker.");
+  }
+  if (!reason?.trim()) throw new Error("Supply a reason for this intervention.");
+  if (reason.length > 1000) throw new Error("The intervention reason is limited to 1000 characters.");
+  if (humanSource !== undefined && humanSource.length > 500) throw new Error("The human source is limited to 500 characters.");
+  return { actor: driver.actor_id,
+    approvals: { driver_attached: true, attached_at: driver.attached_at, ...(humanSource ? { human_source: humanSource } : {}) } };
+}
+function verifiedRunnerRequest(worker: Worker): boolean {
+  const attempt = worker.attempt;
+  if (!attempt || !worker.pid || !liveWorkers.has(worker.pid) || !attempt.receipt || existsSync(attempt.receipt)) return false;
+  try {
+    const request = JSON.parse(readFileSync(`${worker.log}.request.json`, "utf8")) as { id?: string; receipt?: string };
+    return request.id === attempt.id && request.receipt === attempt.receipt;
+  } catch { return false; }
+}
+export function inspectWorker(record: RunRecord, label: string, now = Date.now()) {
+  const worker = record.workers[label];
+  if (!worker) throw new Error(`Unknown worker ${label}.`);
+  const attempt = worker.attempt;
+  const assessment = attempt ? attemptLivenessAssessment(record, label, worker, now) : null;
+  const terminal = attempt?.result && TERMINAL_OUTCOMES.has(attempt.result.outcome);
+  let logBytes: number | null = null;
+  try { logBytes = statSync(worker.log).size; } catch { /* A missing log is reported by its path. */ }
+  const cancellable = verifiedRunnerRequest(worker);
+  const remedies = attempt
+    ? terminal ? ["replace", "resume with retry"] : cancellable ? ["narrow", "cancel", "inspect"] : ["narrow", "inspect"]
+    : ["inspect"];
+  return {
+    status: "inspected", run_id: record.run_id, worker: label, role: worker.job_role ?? worker.role,
+    attempt_id: attempt?.id ?? null, model: attempt?.model ?? null, started_at: worker.started_at ?? null,
+    log: { path: worker.log, bytes: logBytes }, tool_calls: countWorkerToolCalls(worker.log) ?? null,
+    session_id: worker.session_id ?? null, terminal: Boolean(terminal), cancellable,
+    salvage: attempt ? record.salvaged_work?.[attempt.id] ?? null : null,
+    incomplete_review: attempt ? record.incomplete_reviews?.[attempt.id] ?? null : null,
+    replacement: attempt ? record.worker_overrides?.[label] ?? null : null,
+    interventions: (record.interventions ?? []).filter(item => item.worker === label).slice(-10),
+    ...assessment, remedies,
+    note: "Inspection is read-only. A log tail, heartbeat or PID is not progress evidence; actions above require an attached Driver and a reason.",
+  };
+}
+function latestRecordForSave(config: Config, record: RunRecord): RunRecord {
+  // Read the runner's own projection, not the coordinator snapshot: the latter can
+  // lag the terminal attempt observation this merge must not erase.
+  try {
+    const latest = JSON.parse(readFileSync(join(config.state_dir, "omp-runs", record.run_id, "record.json"), "utf8")) as RunRecord;
+    return latest.version === 1 && latest.run_id === record.run_id ? latest : record;
+  } catch { return record; }
+}
+function persistIntervention(config: Config, record: RunRecord, entry: Intervention,
+                             update?: (latest: RunRecord) => void): Intervention[] {
+  // The owning runner may finish an attempt while an intervention is being
+  // recorded. Merge the audit entry into the freshest projection instead of
+  // writing a stale copy that could erase a terminal result.
+  const latest = latestRecordForSave(config, record);
+  latest.interventions = [...(latest.interventions ?? []), entry].slice(-100);
+  update?.(latest);
+  save(latest, config);
+  record.interventions = latest.interventions;
+  record.worker_overrides = latest.worker_overrides;
+  record.salvaged_work = latest.salvaged_work;
+  return latest.interventions;
+}
+async function spentAllowance(config: Config, record: RunRecord, label: string) {
+  let attempts = record.failed_worker_attempts?.[label] ?? 0;
+  if (record.spec.supervision?.enabled) {
+    try {
+      const ledger = await supervisionSnapshot(config, record);
+      attempts = Math.max(attempts, ledger?.attempts.filter(item => item.label === label).length ?? 0);
+    } catch { /* The record still names the known attempt; no ledger read can widen authority. */ }
+  }
+  return { attempts: Math.max(1, attempts), limit: record.attempts_per_label_override ?? 2,
+    ...(record.workers[label]?.attempt?.model ? { model: record.workers[label].attempt!.model } : {}) };
+}
+export type InterventionRequest = {
+  worker: string; kind: "inspect" | "narrow" | "cancel" | "replace";
+  control?: "NARROW_SCOPE" | "RETURN_VERDICT";
+  reason?: string; human_source?: string; note?: string; model?: string;
+};
+export async function interveneRun(config: Config, record: RunRecord, request: InterventionRequest) {
+  const label = request.worker;
+  const worker = record.workers[label];
+  if (!worker) throw new Error(`Unknown worker ${label}.`);
+  const at = new Date().toISOString();
+  if (request.kind === "inspect") return inspectWorker(record, label);
+  if (!record.spec.supervision?.enabled) throw new Error("Worker interventions require an enabled supervised run; for legacy runs use steer with an explicit reason.");
+  const driver = await resolvedDriver(config, record);
+  const authority = interventionAuthority(record, config, driver, request.reason, request.human_source);
+  const attempt = worker.attempt;
+  if (!attempt) throw new Error("This worker has no attempt-scoped intervention.");
+  const base = { version: 1 as const, id: randomUUID(), run_id: record.run_id, worker: label, kind: request.kind,
+    actor: authority.actor, driver_attached: Boolean(authority.actor), ...(request.human_source ? { human_source: request.human_source } : {}),
+    reason: request.reason!.trim(), attempt_id: attempt.id, approvals: authority.approvals,
+    spent: await spentAllowance(config, record, label), at };
+  if (request.kind === "narrow" || request.kind === "cancel") {
+    const kind = request.kind === "narrow" ? request.control ?? "NARROW_SCOPE" : "STOP_AND_REPORT";
+    const note = request.note?.trim();
+    if (note && note.length > 1000) throw new Error("The narrowed guidance is limited to 1000 characters.");
+    const body = `${kind}${note ? ` ${note}` : ""}`;
+    const taskId = interventionTaskId(record, label);
+    if (!taskId) throw new Error("This worker has no task-scoped attempt to steer.");
+    const state = await supervisionCommand(config, record, { kind: "queue", task_id: taskId, attempt_id: attempt.id, control: kind, body }, `steer:${attempt.id}:${kind}:${hashText(note ?? "").slice(0, 12)}`);
+    const instruction = state.instructions.at(-1)!;
+    if (kind === "STOP_AND_REPORT") {
+      if (!verifiedRunnerRequest(worker)) {
+        persistIntervention(config, record, { ...base, status: "reconciliation-blocked", brief: note,
+          note: "No verified owned runner request; no PID was signalled and no replacement is authorized." },
+          latest => { latest.driver = driver; });
+        return { run_id: record.run_id, worker: label, kind, message_id: instruction.id,
+          status: "reconciliation-blocked", intervention_id: base.id,
+          note: "Process identity is unverified; no PID was signalled and no replacement is authorized." };
+      }
+      writeFileSync(`${attempt.receipt}.cancel`, JSON.stringify({ attempt_id: attempt.id, instruction_id: instruction.id }), { mode: 0o600 });
+      persistIntervention(config, record, { ...base, status: "cancellation-requested", brief: note,
+        note: "The owning runner will interrupt its child. This is not a delivered model instruction or a graceful report; reconcile the terminal receipt before any retry." },
+        latest => { latest.driver = driver; });
+      return { run_id: record.run_id, worker: label, kind, message_id: instruction.id,
+        status: "cancellation-requested", intervention_id: base.id,
+        note: "Verified owned process only. Preserve WIP, reconcile the interrupted outcome, then request an explicit replacement." };
+    }
+    await supervisionCommand(config, record, { kind: "carry_forward", instruction_id: instruction.id }, `carry:${instruction.id}`);
+    persistIntervention(config, record, { ...base, status: "queued", brief: note,
+      note: "Queued for the next invocation only; the current invocation has not received it." },
+      latest => { latest.driver = driver; });
+    return { run_id: record.run_id, worker: label, kind, message_id: instruction.id,
+      status: "queued", intervention_id: base.id,
+      note: "Not received by the current invocation; carried as task guidance for the next invocation. Acceptance and specification are unchanged." };
+  }
+  // replace
+  const live = Boolean(worker.pid && !worker.finished && running(worker));
+  const outcome = attempt.result?.outcome;
+  if (live || !outcome || !TERMINAL_OUTCOMES.has(outcome)) {
+    throw new Error("A replacement requires a terminal attempt; cancel a verified process and reconcile its receipt first. No second worker was authorized.");
+  }
+  if (outcome === "succeeded") throw new Error("A successful attempt is not replaced by an attempt-level intervention; open a new correction or round instead.");
+  const model = request.model?.trim() || undefined;
+  const brief = request.note?.trim() || undefined;
+  if (!model && !brief) throw new Error("A replacement needs a different permitted model, a different brief, or both.");
+  if (model && (model.length > 200 || !/^[A-Za-z0-9._:/@+-]+$/.test(model))) throw new Error("The replacement model name is not a permitted model identifier.");
+  if (!model && attempt.model === undefined) throw new Error("Supply an explicit model for this replacement.");
+  if (model === attempt.model && !brief) throw new Error("The replacement names the same model and no different brief; no replacement was authorized.");
+  const prior = record.worker_overrides?.[label];
+  if (prior?.from_attempt_id === attempt.id) throw new Error("A replacement for this exact attempt is already authorized; resume or retry it instead of authorizing another.");
+  // Preserve recoverable coder work before any replacement can reuse or reset the checkout.
+  if (worker.role === "coder") await requirePreservedCoderWork(record, config, label, worker);
+  const override: WorkerOverride = { ...(model ? { model } : {}), ...(brief ? { brief } : {}),
+    from_attempt_id: attempt.id, reason: base.reason, actor: authority.actor!, ...(request.human_source ? { human_source: request.human_source } : {}), at };
+  if (brief) {
+    const taskId = interventionTaskId(record, label);
+    if (!taskId) throw new Error("This worker has no task scope for a replacement brief.");
+    await supervisionCommand(config, record, { kind: "queue", task_id: taskId, attempt_id: null, control: "GUIDANCE",
+      body: `Replacement brief for ${label} (attempt ${attempt.id}): ${brief}` },
+      `replacement-brief:${attempt.id}:${hashText(brief).slice(0, 16)}`);
+  }
+  const spent = base.spent;
+  persistIntervention(config, record, { ...base, status: "authorized", from_attempt_id: attempt.id,
+    ...(model ? { model } : {}), ...(brief ? { brief } : {}),
+    note: "Replacement authorized for a later dispatch only. Spent attempts, review policy, budgets and the original outcome are unchanged." },
+    latest => { latest.driver = driver; (latest.worker_overrides ??= {})[label] = override; });
+  return { status: "authorized", run_id: record.run_id, worker: label, intervention_id: base.id,
+    from_attempt_id: attempt.id, previous_model: attempt.model ?? null, model: model ?? attempt.model ?? null, brief: brief ?? null,
+    attempts_spent: spent.attempts, attempts_limit: spent.limit,
+    note: "No worker was launched. Resume with retry=true and a reason; the new attempt keeps lineage and spent allowances, and receives the replacement brief once." };
+}
+export async function steerRun(config: Config, repo: string, id: string, label: string, kind: string, note?: string, reason?: string, humanSource?: string) {
   if (!/^(STOP_AND_REPORT|NARROW_SCOPE|RETURN_VERDICT)$/.test(kind)) {
     throw new Error("Steer kind must be STOP_AND_REPORT, NARROW_SCOPE, or RETURN_VERDICT.");
   }
@@ -5836,22 +6408,12 @@ export async function steerRun(config: Config, repo: string, id: string, label: 
   if (!worker) throw new Error(`Unknown worker ${label}.`);
   if (worker.finished) throw new Error(`Worker ${label} already finished; steer its next round instead.`);
   const body = `${kind}${note ? ` ${note}` : ""}`;
-  const taskId = record.graph?.lanes?.[laneForWorker(record, label)]?.task_id ?? record.task_id ?? undefined;
+  const taskId = interventionTaskId(record, label);
   if (record.spec.supervision?.enabled) {
-    if (!taskId || !worker.attempt) throw new Error("This worker has no task-scoped attempt to steer.");
-    const state = await supervisionCommand(config, record, { kind: "queue", task_id: taskId, attempt_id: worker.attempt.id, control: kind, body }, `steer:${randomUUID()}`);
-    const instruction=state.instructions.at(-1)!;
-    if (kind === "STOP_AND_REPORT") {
-      if (!worker.attempt.receipt || !existsSync(`${worker.log}.request.json`) || existsSync(worker.attempt.receipt)) {
-        return {run_id:id,worker:label,kind,message_id:instruction.id,status:"reconciliation-blocked",note:"No verified active runner request; no PID was signalled and no replacement is authorized."};
-      }
-      const request=JSON.parse(readFileSync(`${worker.log}.request.json`,"utf8"));
-      if(request.id!==worker.attempt.id || request.receipt!==worker.attempt.receipt) throw new Error("Runner request identity mismatch");
-      writeFileSync(`${worker.attempt.receipt}.cancel`,JSON.stringify({attempt_id:worker.attempt.id,instruction_id:instruction.id}),{mode:0o600});
-      return {run_id:id,worker:label,kind,message_id:instruction.id,status:"cancellation-requested",note:"Owning runner will interrupt its child; not a delivered model instruction or a graceful report. Reconcile terminal receipt before explicit retry."};
-    }
-    await supervisionCommand(config,record,{kind:"carry_forward",instruction_id:instruction.id},`carry:${instruction.id}`);
-    return {run_id:id,worker:label,kind,message_id:instruction.id,status:"queued",note:"Not received by the current invocation; explicitly carried as task guidance for the next invocation. Current acceptance and specification are unchanged."};
+    if (!worker.attempt) throw new Error("This worker has no task-scoped attempt to steer.");
+    return interveneRun(config, record, { worker: label, kind: kind === "STOP_AND_REPORT" ? "cancel" : "narrow",
+      control: kind === "RETURN_VERDICT" ? "RETURN_VERDICT" : "NARROW_SCOPE",
+      reason, human_source: humanSource, note });
   }
   const message = await mutate<{ id: string }>(config, record, "messages.send",
     { project_id: record.project_id, run_id: record.run_id, ...(taskId ? { task_id: taskId } : {}), body },
@@ -5974,6 +6536,7 @@ export async function workflowStatus(config: Config, repo: string, id?: string) 
     const deadlineAt = effectiveDeadlineAt(run);
     const deadlineBlocked = Boolean(record?.spec.supervision?.enabled && state?.revisions.length && deadlineExtensionNeeded(run));
     const budget = record?.spec.supervision?.enabled ? deadlineStatus(record, run) : undefined;
+    const live = record ? livenessStatus(record) : undefined;
     const recorded = record ? runState(record) : undefined;
     const pendingAlternative=state?.verification_alternatives?.at(-1);
     const pendingPreview=state?.previews?.at(-1);
@@ -5989,12 +6552,14 @@ export async function workflowStatus(config: Config, repo: string, id?: string) 
       ...(reported ? { status: reported, attention: attentionSignal({ run_id: id, updated: recordUpdated(config, id), ...reported }) } : {}),
       phase: record.phase, state: reported?.state ?? runState(record),
       ...(deadlineAt ? { deadline: { effective_at: deadlineAt, needs_extension: deadlineBlocked, ...budget } } : {}), driver: record.driver, driver_attached: Boolean(record.driver && !record.driver.detached_at), waiting: previewWaiting ?? record.supervisor_waiting ?? record.pending_input ?? record.graph?.waiting, supervision: state ? { spec_revision: state.revisions.at(-1)?.revision, previews:state.previews, recovery_previews:state.recovery_previews, driver_repairs:state.driver_repairs, verification_alternatives:state.verification_alternatives, pending_questions:state.checkpoints.filter(c => c.status === "needs-human"), instruction_evidence:"prompt-bound / launch-observed / model-acknowledged; not runtime-certified", startup_acknowledgment:"optional legacy evidence only", attempts:state.attempts, milestones:state.milestones?.slice(-20), milestone_cursor:state.milestones?.at(-1)?.sequence, checkpoints: state.checkpoints.map(c => ({ id: c.id, reason: c.reason, status: c.status, attempts:c.attempts, attempt_limit:c.attempt_limit ?? 2, summary: c.proposal?.summary })), delivery_blocked: state.deliveries.filter(d => d.blocked).map(d => d.attempt_id), live_delivery: "unavailable", guidance_delivery:"next-invocation" } : undefined, error: record.error, branch: record.branch,
+      ...(live ? { liveness: live } : {}), interventions: record.interventions?.slice(-50) ?? [],
       integration_dir: record.integration_dir, validation_log: record.validation_log, validation_passed: record.validation_passed,
       publish: record.publish, approvals: Object.keys(readApprovals(config, repo)), updated: recordUpdated(config, id) }] : [];
   }).sort((a, b) => b.updated - a.updated);
   if (id) {
     if (!runs.length) throw new Error(`Run ${id} was not found for ${repo}.`);
     const record = load(config, id)!;
+    const live = livenessStatus(record);
     const deadlineBlocked = runs[0].deadline?.needs_extension ?? false;
     const prompt = !deadlineBlocked && record.pending_input && runs[0].waiting && "kind" in runs[0].waiting && runs[0].waiting.kind === record.pending_input.kind
       ? await pendingPrompt(config, record, canonical.get(id)?.limits ?? record.limits) : undefined;
@@ -6086,12 +6651,18 @@ export async function workflowStatus(config: Config, repo: string, id?: string) 
       capacity_waits: record.capacity_waits ?? {}, validation_command: record.spec.validation_command,
       salvaged_work: Object.values(record.salvaged_work ?? {}), incomplete_reviews: Object.values(record.incomplete_reviews ?? {}),
       workers: Object.fromEntries(Object.entries(record.workers)
-        .map(([label, worker]) => [label, { role: worker.job_role ?? worker.role, log: worker.log,
+        .map(([label, worker]) => {
+          const assessed = live?.attempts.find(item => item.label === label);
+          return [label, { role: worker.job_role ?? worker.role, log: worker.log,
           attempt_id: worker.attempt?.id ?? null,
-          started_at: worker.started_at, ms: workerTime(worker).ms, tool_calls:countWorkerToolCalls(worker.log) ?? null, tool_telemetry:countWorkerToolCalls(worker.log)===undefined?"unavailable":"observed", running: Boolean(worker.pid && !worker.finished && running(worker)), process_identity:worker.attempt?.receipt && existsSync(worker.attempt.receipt)?"terminal-receipt":worker.pid && liveWorkers.has(worker.pid)?"owned-child":"unverified-observation",
+          started_at: worker.started_at, ms: workerTime(worker).ms, tool_calls:countWorkerToolCalls(worker.log) ?? null, tool_telemetry:countWorkerToolCalls(worker.log)===undefined?"unavailable":"observed", running: Boolean(worker.pid && !worker.finished && running(worker)),
+          process_identity: assessed?.liveness.process_identity ?? (worker.attempt?.receipt && existsSync(worker.attempt.receipt)
+            ? "terminal-receipt" : worker.pid && liveWorkers.has(worker.pid) ? "owned-child" : "unverified-observation"),
+          liveness: assessed?.liveness ?? null, progress: assessed?.progress ?? null, stall: assessed?.stall ?? null,
           finished: worker.finished, outcome: worker.attempt?.result?.outcome,
           salvage: worker.attempt ? record.salvaged_work?.[worker.attempt.id] ?? null : null,
-          incomplete_review: worker.attempt ? record.incomplete_reviews?.[worker.attempt.id] ?? null : null }])) };
+          incomplete_review: worker.attempt ? record.incomplete_reviews?.[worker.attempt.id] ?? null : null }];
+        })) };
   }
   const intent = readIntent(config, repo);
   return { repository: repo, pending_setup: intent ? { run_id: intent.run_id, harness: intent.harness ?? "omp", goal: intent.spec.goal } : undefined, runs };
@@ -6387,7 +6958,7 @@ export default function tesselateExtension(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "tesselate_feature_workflow",
     label: "Manage Tesselate workflows",
-   description: "Manage a driver-authored Tesselate run: attach or detach a driver with a reason; continue a batch or decision; await a state (needs-driver, needs-approval, needs-retry, finished, stopped, failed) instead of polling; resume with retry when validation was interrupted; inspect preserved timed-out coder work or restore it with an explicit attempt_id after attaching the Driver; publish a completed run to a human-readable branch; approve-publish; repair operational gates and verified probe receipts as the attached Driver; reconcile a stale record; or steer a live worker with STOP_AND_REPORT, NARROW_SCOPE, or RETURN_VERDICT. Inspect, save, and revise workflow templates here too.",
+   description: "Manage a driver-authored Tesselate run: attach or detach a driver with a reason; continue a batch or decision; await a state (needs-driver, needs-approval, needs-retry, finished, stopped, failed) instead of polling; resume with retry when validation was interrupted; inspect preserved timed-out coder work or restore it with an explicit attempt_id after attaching the Driver; inspect a worker's liveness, recorded progress evidence and bounded stall warning; queue narrowed guidance or cancel a verified owned process with a reason; authorize a later replacement with a different permitted model or brief; publish a completed run to a human-readable branch; approve-publish; repair operational gates and verified probe receipts as the attached Driver; reconcile a stale record; or steer a live worker with STOP_AND_REPORT, NARROW_SCOPE, or RETURN_VERDICT. Inspect, save, and revise workflow templates here too.",
     parameters: pi.zod.object({
       action: pi.zod.string(), reference: pi.zod.string().optional(), name: pi.zod.string().optional(),
       run_id: pi.zod.string().optional(), workflow_graph: pi.zod.string().optional(),
@@ -6397,6 +6968,7 @@ export default function tesselateExtension(pi: ExtensionAPI): void {
       draft: pi.zod.boolean().optional(), accept: pi.zod.boolean().optional(), apply: pi.zod.boolean().optional(),
       repair: pi.zod.string().optional(),
       worker: pi.zod.string().optional(), steer_kind: pi.zod.string().optional(), note: pi.zod.string().optional(),
+      model: pi.zod.string().optional(),
       grant_id: pi.zod.string().optional(), extend_run_hours: pi.zod.number().optional(),
       review_seconds: pi.zod.number().optional(), worker_seconds: pi.zod.number().optional(),
       retry_timed_out: pi.zod.array(pi.zod.string()).optional(), attempts_per_label: pi.zod.number().optional(),
@@ -6477,8 +7049,18 @@ export default function tesselateExtension(pi: ExtensionAPI): void {
           return reply(JSON.stringify(await reconcileRun(config, repo, run_id, params.apply === true), null, 2));
         }
         if (action === "steer") {
-          if (!run_id || !params.worker || !params.steer_kind) throw new Error("Specify run_id, worker, and steer_kind.");
-          return reply(JSON.stringify(await steerRun(config, repo, run_id, params.worker, params.steer_kind, params.note), null, 2));
+          if (!run_id || !params.worker || !params.steer_kind) throw new Error("Specify run_id, worker, steer_kind and reason.");
+          if (!reason) throw new Error("Supply a reason for narrowing or cancelling a supervised worker.");
+          return reply(JSON.stringify(await steerRun(config, repo, run_id, params.worker, params.steer_kind, params.note, reason, params.human_source), null, 2));
+        }
+        if (action === "inspect-worker") {
+          if (!record || !params.worker) throw new Error("Supply run_id and worker to inspect.");
+          return reply(JSON.stringify(inspectWorker(record, params.worker), null, 2));
+        }
+        if (action === "replace") {
+          if (!record || !params.worker || !reason) throw new Error("Supply run_id, worker and reason for a replacement.");
+          return reply(JSON.stringify(await interveneRun(config, record, { worker: params.worker, kind: "replace",
+            reason, human_source: params.human_source, note: params.note, model: params.model }), null, 2));
         }
         if (action === "attach" || action === "detach") {
           if (!record || !reason) throw new Error("Supply run_id and reason to attach or detach the driver.");
@@ -6492,7 +7074,7 @@ export default function tesselateExtension(pi: ExtensionAPI): void {
           return reply(`${completionSummary(resumed)}\nReport this result to the user. Do not start another run or modify files unless the user asks.`,
             false, resumed.phase === "done" ? { completedRunId: resumed.run_id } : undefined);
         }
-        if (action !== "continue") throw new Error("Actions: list, inspect, save, revise, attach, detach, continue, await, salvage, publish, approve-publish, repair, reconcile, steer, resume.");
+        if (action !== "continue") throw new Error("Actions: list, inspect, inspect-worker, save, revise, attach, detach, continue, await, salvage, publish, approve-publish, repair, reconcile, steer, replace, resume.");
         if (!record) throw new Error("Choose an unfinished driver-authored run to continue.");
         return workflowReply(await continueWorkflow(config, record, ctx.ui, {
           batch: workflow_graph === undefined ? undefined : JSON.parse(workflow_graph), decision, reason,

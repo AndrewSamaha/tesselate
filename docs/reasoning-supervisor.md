@@ -361,6 +361,44 @@ runtime are missing, delivery is disabled and the prompt plus snapshot remain th
 only disclosure. Notes never extend or reset a budget, retry or cancel work,
 pass an unrun check, accept late output, or act as Driver steering.
 
+### Liveness, progress, and bounded intervention
+
+`feature status` keeps liveness and progress separate. Each active attempt reports
+whether its process is a verified owned child, a merely observed PID, a terminal
+receipt, or absent; it also lists the latest durable progress evidence attributed
+to that exact attempt: a checkpoint commit, a completed check, or an explicit
+partial review, with `observed` and `worker-reported` sources distinct. Log
+growth, heartbeats, tool-call counts and quiet periods are activity, never
+progress. A queued launch is reported separately from an executing attempt, and
+an attempt with no observable progress channel is `insufficient-evidence`, not a
+stall.
+
+When an executing coder has no meaningful progress for the configured fraction
+of its immutable attempt allowance, status raises a bounded warning. Configure
+`stall_warning_fraction` in the supervision terms; values outside 0.1-0.75 are
+rejected, and the default is 0.35. The warning is recorded once per evidence
+epoch, so restart does not repeat it. A long-running `bash` check is shown as an
+active check and suppresses the warning while it remains observable. The warning
+never cancels, retries, spends budget, passes a check or changes acceptance.
+
+Use `tesselate_feature_workflow` with:
+
+- `action: inspect-worker` and `worker`: read-only attempt, liveness, progress,
+  warning, deadline, salvage, partial-review, log path/size and remedies. It does
+  not require an attached Driver or return raw log content.
+- `action: steer`, `steer_kind: NARROW_SCOPE` or `RETURN_VERDICT`, a reason and
+  optional `note`: queues bounded guidance for the next invocation and records
+  the actor, reason and prior attempt. The current invocation is reported as not
+  having received it.
+- `action: steer`, `steer_kind: STOP_AND_REPORT`, a reason: cancels only a
+  verified owned runner request. An ambiguous PID returns
+  `reconciliation-blocked`; no signal and no replacement is authorized.
+- `action: replace`, `worker`, a reason and a different `model` and/or `note`:
+  authorizes a later replacement after the attempt is terminal. It preserves
+  recoverable coder work first, records lineage and spent allowance, and launches
+  nothing. Resume with `retry: true` and a reason; the next invocation receives a
+  new brief once, while the old outcome and spent attempts remain unchanged.
+
 ### Resume Reconciliation
 
 Ordinary resume checks active checkpoints before provisioning, resetting validation

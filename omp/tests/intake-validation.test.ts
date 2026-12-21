@@ -28,6 +28,12 @@ assert.throws(() => validateIntakeFields(spec({ constraints: "Read-only planning
   /planning-only restriction/);
 validateIntakeFields(spec({ constraints: "Read-only planning; do not edit files.", supervision: { enabled: true, phase: "planning" } }));
 assert.throws(() => validateIntakeFields(spec({ goal: "goal\0" })), IntakeRejected);
+for (const fraction of [0.09, 0.76, -0.1, Number.NaN, Number.POSITIVE_INFINITY]) {
+  assert.throws(() => validateIntakeFields(spec({ supervision: { enabled: true, stall_warning_fraction: fraction } })),
+    /stall_warning_fraction/);
+}
+validateIntakeFields(spec({ supervision: { enabled: true, stall_warning_fraction: 0.1 } }));
+validateIntakeFields(spec({ supervision: { enabled: true, stall_warning_fraction: 0.75 } }));
 
 // The exact object sent to initialize is the object counted against 16 KiB,
 // including serde's `supervision: null` field.

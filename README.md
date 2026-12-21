@@ -546,6 +546,18 @@ STOP_AND_REPORT requests owned-runner cancellation and preserves partial work.
 Legacy runs retain their queued-only `delivery-blocked` behavior. `feature prune`
 removes a finished run's worktrees while keeping logs, artifacts, and the branch.
 
+Supervised status reports liveness separately from progress. A verified owned
+process, an unverified PID, a terminal receipt and no process are different
+facts; a checkpoint commit, completed check or explicit partial review is
+progress, while a growing log, heartbeat or tool-call count is not. A coder with
+no meaningful progress for a configurable, bounded fraction of its attempt
+allowance gets one warning per evidence epoch; a long active check is shown and
+suppresses it. Use `tesselate_feature_workflow` `inspect-worker` for a read-only
+view, or `steer`/`replace` with an attached Driver and a reason for bounded
+guidance, cancellation of a verified owned process, or a later replacement with
+a different model or brief. None of these resets spent attempts or weakens
+review.
+
 Review nodes accept `role_preset` (`api-seam-reviewer`,
 `behavior-parity-reviewer`, `integration-reviewer`, `final-spec-auditor`), which
 adds a scoped brief and a soft budget. Soft budgets guide verdicts with explicit

@@ -461,6 +461,36 @@ records a delivery acknowledgment that was not observed. `scripts/check-deadline
 runs the policy, wrapper, OMP and Freehand model-visible checks with isolated
 headless harnesses and scripted providers.
 
+### 6.6 Liveness, progress, and bounded intervention
+
+Liveness and progress are separate observations. Liveness reports whether a
+process is verified as owned, merely observed by PID, closed by a terminal
+receipt, or absent. Progress reports the most recent meaningful evidence
+attributed to the exact attempt: an observed checkpoint commit, a completed
+check, or an explicit worker-reported partial review. A growing log, a
+heartbeat, tool-call count, quiet period, or reused PID is not progress. Unknown
+progress is insufficient evidence, not proof of a stall.
+
+Driver status reports queued launches separately from executing attempts and
+includes each attempt's liveness, progress evidence and source, and any warning.
+A warning is derived from the immutable attempt allowance and the last recorded
+evidence epoch; it is configurable as `stall_warning_fraction` (bounded to
+0.1-0.75, default 0.35) and surfaced at most once per epoch, so a restart does
+not duplicate it. A long active check is shown and suppresses the warning while
+it remains observable. A warning never cancels work, retries, spends budget,
+passes a check, or changes acceptance.
+
+Authorized actions while a worker is active are inspection (read-only facts and
+paths, no raw log body), narrowly scoped guidance for a later invocation, and
+cancellation of a verified owned process. Cancellation sends no signal when
+ownership or the runner request identity is ambiguous. A later retry or
+explicit replacement first reconciles and verifies preservation of recoverable
+coder work, then may reuse the checkout from its recorded base. A replacement
+records the actor, reason, human source, prior and new model or brief, attempt
+lineage, approvals, and spent allowance. It launches no worker by itself,
+preserves the original outcome, and never resets a spent counter or starts a
+second worker for one attempt.
+
 ## 7. Review reconciliation and correction
 
 For each review round, the supervisor must:

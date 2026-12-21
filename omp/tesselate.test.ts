@@ -864,7 +864,7 @@ function recoveryCounts(stateDir: string, call: (op: string, params: unknown) =>
   };
 }
 
-export async function runReasoningSmoke(binary: string, capacity = 2, missingAck = false, detached = false, escalate = false, transition?: "timeout-handoff" | "oracle-defect-revision" | "oracle-correct" | "oracle-missed-defect" | "oracle-validation-blocks" | "probe-assertion" | "probe-build-failure" | "probe-always-passes" | "verdict-feedback" | "verdict-unrepairable" | "verdict-truncated" | "verdict-legacy-cap" | "verdict-rate-limited" | "verdict-unknown-transport" | "scoped-recheck" | "response-recovery" | "response-auto" | "response-bound" | "delegated-policy" | "phase" | "adopt" | "timeout" | "final-only" | "retrieval" | "retrieval-notes" | "retrieval-repeat" | "correction-dispatch" | "crash-correction-dispatch" | "crash-brief-pin" | "soft" | "crash-ack" | "crash-apply" | "crash-review" | "crash-reserve" | "crash-final-ack" | "crash-disposition" | "crash-validation" | "crash-complete" | "clarification" | "adopt-decline" | "adopt-verification" | "global-stop" | "crash-reservation-commit" | "crash-launch-commit" | "crash-terminal-projection" | "new-regression" | "cross-round" | "two-corrections" | "alternative" | "crash-validation-live" | "crash-terminal-failure" | "review-policy" | "alternative-groups" | "crash-validation-reservation" | "launcher-recovery" | "public-status" | "fixture-repair" | "fixture-ambiguity" | "happy-path" | "stock-guidance" | "stock-cancel" | "stock-squad" | "stock-mismatched-ack" | "stock-unknown" | "checkpoint-recovery" | "shared-regression" | "shared-regression-crash" | "shared-regression-partial" | "shared-regression-legacy" | "driver-repair" | "readiness-reassessment" | "default-worker-deadline" | "resume-reconciliation" | "resume-pending-checkpoints" | "resume-auto-recovery" | "resume-malformed-recovery" | "resume-malformed-bound" | "movers-checkpoint-overflow", observeRecovery?: (observation: RecoveryObservation | CaseObservation) => void,
+export async function runReasoningSmoke(binary: string, capacity = 2, missingAck = false, detached = false, escalate = false, transition?: "timeout-handoff" | "oracle-defect-revision" | "oracle-correct" | "oracle-missed-defect" | "oracle-validation-blocks" | "probe-assertion" | "probe-build-failure" | "probe-always-passes" | "verdict-feedback" | "verdict-unrepairable" | "verdict-truncated" | "verdict-legacy-cap" | "verdict-rate-limited" | "verdict-unknown-transport" | "scoped-recheck" | "response-recovery" | "response-auto" | "response-bound" | "delegated-policy" | "phase" | "adopt" | "timeout" | "final-only" | "retrieval" | "retrieval-notes" | "retrieval-repeat" | "correction-dispatch" | "crash-correction-dispatch" | "crash-brief-pin" | "soft" | "crash-ack" | "crash-apply" | "crash-review" | "crash-reserve" | "crash-final-ack" | "crash-disposition" | "crash-validation" | "crash-complete" | "clarification" | "adopt-decline" | "adopt-verification" | "global-stop" | "crash-reservation-commit" | "crash-launch-commit" | "crash-terminal-projection" | "new-regression" | "cross-round" | "two-corrections" | "alternative" | "crash-validation-live" | "crash-terminal-failure" | "review-policy" | "alternative-groups" | "crash-validation-reservation" | "launcher-recovery" | "public-status" | "fixture-repair" | "fixture-ambiguity" | "happy-path" | "stock-guidance" | "stock-cancel" | "stock-narrow-retry" | "stock-squad" | "stock-mismatched-ack" | "stock-unknown" | "checkpoint-recovery" | "shared-regression" | "shared-regression-crash" | "shared-regression-partial" | "shared-regression-legacy" | "driver-repair" | "readiness-reassessment" | "default-worker-deadline" | "resume-reconciliation" | "resume-pending-checkpoints" | "resume-auto-recovery" | "resume-malformed-recovery" | "resume-malformed-bound" | "movers-checkpoint-overflow", observeRecovery?: (observation: RecoveryObservation | CaseObservation) => void,
 comparison?: { modulesDir: string; expect?: string }): Promise<void> {
   binary = resolve(binary);
   const root = realpathSync(mkdtempSync(join(tmpdir(), "tesselate-reasoning-")));
@@ -880,7 +880,7 @@ comparison?: { modulesDir: string; expect?: string }): Promise<void> {
   const oracleCase = transition?.startsWith("oracle-") ? transition : "";
   const report = (evidence: Record<string, unknown> & { workflow_state: string | null }) =>
     observeRecovery?.({ point: "final", ...evidence } as CaseObservation);
-  const env = { FIXTURE_ORACLE_CASE: oracleCase, FIXTURE_REGRESSION_CASE: regressionCase, FIXTURE_REVIEW_MUTATION: verdictFeedback ? transition === "verdict-unrepairable" ? "pass-with-findings" : "pass-with-unverified" : "", FIXTURE_RESPONSE_CORRECTION: responseRecovery ? "1" : "0", FIXTURE_DELEGATED_POLICY:transition==="delegated-policy"?"1":"0", FIXTURE_RECOVERY_ALWAYS_MALFORMED:transition==="resume-malformed-bound"?"1":"0", FIXTURE_RECOVERY_MALFORMED:["resume-malformed-recovery","resume-malformed-bound"].includes(transition!)?"1":"0", FIXTURE_LOOSE_RECOVERY:["resume-auto-recovery","resume-malformed-recovery","resume-malformed-bound"].includes(transition!)?"1":"0", FIXTURE_RESUME_RECONCILIATION:["resume-reconciliation","resume-pending-checkpoints","resume-auto-recovery","resume-malformed-recovery","resume-malformed-bound"].includes(transition!)?"1":"0", FIXTURE_SHARED_REGRESSION:sharedRegression?"1":"0", FIXTURE_PARTIAL_RECONCILIATION:transition==="shared-regression-partial"?"1":"0", FIXTURE_CANCEL:transition==="stock-cancel"?"1":"0", FIXTURE_BAD_ACK:transition==="stock-mismatched-ack"?"1":"0", FIXTURE_HAPPY_PATH: ["delegated-policy","happy-path","readiness-reassessment","default-worker-deadline"].includes(transition!) ? "1" : "0", FIXTURE_FIXTURE_REPAIR: ["fixture-repair","fixture-ambiguity"].includes(transition!) ? "1" : "0", FIXTURE_FIXTURE_AMBIGUITY: transition === "fixture-ambiguity" ? "1" : "0", FIXTURE_MOVERS_OVERFLOW: moversOverflow ? "1" : "0", FIXTURE_LARGE_ADVISORY: moversOverflow ? "1" : "0", FIXTURE_MULTI_GROUP: (sharedRegression || moversOverflow || ["alternative-groups","correction-dispatch","crash-correction-dispatch","crash-brief-pin"].includes(transition!)) ? "1" : "0", FIXTURE_CORRECTION_DISPATCH: ["correction-dispatch","crash-correction-dispatch","crash-brief-pin"].includes(transition!) ? "1" : "0", TESSELATE_WORKER:"0", PATH: `${bin}:${process.env.PATH}`, TESSELATE_WORKSPACE_ROOT: root, FIXTURE_STATE: state_dir, FIXTURE_CUSTOM_WORKFLOW: "1", FIXTURE_SUPERVISION: "1", FIXTURE_SUPERVISION_CORRECTION: (oracleCase || ["delegated-policy","happy-path","readiness-reassessment","default-worker-deadline","timeout-handoff"].includes(transition!)) ? "0" : "1", FIXTURE_MISSING_ACK: missingAck ? "1" : "0", FIXTURE_VALIDATION_STALL:transition==="crash-validation-live"?"1":"0", FIXTURE_RETRY_REVIEW:transition==="crash-terminal-failure"?"1":"0", FIXTURE_NEW_REGRESSION:(oracleCase === "oracle-defect-revision" || regressionCase || sharedRegression || moversOverflow || ["new-regression","cross-round","two-corrections"].includes(transition!))?"1":"0", FIXTURE_MULTI_DEFECT:["cross-round","two-corrections"].includes(transition!)?"1":"0", FIXTURE_HOLD_A:transition==="two-corrections"?"1":"0", FIXTURE_CLARIFICATION:transition==="clarification"?"1":"0", FIXTURE_SOFT:transition==="soft"?"1":"0", FIXTURE_CODER_HANDOFF:transition==="timeout-handoff"?"1":"0", FIXTURE_PARTIAL_REVIEW:transition==="timeout-handoff"?"1":"0", FIXTURE_REASONING_RETRIEVAL:["retrieval","retrieval-notes","retrieval-repeat"].includes(transition!)? "1":"0", FIXTURE_RETRIEVAL_NOTES:transition==="retrieval-notes"?"1":"0", FIXTURE_RETRIEVAL_REPEAT:transition==="retrieval-repeat"?"1":"0", FIXTURE_FINAL_ONLY:transition==="final-only"?"1":"0", FIXTURE_TIMEOUT:["timeout","delegated-policy","timeout-handoff"].includes(transition!)?"1":"0", FIXTURE_ESCALATE: escalate ? "1" : "0", ...(detached ? { FREEHAND_HOME: join(root, "freehand-home") } : {}) };
+  const env = { FIXTURE_ORACLE_CASE: oracleCase, FIXTURE_REGRESSION_CASE: regressionCase, FIXTURE_REVIEW_MUTATION: verdictFeedback ? transition === "verdict-unrepairable" ? "pass-with-findings" : "pass-with-unverified" : "", FIXTURE_RESPONSE_CORRECTION: responseRecovery ? "1" : "0", FIXTURE_DELEGATED_POLICY:transition==="delegated-policy"?"1":"0", FIXTURE_RECOVERY_ALWAYS_MALFORMED:transition==="resume-malformed-bound"?"1":"0", FIXTURE_RECOVERY_MALFORMED:["resume-malformed-recovery","resume-malformed-bound"].includes(transition!)?"1":"0", FIXTURE_LOOSE_RECOVERY:["resume-auto-recovery","resume-malformed-recovery","resume-malformed-bound"].includes(transition!)?"1":"0", FIXTURE_RESUME_RECONCILIATION:["resume-reconciliation","resume-pending-checkpoints","resume-auto-recovery","resume-malformed-recovery","resume-malformed-bound"].includes(transition!)?"1":"0", FIXTURE_SHARED_REGRESSION:sharedRegression?"1":"0", FIXTURE_PARTIAL_RECONCILIATION:transition==="shared-regression-partial"?"1":"0", FIXTURE_CANCEL:["stock-cancel","stock-narrow-retry"].includes(transition!)?"1":"0", FIXTURE_BAD_ACK:transition==="stock-mismatched-ack"?"1":"0", FIXTURE_HAPPY_PATH: ["delegated-policy","happy-path","readiness-reassessment","default-worker-deadline"].includes(transition!) ? "1" : "0", FIXTURE_FIXTURE_REPAIR: ["fixture-repair","fixture-ambiguity"].includes(transition!) ? "1" : "0", FIXTURE_FIXTURE_AMBIGUITY: transition === "fixture-ambiguity" ? "1" : "0", FIXTURE_MOVERS_OVERFLOW: moversOverflow ? "1" : "0", FIXTURE_LARGE_ADVISORY: moversOverflow ? "1" : "0", FIXTURE_MULTI_GROUP: (sharedRegression || moversOverflow || ["alternative-groups","correction-dispatch","crash-correction-dispatch","crash-brief-pin"].includes(transition!)) ? "1" : "0", FIXTURE_CORRECTION_DISPATCH: ["correction-dispatch","crash-correction-dispatch","crash-brief-pin"].includes(transition!) ? "1" : "0", TESSELATE_WORKER:"0", PATH: `${bin}:${process.env.PATH}`, TESSELATE_WORKSPACE_ROOT: root, FIXTURE_STATE: state_dir, FIXTURE_CUSTOM_WORKFLOW: "1", FIXTURE_SUPERVISION: "1", FIXTURE_SUPERVISION_CORRECTION: (oracleCase || ["delegated-policy","happy-path","readiness-reassessment","default-worker-deadline","timeout-handoff"].includes(transition!)) ? "0" : "1", FIXTURE_MISSING_ACK: missingAck ? "1" : "0", FIXTURE_VALIDATION_STALL:transition==="crash-validation-live"?"1":"0", FIXTURE_RETRY_REVIEW:transition==="crash-terminal-failure"?"1":"0", FIXTURE_NEW_REGRESSION:(oracleCase === "oracle-defect-revision" || regressionCase || sharedRegression || moversOverflow || ["new-regression","cross-round","two-corrections"].includes(transition!))?"1":"0", FIXTURE_MULTI_DEFECT:["cross-round","two-corrections"].includes(transition!)?"1":"0", FIXTURE_HOLD_A:transition==="two-corrections"?"1":"0", FIXTURE_CLARIFICATION:transition==="clarification"?"1":"0", FIXTURE_SOFT:transition==="soft"?"1":"0", FIXTURE_CODER_HANDOFF:transition==="timeout-handoff"?"1":"0", FIXTURE_PARTIAL_REVIEW:transition==="timeout-handoff"?"1":"0", FIXTURE_REASONING_RETRIEVAL:["retrieval","retrieval-notes","retrieval-repeat"].includes(transition!)? "1":"0", FIXTURE_RETRIEVAL_NOTES:transition==="retrieval-notes"?"1":"0", FIXTURE_RETRIEVAL_REPEAT:transition==="retrieval-repeat"?"1":"0", FIXTURE_FINAL_ONLY:transition==="final-only"?"1":"0", FIXTURE_TIMEOUT:["timeout","delegated-policy","timeout-handoff"].includes(transition!)?"1":"0", FIXTURE_ESCALATE: escalate ? "1" : "0", ...(detached ? { FREEHAND_HOME: join(root, "freehand-home") } : {}) };
   const previous = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
   Object.assign(process.env, env);
   try {
@@ -2028,13 +2028,80 @@ catch(error){if(String(error).includes("Readiness requires the recorded"))proces
         const current=ext.workflowRecord(config,repo,id);
         steeredLabel=Object.keys(current.workers).find(label=>current.workers[label].role===(transition==="stock-cancel"?"coder":"reviewer") && !current.workers[label].finished)!;
         steering=(async()=>{
+          // Steering is an authorized Driver action: issue and attach before either
+          // narrowing guidance or requesting cancellation of the owned child.
+          if (!config.driver_credential_file) {
+            const issued=JSON.parse(cli("--credential-file",credential_file,"credential","issue","--role","driver","--actor-name","fixture-steering-driver","--idempotency-key","fixture-steering-driver"));
+            config.driver_credential_file=issued.credential_file;
+            await ext.attachDriver(config,current,"Human authorized a bounded steering action");
+          }
           if(transition==="stock-cancel") {
             const until=Date.now()+3000;
             while(!existsSync(join(current.workers[steeredLabel!].cwd,"partial.txt")) && Date.now()<until) await new Promise(r=>setTimeout(r,10));
           }
-          return ext.steerRun(config,repo,id,steeredLabel!,transition==="stock-cancel"?"STOP_AND_REPORT":"NARROW_SCOPE","Future invocation: retain the accepted behavior; focus only on feature.txt");
+          return ext.steerRun(config,repo,id,steeredLabel!,transition==="stock-cancel"?"STOP_AND_REPORT":"NARROW_SCOPE",
+            "Future invocation: retain the accepted behavior; focus only on feature.txt",
+            "Bound the next invocation without changing acceptance");
         })();
       });
+    }
+    if (transition === "stock-narrow-retry") {
+      ext.setFaultInjectorForTests((point: string) => {
+        if (steering || point !== "after-worker-launch:coder") return;
+        const id=readdirSync(join(state_dir,"omp-runs")).find(ext.isRunId)!;
+        const current=ext.workflowRecord(config,repo,id);
+        steeredLabel=Object.keys(current.workers).find(label=>current.workers[label].role==="coder" && !current.workers[label].finished)!;
+        steering=(async()=>{
+          const issued=JSON.parse(cli("--credential-file",credential_file,"credential","issue","--role","driver","--actor-name","fixture-narrow-driver","--idempotency-key","fixture-narrow-driver"));
+          config.driver_credential_file=issued.credential_file;
+          await ext.attachDriver(config,current,"Human authorized a narrowed retry");
+          const narrowed=await ext.steerRun(config,repo,id,steeredLabel!,"NARROW_SCOPE",
+            "Only the accepted feature.txt check is in scope", "Bound the next invocation without changing acceptance");
+          assert.equal(narrowed.status,"queued");
+          const until=Date.now()+3000;
+          while(!existsSync(join(current.workers[steeredLabel!].cwd,"partial.txt")) && Date.now()<until) await new Promise(r=>setTimeout(r,10));
+          return ext.steerRun(config,repo,id,steeredLabel!,"STOP_AND_REPORT",undefined,
+            "Stop the stalled invocation before the narrowed replacement");
+        })();
+      });
+      await assert.rejects(ext.startFeature(config,repo,spec,ui,undefined,{graph}),/cancelled/);
+      assert.equal((await steering).status,"cancellation-requested");
+      delete process.env.FIXTURE_CANCEL;
+      const id=readdirSync(join(state_dir,"omp-runs")).find(ext.isRunId)!;
+      const current=ext.workflowRecord(config,repo,id);
+      const old=current.workers[steeredLabel!];
+      const oldAttempt=old.attempt.id, oldPrompt=JSON.parse(readFileSync(old.attempt.prompt_path,"utf8")).prompt;
+      assert.equal(old.attempt.result.outcome,"interrupted");
+      const brief="Narrowed replacement: implement only the accepted feature.txt check";
+      const replaced=await ext.interveneRun(config,current,{worker:steeredLabel!,kind:"replace",
+        reason:"The cancelled attempt produced no eligible result",model:"fixture/model-b",note:brief,human_source:"Human approved one narrowed retry"});
+      assert.equal(replaced.status,"authorized");
+      const resumed=await ext.resumeRecord(config,current,ui,"fixture/model-b",true,"Human approved one narrowed retry");
+      assert.equal(resumed.phase,"done");
+      const replacement=resumed.workers[steeredLabel!];
+      assert.notEqual(replacement.attempt.id,oldAttempt,"the replacement is a new immutable attempt");
+      assert.equal(replacement.attempt.model,"fixture/model-b");
+      assert.equal(replacement.attempt.replaces_attempt_id,oldAttempt,"lineage names the replaced attempt");
+      const prompt=JSON.parse(readFileSync(replacement.attempt.prompt_path,"utf8")).prompt;
+      assert.equal(prompt.split(brief).length-1,1,"the actual replacement receives the brief once");
+      assert.ok(!oldPrompt.includes(brief),"the consumed invocation never claims to have received later guidance");
+      assert.ok(!oldPrompt.includes("Only the accepted feature.txt check"),"old guidance was not represented live");
+      const launches=readFileSync(join(state_dir,"worker-launches.jsonl"),"utf8").trim().split("\n").map(JSON.parse).filter((item:any)=>item.role==="coder");
+      const roundOne=launches.filter((item:any)=>item.session.endsWith("session-workflow-build-coder-round-1"));
+      assert.equal(roundOne.length,2,"the cancelled invocation is followed by exactly one replacement attempt");
+      assert.equal(roundOne.at(-1).model,"fixture/model-b");
+      assert.equal(launches.filter((item:any)=>item.prompt?.includes(brief)).length,1,
+        "the brief reaches exactly one actual invocation, not a later correction round");
+      const state=snapshot(id);
+      assert.ok(state.attempts.some((item:any)=>item.id===oldAttempt && item.outcome==="interrupted"),
+        "the original outcome is retained as interrupted");
+      assert.ok(state.attempts.some((item:any)=>item.id===replacement.attempt.id),"the replacement attempt exists once");
+      const instructions=state.instructions.filter((item:any)=>item.body.includes(brief));
+      assert.equal(instructions.length,1,"the brief is one bounded instruction");
+      assert.equal(instructions[0].acknowledged,true,"acknowledgment consumes the brief so it is not replayed");
+      assert.equal((resumed.salvaged_work??{})[oldAttempt]?.status,"preserved","WIP was preserved before replacement");
+      assert.equal((current.interventions??[]).at(-1)?.spent.attempts,1,"the spent allowance is recorded, not reset");
+      return;
     }
     if (transition === "stock-cancel") {
       await assert.rejects(ext.startFeature(config,repo,spec,ui,undefined,{graph}),/cancelled/);
