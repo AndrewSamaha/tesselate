@@ -392,6 +392,30 @@ schemas, rather than adding a second prompt-driven authority model.
   acknowledge the supplied manifest, and report incomplete work honestly. Soft
   budgets request an early bounded result; hard deadlines belong to the runner.
 
+### 6.4 Attempt deadlines and Driver status
+
+The runner derives each attempt's cutoff from the same role, run and checkpoint
+limits the controller validates: the role allowance (checkpoint, review, worker),
+the effective run clock including authorized extensions, and any approved
+checkpoint assessment window. Queue delay before dispatch does not silently
+shorten the allowance; the immutable attempt starts when it receives its
+reservation.
+
+Every invocation is told its role, configured soft target where applicable, the
+absolute hard deadline and the seconds remaining at dispatch. A read-only,
+attempt-scoped snapshot repeats those facts for stock harnesses without
+promising live updates or a new authority channel. A retry receives a fresh
+derivation from the then-current limits; the prior attempt keeps its original
+cutoff and receipt.
+
+Driver status reports the effective run deadline, time remaining, each active
+attempt's immutable cutoff and limiting budget, queued launches with their
+prospective allowance, and the limits a later invocation would receive. It
+states whether attachment and human-sourced authorization are required, that
+changes are serialized under the controller, and that they apply only to a later
+invocation: an extension never rewrites a running attempt, restarts a timed-out
+process, or accepts its late output.
+
 ## 7. Review reconciliation and correction
 
 For each review round, the supervisor must:

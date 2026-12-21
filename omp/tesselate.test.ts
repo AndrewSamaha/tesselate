@@ -935,7 +935,7 @@ min_independent_reviewers = ${reviewerMinimum}
     if (transition === "launcher-recovery") delete (graph as {output?:string}).output;
     if (reviewerMinimum === 3) graph.nodes.push({ id: "review-three", kind: "review", role: "Recovery reviewer", brief: "Check recovery", subject: "build" });
     if(["retrieval","retrieval-notes","retrieval-repeat"].includes(transition!)) graph.nodes.splice(1,0,{id:"check",kind:"advisory",role:"Compatibility scout",brief:"Inspect current behavior"});
-    const spec = { goal: "Write feature.txt", acceptance_criteria: "feature.txt is committed", constraints: "No shared services", base_branch: "main", validation_command: "node verify-feature.cjs", supervision: { enabled: true, max_checkpoint_seconds: 20, max_review_seconds: 20, ...(defaultWorkerDeadline ? {} : {max_worker_seconds: ["crash-validation-live","crash-validation-reservation"].includes(transition!)?3:20}) } };
+    const spec = { goal: "Write feature.txt", acceptance_criteria: "feature.txt is committed", constraints: "No shared services", base_branch: "main", validation_command: "node verify-feature.cjs", supervision: { enabled: true, max_checkpoint_seconds: 20, max_review_seconds: 20, ...(defaultWorkerDeadline ? {review_soft_seconds:15} : {max_worker_seconds: ["crash-validation-live","crash-validation-reservation"].includes(transition!)?3:20}) } };
     const ui = { input: async () => { throw Error("Unexpected input"); }, select: async (_: string, choices: string[]) => choices.includes("main") ? "main" : choices[0], confirm: async () => true, notify: () => {} };
     if (responseRecovery || verdictFeedback || moversOverflow) {
         config.harness = "freehand";
@@ -1617,7 +1617,37 @@ process.exit(result.status ?? 1);
         assert.ok(Date.parse(attempt.deadline_at) - Date.parse(attempt.started_at) <= 20_000);
       }
       assert.ok(state.attempts.filter(a => a.role === "reviewer").length >= 2);
-      console.log("PASS default worker deadlines: delayed setup consumes, rather than extends, the native two-hour budget");
+      const workerEntries = Object.entries(record.workers);
+      assert.ok(workerEntries.length >= 4, "coder, advisory and two reviewers each received an attempt");
+      for (const [, worker] of workerEntries) {
+        const attempt = worker.attempt!;
+        assert.ok(attempt.budget, `${worker.role} ${attempt.id} has a derived attempt budget`);
+        assert.equal(attempt.deadline_at, attempt.budget!.deadline_at);
+        assert.ok(attempt.budget_path && existsSync(attempt.budget_path), "the attempt-scoped snapshot exists");
+        const snapshot = JSON.parse(readFileSync(attempt.budget_path!, "utf8"));
+        assert.equal(snapshot.attempt_id, attempt.id);
+        assert.equal(snapshot.immutable, true);
+        assert.equal(snapshot.deadline_at, attempt.deadline_at);
+        const prompt = JSON.parse(readFileSync(attempt.prompt_path!, "utf8")).prompt as string;
+        assert.match(prompt, /Attempt budget for this invocation/);
+        assert.ok(prompt.includes(`hard deadline ${attempt.deadline_at}`), "the prompt names the same hard deadline as the runner");
+        assert.ok(prompt.includes(attempt.budget_path!), "the prompt names the readable snapshot");
+        assert.match(prompt, /takes effect only on a later invocation/);
+        if (worker.role === "reviewer") {
+          assert.equal(attempt.budget!.soft_seconds, 15);
+          assert.match(prompt, /Soft target 15s/);
+        }
+      }
+      assert.ok(workerEntries.some(([, worker]) => (worker.capacity_wait_ms ?? 0) > 0),
+        "capacity queuing is recorded rather than shortening an attempt");
+      const listed = await ext.workflowStatus(config, repo, record.run_id);
+      assert.equal(listed.deadline.authority.attachment_required, true);
+      assert.equal(listed.deadline.authority.driver_attached, false);
+      assert.match(listed.deadline.authority.change_requires, /attached Driver/);
+      assert.equal(listed.deadline.prospective.reviewer.limit_seconds, 20);
+      assert.equal(listed.deadline.prospective.coder.limit_seconds, 7_200);
+      assert.equal(listed.deadline.prospective.supervisor.limit_seconds, 20);
+      console.log("PASS default worker deadlines: delayed setup consumes, rather than extends, the native two-hour budget; prompts and snapshots agree with the runner and queued work keeps its allowance");
       return;
     }
     if (transition === "readiness-reassessment") {
@@ -2288,6 +2318,15 @@ catch(error){if(String(error).includes("Readiness requires the recorded"))proces
         const snapshot = () => JSON.parse(cli("--credential-file",credential_file,"call","tesselate.v1.supervision.snapshot","--params",JSON.stringify({run_id:id})));
         const before = snapshot().attempts.filter(a => a.outcome === "timed_out");
         assert.equal(before.length,2);
+        const oldWorkers = {...record.workers};
+        for (const prior of before) {
+          const old = oldWorkers[prior.label];
+          assert.equal(old.attempt.budget.limit_seconds, 1, "the expired attempt keeps its original one-second allowance");
+          assert.equal(old.attempt.budget.deadline_at, prior.deadline_at);
+          const snapshot = JSON.parse(readFileSync(old.attempt.budget_path, "utf8"));
+          assert.equal(snapshot.limit_seconds, 1);
+          assert.equal(snapshot.deadline_at, prior.deadline_at);
+        }
         const issued = JSON.parse(cli("--credential-file",credential_file,"credential","issue","--role","driver","--actor-name","policy-driver","--idempotency-key","policy-driver"));
         config.driver_credential_file = issued.credential_file;
         await ext.attachDriver(config,record,"Human approved retrying the timed-out reviewers");
@@ -2306,7 +2345,18 @@ catch(error){if(String(error).includes("Readiness requires the recorded"))proces
           assert.equal(Date.parse(retry.deadline_at)-Date.parse(retry.started_at),14_400_000);
           const receipt=JSON.parse(readFileSync(record.workers[retry.label].attempt.receipt,"utf8"));
           assert.equal(receipt.launched,true);assert.equal(receipt.timed_out,false);
+          const worker=record.workers[retry.label];
+          assert.equal(worker.attempt.budget.limit_seconds,14_400,"the retried label receives the authorized allowance");
+          assert.equal(worker.attempt.budget.limit_source,"run.review_seconds");
+          assert.equal(worker.attempt.budget.deadline_at,retry.deadline_at);
+          const retryPrompt=JSON.parse(readFileSync(worker.attempt.prompt_path,"utf8")).prompt;
+          assert.ok(retryPrompt.includes(`hard deadline ${retry.deadline_at}`));
+          assert.equal(JSON.parse(readFileSync(worker.attempt.budget_path,"utf8")).limit_seconds,14_400);
         }
+        const listed=await ext.workflowStatus(config,repo,id);
+        assert.equal(listed.deadline.authority.driver_attached,true);
+        assert.equal(listed.deadline.prospective.reviewer.limit_seconds,14_400);
+        assert.equal(listed.deadline.prospective.coder.limit_seconds,20);
         console.log("PASS delegated policy: real timed-out reviewers retry with fresh IDs, retained receipts and applied four-hour budgets");
         return;
       }
