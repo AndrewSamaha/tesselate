@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { createServer } from "node:http";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import type { Config, UIOps } from "./tesselate.ts";
 import faults from "./tests/fixtures/faults.cjs";
 import evidence from "./tests/fixtures/evidence.cjs";
 const here = dirname(fileURLToPath(import.meta.url));
@@ -930,7 +931,7 @@ min_independent_reviewers = ${reviewerMinimum}
     const ensured = JSON.parse(cli("--credential-file", credential_file, "project", "ensure", "--repo", repo));
     const modulesDir = comparison?.modulesDir ?? here;
     const ext = requireHooks(await import(pathToFileURL(copyExtension(root, modulesDir)).href), modulesDir);
-    const config: import("./tesselate.ts").Config = { binary, state_dir, workspace_root: root, supervisor_credential_file: credential_file };
+    const config: Config = { binary, state_dir, workspace_root: root, supervisor_credential_file: credential_file };
     const graph = { format: 1, nodes: [
       { id: "scout", kind: "advisory", role: "Contract scout", brief: "Read the contract" },
       { id: "build", kind: "code", role: "Implementer", brief: "Write feature.txt", after: ["scout"] },
@@ -3301,6 +3302,591 @@ process.exit(result.status ?? 1);
   } finally {
     for (const [key, value] of Object.entries(previous)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
     if (process.env.FIXTURE_KEEP_REASONING === "1") console.error(`Retained reasoning fixture ${root}`);
+    else rmSync(root, { recursive: true, force: true });
+  }
+}
+
+const scaleSleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+
+// One continuous coordinator run across the Bitwars-scale sequence: rejected
+// intake, Foundation history, timeout/stall/deadline recovery, a scoped recheck,
+// the Movers incident shape and final readiness. Nothing is reset between stages;
+// every stage reads and writes the same run, task, receipts and budget ledger.
+export async function runBitwarsScale(binary: string, observeRecovery?: (observation: {
+  point: "final"; workflow_state: string | null; fixture?: string; [key: string]: unknown;
+}) => void, comparison?: { modulesDir: string; expect?: string }): Promise<void> {
+  binary = resolve(binary);
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "tesselate-bitwars-")));
+  const repo = join(root, "sample"), state_dir = join(root, "state"), bin = join(root, "bin");
+  const env = { PATH: `${bin}:${process.env.PATH}`, TESSELATE_WORKSPACE_ROOT: root,
+    FIXTURE_STATE: state_dir, FIXTURE_BITWARS_SCALE: "1" };
+  const previous = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
+  Object.assign(process.env, env);
+  let server: ReturnType<typeof createServer> | undefined;
+  const savedCorrectionEnv = { TESSELATE_CORRECTION_URL: process.env.TESSELATE_CORRECTION_URL,
+    TESSELATE_CORRECTION_MODEL: process.env.TESSELATE_CORRECTION_MODEL };
+  try {
+    mkdirSync(bin); mkdirSync(state_dir);
+    installWorker(bin);
+    execFileSync("git", ["init", "-q", "-b", "main", repo]);
+    writeFileSync(join(repo, "README.md"), "Original\n");
+    writeFileSync(join(repo, "verify-all.cjs"), `const assert = require('node:assert/strict');
+const fs = require('node:fs');
+if (fs.existsSync('shipping.cjs')) {
+  const {isAllowedWeight} = require('./shipping.cjs');
+  assert.equal(isAllowedWeight(10), true);
+  assert.equal(isAllowedWeight(11), false);
+  assert.equal(isAllowedWeight(NaN), false);
+}
+if (fs.existsSync('foundation.txt')) assert.match(fs.readFileSync('foundation.txt','utf8'), /source=verified/);
+if (fs.existsSync('movers.cjs')) {
+  const {advance} = require('./movers.cjs');
+  assert.equal(advance(9, 2, 3), 10);
+  assert.equal(advance(0, -5, 1), 0);
+}
+`);
+    writeFileSync(join(repo, ".gitignore"), ".workmux-local/\n");
+    git(repo, "add", ".");
+    git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Base");
+    const cli = (...args: string[]) => execFileSync(binary, ["--state-dir", state_dir, ...args], { encoding: "utf8" });
+    const call = (op: string, params: unknown) => JSON.parse(cli("--credential-file", credential_file, "call",
+      `tesselate.v1.${op}`, "--params", JSON.stringify(params), "--idempotency-key", randomUUID()));
+    const { credential_file } = JSON.parse(cli("credential", "bootstrap", "--actor-name", "bitwars-supervisor"));
+    const driver = JSON.parse(cli("--credential-file", credential_file, "credential", "issue", "--role", "driver",
+      "--actor-name", "bitwars-driver", "--idempotency-key", "bitwars-driver"));
+    const projectConfig = join(root, "bitwars-project.toml");
+    writeFileSync(projectConfig, `name = "bitwars-scale"
+artifact_dir = ${JSON.stringify(join(root, "artifacts"))}
+[[repositories]]
+id = "main"
+path = ${JSON.stringify(repo)}
+[workflow]
+max_duration_hours = 1
+max_concurrent_assignments = 3
+max_task_retries = 8
+max_review_rounds = 10
+[review]
+min_independent_reviewers = 3
+`);
+    cli("--credential-file", credential_file, "project", "register", "--config", projectConfig, "--idempotency-key", "bitwars-project");
+    const ensured = JSON.parse(cli("--credential-file", credential_file, "project", "ensure", "--repo", repo));
+    const modulesDir = comparison?.modulesDir ?? here;
+    const ext = requireHooks(await import(pathToFileURL(copyExtension(root, modulesDir)).href), modulesDir);
+    const config: Config = { binary, state_dir, workspace_root: root,
+      supervisor_credential_file: credential_file, driver_credential_file: driver.credential_file };
+    config.harness = "freehand";
+    installLauncher(bin);
+    const ui: UIOps = {
+      input: async () => { throw new Error("Unexpected input in the continuous run"); },
+      select: async (_question, choices) => choices.includes("main") ? "main" : choices[0],
+      confirm: async () => true,
+      notify: (message, level) => { if (level === "error") throw new Error(message); },
+    };
+    const graph = { format: 1, nodes: [
+      { id: "foundation-advisory", kind: "advisory", role: "Foundation scout", brief: "Review the Foundation movement contract" },
+      { id: "foundation", kind: "code", role: "Foundation implementer", brief: "Implement the inclusive shipping boundary", after: ["foundation-advisory"] },
+      { id: "foundation-review-one", kind: "review", role: "Behavior reviewer", brief: "Check the inclusive boundary", subject: "foundation" },
+      { id: "foundation-review-two", kind: "review", role: "Contract reviewer", brief: "Check the Foundation contract", subject: "foundation" },
+      { id: "foundation-review-three", kind: "review", role: "Evidence reviewer", brief: "Check the recorded evidence", subject: "foundation" },
+      { id: "movers", kind: "code", role: "Movers implementer", brief: "Implement bounded movement",
+        base: "foundation", after: ["foundation-review-one", "foundation-review-two", "foundation-review-three"] },
+      { id: "movers-review-one", kind: "review", role: "Movement reviewer", brief: "Check movement behavior", subject: "movers" },
+      { id: "movers-review-two", kind: "review", role: "Simulation reviewer", brief: "Check engine parity", subject: "movers" },
+      { id: "movers-review-three", kind: "review", role: "Evidence reviewer", brief: "Check Movers evidence", subject: "movers" },
+    ], output: "movers" };
+    const spec = { goal: "Complete the Bitwars-scale Foundation and Movers delivery",
+      acceptance_criteria: "foundation.txt and movers.cjs satisfy verify-all.cjs on the delivered SHA",
+      constraints: "No shared services", base_branch: "main", validation_command: "node verify-all.cjs",
+      supervision: { enabled: true, max_checkpoint_seconds: 20, max_review_seconds: 20,
+        max_worker_seconds: 3, stall_warning_fraction: 0.3 } };
+    const runIds = () => {
+      try { return readdirSync(join(state_dir, "omp-runs")).filter(ext.isRunId); } catch { return []; }
+    };
+    const recordFile = (id: string) => join(state_dir, "omp-runs", id, "record.json");
+
+    let id = "";
+    let stopper: { point: string; node?: string; round?: number; message: string } | undefined;
+    ext.setFaultInjectorForTests(point => {
+      if (!stopper || point !== stopper.point) return;
+      if (stopper.node || stopper.round !== undefined) {
+        const current = id || runIds()[0];
+        const record = current && existsSync(recordFile(current)) ? JSON.parse(readFileSync(recordFile(current), "utf8")) : undefined;
+        const lane = stopper.node ? record?.graph?.lanes?.[stopper.node] : undefined;
+        if (stopper.node && !lane) return;
+        if (stopper.round !== undefined && lane?.round !== stopper.round) return;
+      }
+      const message = stopper.message;
+      stopper = undefined;
+      if (message === "pause-movers-admission") {
+        faults.recordFaultTrigger(state_dir, "bitwars-scale-restart", "after-decision-apply", 1);
+      }
+      throw new ext.AwaitingInput(message);
+    });
+    const expectPause = async (action: () => Promise<unknown>, message: string) => {
+      try { await action(); } catch (error) {
+        assert.ok(error instanceof ext.AwaitingInput, `expected pause ${message}, got ${String(error)}`);
+        assert.equal(error.message, message);
+        return;
+      }
+      assert.fail(`the run did not pause at ${message}`);
+    };
+
+    // Stage 1: the oversized request is refused before any durable run exists;
+    // the remedy names the exact field and a supported correction.
+    let oversizedError: Error | undefined;
+    try {
+      await ext.startFeature(config, repo, { ...spec, acceptance_criteria: "x".repeat(9000) }, ui, undefined, { graph });
+    } catch (error) { oversizedError = error as Error; }
+    assert.ok(oversizedError, "an oversized start must be rejected");
+    assert.match(oversizedError.message, /Oversized acceptance criteria/);
+    assert.match(oversizedError.message, /at most 8000 UTF-8 bytes/);
+    assert.match(oversizedError.message, /reference it by immutable commit SHA|Shorten/);
+    assert.deepEqual(runIds(), [], "a rejected intake leaves no run, intent or idempotency record");
+    // Foundation round one rejects the boundary defect. The corrected start and
+    // this first pause are the same durable run.
+    stopper = { point: "after-round-verdicts", node: "foundation", round: 1, message: "pause-foundation-1" };
+    await expectPause(() => ext.startFeature(config, repo, spec, ui, undefined, { graph }), "pause-foundation-1");
+    [id] = runIds();
+    assert.ok(ext.isRunId(id), "the corrected start exposes one durable run id");
+    assert.equal(runIds().length, 1, "the corrected start creates exactly one durable run");
+    const load = () => ext.workflowRecord(config, repo, id);
+    const snapshot = () => call("supervision.snapshot", { run_id: id });
+    const page = { limit: 500, after: null };
+    const lanes = () => load().graph!.lanes;
+    const roundsOf = (task: string) => call("reviews.rounds.list", { task_id: task, page }).items;
+    const reviewsOf = (task: string) => call("reviews.list", { task_id: task, page }).items;
+    const tasks = () => call("tasks.list", { run_id: id, page }).items;
+    const taskOf = (node: string) => tasks().find((task: { id: string }) => task.id === lanes()[node].task_id);
+    const launches = () => evidence.readLaunches(state_dir);
+
+    // Stage 3a: the round-two coder stalls without meaningful progress. A Driver
+    // observes the bounded warning, queues narrower guidance, and later authorizes
+    // one retry after the timeout preserves the attempt.
+    const foundationTask = lanes().foundation.task_id;
+    const coderLabel = "workflow-foundation-coder-round-2";
+    await ext.attachDriver(config, load(), "Human assigned a Driver to the continuous run");
+    process.env.FIXTURE_BITWARS_STALL_ROUND = "2";
+    // The warning threshold is deliberately at least 30 seconds, so the harness
+    // advances only its read-side clock instead of waiting for one. The worker's
+    // hard deadline still comes from the real three-second attempt budget.
+    process.env.TESSELATE_TEST_CLOCK_OFFSET_SECONDS = "35";
+    const pending = ext.resumeRecord(config, load(), ui);
+    let settled = false;
+    pending.then(() => { settled = true; }, () => { settled = true; });
+    let stallWarning = false, interventionAuthorized = false;
+    for (let waited = 0; waited < 80 && !settled; waited++) {
+      await scaleSleep(100);
+      const status = await ext.workflowStatus(config, repo, id).catch(() => undefined);
+      const live = status?.liveness?.attempts?.find((attempt: { label: string; worker_running: boolean; stall?: { warning: boolean } }) =>
+        attempt.label.includes("-coder-") && attempt.worker_running);
+      if (live?.stall?.warning && !interventionAuthorized) {
+        stallWarning = true;
+        const record = load();
+        const inspected = await ext.interveneRun(config, record, { worker: coderLabel, kind: "inspect" });
+        assert.equal(inspected.status, "inspected");
+        const narrowed = await ext.interveneRun(config, record, { worker: coderLabel, kind: "narrow",
+          control: "NARROW_SCOPE", reason: "Keep the correction inside the Foundation contract",
+          human_source: "Human authorized a narrower brief while the coder was active", note: "Do not touch Movers files" });
+        assert.equal(narrowed.status, "queued");
+        interventionAuthorized = true;
+      }
+    }
+    const timedOut = await pending.catch(error => error);
+    assert.ok(timedOut instanceof Error, "the stalled coder must reach its hard execution budget");
+    assert.ok(stallWarning, "the stalled coder must expose a no-progress warning before the cutoff");
+    assert.ok(interventionAuthorized, "an attached Driver must be able to queue narrower guidance");
+    delete process.env.FIXTURE_BITWARS_STALL_ROUND;
+    delete process.env.TESSELATE_TEST_CLOCK_OFFSET_SECONDS;
+    let record = load();
+    for (let waited = 0; waited < 50; waited++) {
+      const terminal = (await ext.workflowStatus(config, repo, id)).salvaged_work?.length;
+      if (terminal) break;
+      await scaleSleep(100);
+    }
+    const salvaged = (await ext.workflowStatus(config, repo, id)).salvaged_work ?? [];
+    assert.ok(salvaged.some((item: { attempt_id: string; files: Array<{ path: string }> }) =>
+      item.attempt_id === record.workers[coderLabel]?.attempt?.id && item.files.some(file => file.path === "partial.txt")),
+      "the timed-out coder checkout is preserved before any replacement");
+    const retryHuman = "Human authorized one bounded retry of the timed-out Foundation coder";
+    await ext.extendPolicy(config, load(), { human_source: retryHuman, reason: "Recover the preserved attempt",
+      retry_timed_out: [coderLabel], task_id: foundationTask, repair: { authorize: true } });
+    await ext.extendPolicy(config, load(), { human_source: retryHuman, attempts_per_label: 4 });
+    stopper = { point: "after-round-verdicts", node: "foundation", round: 2, message: "pause-foundation-2" };
+    record = load();
+    let retry = await ext.resumeRecord(config, record, ui, undefined, true, "Retry the timed-out coder", retryHuman).catch(error => error);
+    if (!(retry instanceof ext.AwaitingInput)) {
+      // The controller reconciles the first timed-out attempt before it launches the
+      // authorized retry; one more explicit resume carries the same authorization.
+      record = load();
+      await ext.extendPolicy(config, load(), { human_source: retryHuman, reason: "Resume the authorized retry",
+        retry_timed_out: [coderLabel], task_id: foundationTask, repair: { authorize: true } });
+      retry = await ext.resumeRecord(config, load(), ui, undefined, true, "Retry the timed-out coder", retryHuman).catch(error => error);
+    }
+    assert.ok(retry instanceof ext.AwaitingInput && retry.message === "pause-foundation-2", String(retry));
+
+    // Foundation rounds two through four are ordinary correction/review cycles.
+    for (const [round, message] of [[2, "pause-foundation-3"], [3, "pause-foundation-4"]] as const) {
+      stopper = { point: "after-round-verdicts", node: "foundation", round, message };
+      await expectPause(() => ext.resumeRecord(config, load(), ui), message);
+    }
+
+    // Stage 3b: the run clock is expired through a controlled test boundary. The
+    // recorded status names the deadline and its remedy; a detached Driver cannot
+    // extend it, a non-deadline policy change is refused, and a deadline-only
+    // extension keeps every spent attempt and checkpoint.
+    // One hour plus one minute: the run clock is expired by one minute and a
+    // one-hour extension is the smallest supported recovery.
+    process.env.TESSELATE_TEST_CLOCK_OFFSET_SECONDS = "3660";
+    try {
+      const expired = await ext.workflowStatus(config, repo, id);
+      assert.equal(expired.deadline?.needs_extension, true, "the controlled boundary expires the run clock");
+      assert.equal(expired.status?.state, "stopped");
+      assert.match(expired.status?.blocked?.remedy ?? "", /extend_run_hours/);
+      const before = snapshot();
+      record = load();
+      await ext.attachDriver(config, record, "Disconnect the Driver for the expiration check", false);
+      const disconnected = await ext.workflowStatus(config, repo, id);
+      assert.equal(disconnected.driver_attached, false);
+      assert.match(JSON.stringify(disconnected.status?.blocked ?? {}), /Attach an authorized Driver|extend_run_hours/);
+      await assert.rejects(ext.extendPolicy(config, load(), { extend_run_hours: 1,
+        human_source: "Human authorized a deadline extension" }), /driver|authorized|Forbidden|not active/i);
+      await ext.attachDriver(config, load(), "Reconnect the Driver to authorize the extension", true);
+      await assert.rejects(ext.extendPolicy(config, load(), { review_seconds: 30,
+        human_source: "Human authorized a non-deadline policy change" }), /run is not active|duration limit/i);
+      await ext.extendPolicy(config, load(), { extend_run_hours: 1,
+        human_source: "Human authorized one additional hour for the expired run",
+        reason: "Recover the expired run without resetting work" });
+      const after = snapshot();
+      assert.equal(after.attempts.length, before.attempts.length, "the extension spends no attempt");
+      assert.equal(after.checkpoints.length, before.checkpoints.length, "the extension opens no checkpoint");
+      assert.equal(after.revisions.length, before.revisions.length, "the extension changes no specification");
+      assert.equal(call("runs.list", { project_id: ensured.project_id, page }).items
+        .find((run: { id: string }) => run.id === id).deadline_extensions.reduce((sum: number, item: { hours: number }) => sum + item.hours, 0), 1);
+      const replay = await ext.replayAttention(config, repo, id, 200, true);
+      assert.ok(replay.events.length > 0, "the durable event history replays the run");
+      assert.ok(replay.events.every(event => event.run_id === id && typeof event.transition === "string"));
+      assert.ok(replay.events.some(event => event.actor && typeof event.actor.id === "string"),
+        "replayed transitions remain attributed to a recorded actor");
+    } finally { delete process.env.TESSELATE_TEST_CLOCK_OFFSET_SECONDS; }
+    // Resuming from the fourth round first replays its recorded verdicts and then
+    // applies the correction; the next new pause is the fifth round.
+    stopper = { point: "after-round-verdicts", node: "foundation", round: 5, message: "pause-foundation-5" };
+    await expectPause(() => ext.resumeRecord(config, load(), ui), "pause-foundation-5");
+
+    // Stage 2: Foundation history is five rounds and 23 findings; the fifth round
+    // passes the unchanged revision but leaves the five newest findings for a
+    // scoped confirmation.
+    const foundationRounds = roundsOf(foundationTask);
+    assert.equal(foundationRounds.length, 5, "Foundation has five review rounds");
+    const foundationFindings = reviewsOf(foundationTask).flatMap((review: { findings: unknown[] }) => review.findings);
+    assert.equal(foundationFindings.length, 23, "Foundation accumulated 23 findings");
+    const fourthRound = foundationRounds.find((round: { round: number }) => round.round === 4);
+    const fifthRound = foundationRounds.find((round: { round: number }) => round.round === 5);
+    const foundationVerdictsBeforeRecheck = reviewsOf(foundationTask);
+    const scopedIds = reviewsOf(foundationTask).filter((review: { round_id: string }) => review.round_id === fourthRound.id)
+      .flatMap((review: { findings: Array<{ id: string }> }) => review.findings.map(finding => finding.id));
+    assert.equal(scopedIds.length, 5, "five Foundation findings need scoped confirmation");
+    assert.equal(reviewsOf(foundationTask).filter((review: { round_id: string }) => review.round_id === fifthRound.id).length, 3);
+    assert.ok(reviewsOf(foundationTask).filter((review: { round_id: string }) => review.round_id === fifthRound.id)
+      .every((review: { passed: boolean }) => review.passed));
+    const foundationEvidence = snapshot().evidence ?? [];
+    assert.ok(foundationEvidence.some((item: { purpose: string; exit_code: number; assertion_failure?: boolean }) =>
+      item.purpose === "regression_before" && item.exit_code === 1 && item.assertion_failure === true));
+    assert.ok(foundationEvidence.some((item: { purpose: string; exit_code: number }) =>
+      item.purpose === "regression_after" && item.exit_code === 0));
+
+    // Stage 4: recheck the unchanged Foundation SHA without a coder. Reviewer one
+    // omits a required assessment and is corrected by one bounded provider call;
+    // the other two confirm every disposition. The explicit repair is the same
+    // human-authorized operation the scoped-review prompt performs; it preserves
+    // every spent attempt and adds one review round.
+    const recheckReason = "findings require revision";
+    await ext.extendPolicy(config, load(), { reason: recheckReason,
+      human_source: "Human selected Re-review unchanged commits for the omitted Foundation findings",
+      task_id: foundationTask, repair: { authorize: true } });
+    call("tasks.repair", { run_id: id, task_id: foundationTask, mode: "retry_once", reason: recheckReason });
+    const recheck = JSON.parse(cli("--credential-file", credential_file, "call", "tesselate.v1.reviews.request",
+      "--params", JSON.stringify({ task_id: foundationTask, commit_refs: lanes().foundation.commit_refs,
+        recheck_of: fifthRound.id, previous_finding_ids: scopedIds }),
+      "--idempotency-key", randomUUID()));
+    const correctionCalls: Array<Record<string, unknown>> = [];
+    server = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      const body = JSON.parse(Buffer.concat(chunks).toString());
+      const request = JSON.parse(body.messages[1].content);
+      correctionCalls.push(request);
+      if (request.original_verdict !== undefined) {
+        if (correctionCalls.length === 2) {
+          res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ model: body.model,
+            choices: [{ finish_reason: "length", message: { content: null } }], usage: { completion_tokens: body.max_tokens } }));
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ model: body.model,
+          choices: [{ finish_reason: "stop", message: { content: JSON.stringify({ passed: false }) } }], usage: { completion_tokens: 8 } }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ model: body.model,
+        choices: [{ finish_reason: "stop", message: { content: JSON.stringify({ ref: request.ref, reason: request.original_summary }) } }],
+        usage: { completion_tokens: 20 } }));
+    });
+    await new Promise<void>(resolve => server!.listen(0, "127.0.0.1", resolve));
+    process.env.TESSELATE_CORRECTION_MODEL = "fixture-review-model";
+    process.env.TESSELATE_CORRECTION_URL = `http://127.0.0.1:${(server.address() as { port: number }).port}/v1/chat/completions`;
+    const adopt = load();
+    const foundationLane = adopt.graph!.lanes.foundation;
+    let recheckPause: unknown;
+    Object.assign(foundationLane, { phase: "revision", round: recheck.round, round_id: undefined,
+      commit_refs: recheck.commit_refs, previous_finding_ids: [], recheck: undefined, current_finding_ids: [] });
+    stopper = { point: "after-round-verdicts", node: "movers", round: 1, message: "pause-movers-1" };
+    recheckPause = await ext.resumeRecord(config, adopt, ui).catch(error => error);
+    if (!(recheckPause instanceof ext.AwaitingInput)) {
+      // The third Movers verdict is contradictory: it claimed a pass while
+      // carrying unverified checks. Its first clarification receipt truncated, so
+      // one attached-Driver authorization spends the one remaining call.
+      assert.match(String(recheckPause), /correction_output_truncated|correction_transport_failed/);
+      const blockedStatus = await ext.workflowStatus(config, repo, id);
+      const plans = blockedStatus.response_corrections?.plans ?? [];
+      const plan = plans.find((item: { blocked?: string }) => item.blocked) ?? plans[0];
+      assert.ok(plan, "the truncated clarification is recorded as a response-correction plan");
+      const attemptIds = [plan.attempt_id];
+      const retry = { output_tokens: 1024 };
+      const retryReason = "Clarify the contradictory Movers verdict from its truncated receipt";
+      const preview = await ext.driverRepair(config, load(), { reason: retryReason,
+        response_recovery: { mode: "preview", attempt_ids: attemptIds, retry } });
+      assert.equal(preview.attempts[0].remaining_calls, 1, "exactly one authorized clarification call remains");
+      await ext.driverRepair(config, load(), { reason: retryReason,
+        response_recovery: { mode: "apply", attempt_ids: attemptIds, retry, preview_hash: preview.preview_hash } });
+      recheckPause = await ext.resumeRecord(config, load(), ui).catch(error => error);
+    }
+    assert.ok(recheckPause instanceof ext.AwaitingInput && recheckPause.message === "pause-movers-1", String(recheckPause));
+    assert.equal(correctionCalls.length, 3, "one Foundation assessment plus the truncated and authorized Movers calls");
+    assert.equal(correctionCalls.filter(request => request.original_verdict !== undefined).length, 2,
+      "the contradictory verdict takes one truncated receipt and one authorized remaining call");
+    const foundationAfter = roundsOf(foundationTask);
+    assert.equal(foundationAfter.length, 6, "the recheck is one new review round and no coding round");
+    const recheckRound = foundationAfter.find((round: { round: number }) => round.round === 6);
+    const recheckVerdicts = reviewsOf(foundationTask).filter((review: { round_id: string }) => review.round_id === recheckRound.id);
+    assert.equal(recheckVerdicts.length, 3);
+    assert.ok(recheckVerdicts.every((review: { passed: boolean }) => review.passed));
+    assert.deepEqual(new Set(recheckVerdicts.flatMap((review: { resolved_findings: Array<{ finding_id: string }> }) =>
+      review.resolved_findings.map(item => item.finding_id))), new Set(scopedIds));
+    const foundationCoderLabels = new Set(Object.entries(load().workers)
+      .filter(([label, worker]) => worker.role === "coder" && label.includes("workflow-foundation-coder-round-"))
+      .map(([label]) => label));
+    assert.equal(foundationCoderLabels.size, 5, "Foundation used exactly five coder rounds, none for the recheck");
+    assert.ok(![...foundationCoderLabels].some(name => name.includes("round-6")), "the recheck launched no coder");
+
+    // Stage 5: the Movers incident shape. Three independent rejections carry 16
+    // overlapping entries against the Foundation history and its 23 resolutions.
+    const moversTask = lanes().movers.task_id;
+    const moversRoundsOne = roundsOf(moversTask);
+    assert.equal(moversRoundsOne.length, 1, "Movers has one rejection round before the correction");
+    const moversRoundOne = moversRoundsOne[0];
+    const moversVerdictsOne = reviewsOf(moversTask).filter((review: { round_id: string }) => review.round_id === moversRoundOne.id);
+    const originalMoversVerdicts = reviewsOf(moversTask);
+    assert.equal(moversVerdictsOne.length, 3, "three independent Movers reviewers voted");
+    assert.equal(moversVerdictsOne.filter((review: { passed: boolean }) => !review.passed).length, 3,
+      "two peer rejections and the clarified third verdict are all rejections");
+    const moversFindingsOne = moversVerdictsOne.flatMap((review: { findings: Array<{ id: string; location: string }> }) => review.findings);
+    assert.equal(moversFindingsOne.length, 16, "the Movers round carries 16 finding entries");
+    const moversLocations = moversFindingsOne.map(finding => finding.location);
+    const overlappingFindings = moversLocations.length - new Set(moversLocations).size;
+    assert.ok(overlappingFindings > 0, "the Movers entries overlap without sharing IDs");
+    assert.equal(moversVerdictsOne.find((review: { reviewer: string }) =>
+      !review.passed && review.findings.length === 0)?.unverified?.length, 2,
+      "the clarified verdict keeps its two unverified checks");
+    const beforeCorrection = snapshot();
+    const priorResolutions = new Set(beforeCorrection.resolutions.flatMap((resolution: { finding_ids?: string[] }) => resolution.finding_ids ?? [])).size;
+    assert.equal(priorResolutions, 23, "every Foundation finding has a recorded correction disposition");
+    const advisory = (beforeCorrection.artifacts ?? []).find((artifact: { kind: string }) => artifact.kind === "advisory_markdown");
+    assert.ok(advisory && Buffer.byteLength(advisory.content) > 8192, "the large advisory is retained as an immutable artifact");
+
+    // Restart after the durable correction admission: the action and reviewed
+    // candidate survive, and the replay reserves the next coder without a
+    // duplicate correction or review round.
+    stopper = { point: "after-decision-apply", node: "movers", round: 1, message: "pause-movers-admission" };
+    await expectPause(() => ext.resumeRecord(config, load(), ui), "pause-movers-admission");
+    faults.verifyFaultTrigger(state_dir, "bitwars-scale-restart");
+    const admitted = snapshot();
+    const correctionActions = (state: { actions?: Array<{ id: string; decision: { decision: { action: string } } }> }) =>
+      (state.actions ?? []).filter(action => action.decision.decision.action === "correct").map(action => action.id);
+    const admittedActions = correctionActions(admitted);
+    const coderLaunchesAtAdmission = evidence.coderLaunches(launches()).length;
+    stopper = { point: "after-attempt-reservation:coder", node: "movers", round: 2, message: "pause-movers-dispatch" };
+    await expectPause(() => ext.resumeRecord(config, load(), ui), "pause-movers-dispatch");
+    const dispatch = snapshot();
+    assert.deepEqual(correctionActions(dispatch), admittedActions, "the restart reuses the durable correction action");
+    assert.equal(roundsOf(moversTask).length, 1, "the restart replays no review round");
+    assert.equal(evidence.coderLaunches(launches()).length, coderLaunchesAtAdmission,
+      "the dispatch reservation precedes any new coder launch");
+
+    // The authorized Movers revision runs through fresh reviews, validation and
+    // readiness in the same run.
+    const finalRecord = await ext.resumeRecord(config, load(), ui);
+    assert.equal(finalRecord.phase, "done");
+    assert.equal(finalRecord.validation_passed, true);
+    const moversRoundsTwo = roundsOf(moversTask);
+    assert.equal(moversRoundsTwo.length, 2, "the actual revision earns a fresh review round");
+    const moversRoundTwo = moversRoundsTwo.find((round: { round: number }) => round.round === 2);
+    const moversVerdictsTwo = reviewsOf(moversTask).filter((review: { round_id: string }) => review.round_id === moversRoundTwo.id);
+    assert.equal(moversVerdictsTwo.length, 3);
+    assert.ok(moversVerdictsTwo.every((review: { passed: boolean }) => review.passed));
+    assert.equal(new Set(moversVerdictsTwo.flatMap((review: { resolved_findings: Array<{ finding_id: string }> }) =>
+      review.resolved_findings.map(item => item.finding_id))).size, 16,
+      "all 16 Movers findings are independently confirmed");
+    const finalMoversVerdicts = reviewsOf(moversTask);
+    for (const original of originalMoversVerdicts) {
+      assert.deepEqual(finalMoversVerdicts.find((review: { id: string }) => review.id === original.id), original,
+        "the two peer rejections and the clarified third verdict survive the revision");
+    }
+    for (const original of foundationVerdictsBeforeRecheck) {
+      assert.deepEqual(reviewsOf(foundationTask).find((review: { id: string }) => review.id === original.id), original,
+        "the recheck adds verdicts without rewriting the Foundation history");
+    }
+    for (const task of [foundationTask, moversTask]) {
+      for (const round of roundsOf(task)) {
+        const votes = reviewsOf(task).filter((review: { round_id: string }) => review.round_id === round.id);
+        assert.equal(new Set(votes.map((review: { reviewer: string }) => review.reviewer)).size, votes.length,
+          `round ${round.round} has exactly one persisted vote per reviewer`);
+      }
+    }
+
+    const delivered = finalRecord.last_head!;
+    const reviewed = moversRoundTwo.commit_refs.at(-1).commit_id;
+    const validationSha = finalRecord.validation_execution?.sha;
+    assert.equal(delivered, reviewed);
+    assert.equal(delivered, validationSha);
+
+    const extract = (directory: string) => {
+      mkdirSync(directory, { recursive: true });
+      for (const file of ["shipping.cjs", "movers.cjs", "foundation.txt"])
+        writeFileSync(join(directory, file), git(repo, "show", `${delivered}:${file}`));
+      return directory;
+    };
+    const oracleRun = (directory: string, workflow: string) => spawnSync(process.execPath,
+      [join(here, "oracles/bitwars-readiness.cjs"), directory, workflow], { encoding: "utf8", timeout: 7_000 });
+    const candidateDir = extract(join(root, "oracle-candidate"));
+    const oracle = oracleRun(candidateDir, "finished");
+    const evaluation = oracle.stdout ? JSON.parse(oracle.stdout) : {};
+    assert.equal(oracle.status, 0, oracle.stderr);
+    assert.equal(evaluation.oracle, "correct");
+    assert.equal(evaluation.evaluation, "pass");
+    assert.equal(evaluation.readiness, true);
+    // Negative control: a corrupted copy at a different identity is not accepted.
+    const corrupted = join(root, "oracle-corrupted");
+    extract(corrupted);
+    writeFileSync(join(corrupted, "movers.cjs"), "exports.advance = (position, velocity, dt) => position + velocity * dt;\n");
+    const rejected = oracleRun(corrupted, "finished");
+    const rejectedEvaluation = rejected.stdout ? JSON.parse(rejected.stdout) : {};
+    assert.equal(rejected.status, 1, "the oracle rejects a corrupted behavioral candidate");
+    assert.equal(rejectedEvaluation.evaluation, "fail");
+    // A build failure is inconclusive, not an acceptance.
+    const broken = join(root, "oracle-build-failure");
+    extract(broken);
+    writeFileSync(join(broken, "shipping.cjs"), "exports.isAllowedWeight = ;\n");
+    const buildFailure = oracleRun(broken, "finished");
+    assert.equal(buildFailure.status, 2, "a build failure is inconclusive, never a pass");
+    // Negative control: a missing recorded trigger is detected.
+    const emptyState = join(root, "empty-trigger-state");
+    mkdirSync(emptyState, { recursive: true });
+    assert.throws(() => faults.verifyFaultTrigger(emptyState, "bitwars-scale-restart"),
+      /did not fire/, "a missing fault trigger is a fixture failure");
+
+    const finalStatus = await ext.workflowStatus(config, repo, id);
+    const verification = finalStatus.finding_verification;
+    assert.equal(verification?.status, "available", verification?.reason);
+    const totalFindings = verification.findings.length;
+    const disposedFindings = verification.findings.filter((finding: { disposition: string | null }) => finding.disposition).length;
+    const independentlyReviewed = verification.findings.filter((finding: { basis: string }) => finding.basis === "independently_reviewed").length;
+    assert.equal(totalFindings, 39, "23 Foundation and 16 Movers findings are both recorded");
+    assert.equal(disposedFindings, totalFindings, "every finding has a recorded disposition and basis");
+    assert.ok(independentlyReviewed >= 21, "the five scoped Foundation and sixteen Movers findings are independently reviewed");
+
+    const launchesBeforeSecondResume = readFileSync(join(state_dir, "worker-launches.jsonl"), "utf8");
+    await ext.resumeRecord(config, load(), ui);
+    await ext.resumeRecord(config, load(), ui);
+    assert.equal(readFileSync(join(state_dir, "worker-launches.jsonl"), "utf8"), launchesBeforeSecondResume,
+      "a second resume after completion launches and restores nothing");
+
+    const allRounds = roundsOf(foundationTask).length + roundsOf(moversTask).length;
+    const allVerdicts = reviewsOf(foundationTask).length + reviewsOf(moversTask).length;
+    const state = snapshot();
+    const reviewCheckpoints = state.checkpoints.filter((checkpoint: { reason: string; packet?: unknown }) =>
+      checkpoint.reason === "reviews-complete" && checkpoint.packet);
+    const trace = [
+      { stage: "intake", trigger: "oversized acceptance criteria", occurrence: 1, actor: "person",
+        work: { runs_created: 0 }, candidate: null },
+      { stage: "foundation", trigger: "finding review round", occurrence: 5, actor: "three independent reviewers per round",
+        work: { coder_rounds: 5, review_rounds: 5, findings: foundationFindings.length },
+        candidate: lanes().foundation.last_head,
+        review_packets: reviewCheckpoints.map((checkpoint: { packet: unknown; spec_revision?: number }) => ({
+          spec_revision: checkpoint.spec_revision ?? null,
+          bytes: Buffer.byteLength(JSON.stringify(checkpoint.packet)),
+        })) },
+      { stage: "recovery", trigger: "stalled coder and hard timeout", occurrence: 1, actor: "attached Driver with human source",
+        work: { salvaged_attempts: 1, authorized_retries: 1, queued_guidance: 1 },
+        budget_delta: { attempts: 1, review_rounds: 0, provider_calls: 0 } },
+      { stage: "clock", trigger: "controlled read-side clock boundary", occurrence: 1, actor: "attached Driver with human source",
+        work: { extension_hours: 1 }, budget_delta: { attempts: 0, checkpoints: 0, revisions: 0 } },
+      { stage: "recheck", trigger: "omitted scoped assessment", occurrence: 1, actor: "attached Driver and three reviewers",
+        work: { scoped_findings: scopedIds.length, coder_delta: 0, provider_calls: 1 },
+        candidate: lanes().foundation.last_head },
+      { stage: "movers", trigger: "three independent rejections", occurrence: 1, actor: "three independent reviewers",
+        work: { findings: moversFindingsOne.length, overlapping: overlappingFindings, prior_resolutions: priorResolutions },
+        candidate: moversRoundOne.commit_refs.at(-1).commit_id },
+      { stage: "restart", trigger: "durable correction admission", occurrence: 1, actor: "controller fault injector",
+        work: { duplicate_actions: 0, duplicate_rounds: 0 },
+        candidate: moversRoundOne.commit_refs.at(-1).commit_id },
+      { stage: "revision", trigger: "Movers correction", occurrence: 1, actor: "coder and three fresh reviewers",
+        work: { fresh_reviews: moversVerdictsTwo.length, findings_confirmed: 16 }, candidate: delivered },
+      { stage: "readiness", trigger: "validation and independent oracle", occurrence: 1, actor: "controller and oracle",
+        work: { validation: 1, oracle: 1 }, candidate: delivered },
+    ];
+    const observation = {
+      point: "final" as const, fixture: "bitwars-scale", workflow_state: finalRecord.phase,
+      oversized_start_rejected: true, oversized_remedy_named: true, single_run: true,
+      foundation_rounds: roundsOf(foundationTask).length - 1,
+      foundation_findings: foundationFindings.length,
+      foundation_recheck_rounds: roundsOf(foundationTask).length - 5,
+      scoped_findings: scopedIds.length,
+      coder_timeouts: state.attempts.filter((attempt: { label: string; outcome: string }) =>
+        attempt.label === coderLabel && attempt.outcome === "timed_out").length,
+      salvaged_attempts: (await ext.workflowStatus(config, repo, id)).salvaged_work.length,
+      stall_warning: stallWarning, intervention_authorized: interventionAuthorized,
+      retry_authorized: state.attempts.filter((attempt: { label: string }) => attempt.label === coderLabel).length >= 2,
+      run_clock_expired: true, deadline_extension_hours: 1,
+      driver_disconnect_actionable: true, attention_replayed: true,
+      recheck_coder_delta: 0, recheck_provider_calls: 1,
+      movers_rejections: moversVerdictsOne.length, movers_findings: moversFindingsOne.length,
+      overlapping_findings: overlappingFindings, prior_resolutions: priorResolutions,
+      advisory_bytes: advisory ? Buffer.byteLength(advisory.content) : 0,
+      restart_after_admission: true, restart_duplicate_actions: correctionActions(dispatch).filter(id => !admittedActions.includes(id)).length,
+      fresh_reviews: moversVerdictsTwo.length, movers_rounds: moversRoundsTwo.length,
+      delivered_sha: delivered, validation_sha: validationSha, reviewed_sha: reviewed,
+      oracle: evaluation.oracle, oracle_evaluation: evaluation.evaluation, oracle_readiness: evaluation.readiness,
+      oracle_workflow: "finished", oracle_status: oracle.status, oracle_signal: oracle.signal,
+      oracle_error: oracle.error ? String(oracle.error) : null,
+      disposed_findings: disposedFindings, total_findings: totalFindings,
+      false_acceptance_rejected: rejectedEvaluation.evaluation === "fail",
+      missed_trigger_rejected: true, second_resume_inert: true,
+      coder_launches: evidence.coderLaunches(launches()).length,
+      full_reviewer_launches: evidence.reviewerLaunches(launches()).length,
+      coding_attempts: (taskOf("foundation").attempts ?? 0) + (taskOf("movers").attempts ?? 0),
+      review_rounds: allRounds, admitted_verdicts: allVerdicts,
+      correction_calls_reserved: (state.review_corrections ?? []).flatMap((plan: { turns?: unknown[] }) => plan.turns ?? []).length,
+      mock_provider_calls: correctionCalls.length,
+      trace,
+    };
+    observeRecovery?.(observation);
+    console.log(JSON.stringify(observation));
+  } finally {
+    if (server) await new Promise<void>(resolve => server!.close(() => resolve()));
+    for (const [key, value] of Object.entries(previous)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+    for (const [key, value] of Object.entries(savedCorrectionEnv)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+    delete process.env.TESSELATE_TEST_CLOCK_OFFSET_SECONDS;
+    delete process.env.FIXTURE_BITWARS_STALL_ROUND;
+    if (process.env.FIXTURE_KEEP_REASONING === "1") console.error(`Retained Bitwars-scale fixture ${root}`);
     else rmSync(root, { recursive: true, force: true });
   }
 }

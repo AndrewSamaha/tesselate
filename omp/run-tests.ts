@@ -3,7 +3,7 @@
 // Usage: bun omp/run-tests.ts [case]   (no argument runs all cases)
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { runComparisonSmoke, runReasoningSmoke, runSmoke, runWorkflowSmoke } from "./tesselate.test.ts";
+import { runBitwarsScale, runComparisonSmoke, runReasoningSmoke, runSmoke, runWorkflowSmoke } from "./tesselate.test.ts";
 
 if (!(globalThis as { Bun?: unknown }).Bun) {
   console.error("Run this suite with Bun (https://bun.sh): bun omp/run-tests.ts");
@@ -15,6 +15,7 @@ delete process.env.TESSELATE_WORKER;
 
 const binary = join(dirname(fileURLToPath(import.meta.url)), "..", "target", "debug", "tesselate");
 const cases: Array<[string, () => Promise<void>]> = [
+  ["reasoning-bitwars-scale", () => runBitwarsScale(binary)],
   ["reasoning-scoped-recheck", () => runReasoningSmoke(binary,2,false,false,false,"scoped-recheck")],
   ["reasoning-response-bound", () => runReasoningSmoke(binary,2,false,false,false,"response-bound")],
   ["reasoning-delegated-policy", () => runReasoningSmoke(binary,2,false,false,false,"delegated-policy")],

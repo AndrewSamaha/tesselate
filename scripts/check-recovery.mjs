@@ -13,11 +13,15 @@ import { createSandbox, killGroup, preflightTargetModules, sandboxEnvironment, t
 const caseTimeoutMs = 90_000;
 const root = fileURLToPath(new URL('../', import.meta.url));
 const fixture = `
-import {runReasoningSmoke} from './omp/tesselate.test.ts';
+import {runBitwarsScale, runReasoningSmoke} from './omp/tesselate.test.ts';
 const [binary, name, modulesDir, expect, capacity] = process.argv.slice(1);
 try {
-  await runReasoningSmoke(binary, Number(capacity), false, false, false, name,
-    observation => process.send({ observation }), { modulesDir, expect });
+  if (name === 'bitwars-scale') {
+    await runBitwarsScale(binary, observation => process.send({ observation }), { modulesDir, expect });
+  } else {
+    await runReasoningSmoke(binary, Number(capacity), false, false, false, name,
+      observation => process.send({ observation }), { modulesDir, expect });
+  }
   process.send('fixture-assertions-passed');
 } catch (error) {
   process.send({ error: String(error.message ?? error).split('\\n')[0] });
@@ -82,7 +86,8 @@ async function runCase(spec, signal, observations, { binary, modulesDir, expect,
       if (message?.observation) observations.push(message.observation);
       if (message?.error) failureDetail = message.error;
     });
-    timer = setTimeout(() => stop('timeout', `timed out after ${caseTimeoutMs / 1000}s`), caseTimeoutMs);
+    const watchdogMs = Number.isInteger(spec.timeoutMs) && spec.timeoutMs > 0 ? spec.timeoutMs : caseTimeoutMs;
+    timer = setTimeout(() => stop('timeout', `timed out after ${watchdogMs / 1000}s`), watchdogMs);
     signal?.addEventListener('abort', interrupt, { once: true });
     if (signal?.aborted) interrupt();
     const [code, exitSignal] = await once(child, 'close');
@@ -130,8 +135,10 @@ const commonHooks = ['startFeature', 'workflowRecord', 'isRunId'];
 const responseHooks = [...commonHooks, 'setFaultInjectorForTests', 'attachDriver', 'extendPolicy',
   'resumeRecord', 'workflowStatus', 'promptId', 'driverRepair', 'AwaitingInput'];
 const crashHooks = [...commonHooks, 'setFaultInjectorForTests', 'resumeFeature', 'workflowStatus'];
+const bitwarsHooks = [...responseHooks, 'interveneRun', 'replayAttention'];
 const hooksForCase = name => name === moversCase || ['response-auto', 'verdict-unrepairable', 'verdict-truncated', 'response-bound', 'movers-checkpoint-overflow'].includes(name)
   ? responseHooks
+  : name === 'bitwars-scale' ? bitwarsHooks
   : name.startsWith('crash-') ? crashHooks : commonHooks;
 
 function reportIdentity(target, binary) {

@@ -292,6 +292,7 @@ Each scenario runs end to end against a coordinator with no manual intervention.
 | Attention signal | Driver notified without polling; event sequence replays the path |
 | Reviewer cutoff | Explicit partial retained as incomplete, or none provided stated; never a vote; replacement re-verifies |
 | Coder cutoff | Recoverable work checkpointed before release/reuse; inventory and restore path visible; WIP never submitted |
+| Continuous accumulated run | One durable run ID carries the rejected intake, five Foundation rounds, timeout/stall/extension recovery, unchanged-SHA recheck, Movers durable restart and revision, and readiness; no reset, duplicate dispatch/vote or extra unsupported readiness |
 
 ## Implementation record
 
@@ -304,8 +305,14 @@ Each scenario runs end to end against a coordinator with no manual intervention.
 | W5 | `idle` is distinct from `needs-driver`; status names condition, object, `unblocked_by`, remedies, and whether automatic recovery exists; the retrospective's reviewer-budget, packet-ceiling, reconciliation-blocked, credential, attachment, authority, duration, and intake stops are distinguishable, and a failed recovery cause survives in `failed_recovery` and the blocked remedy; `feature status` still reports a lapsed credential with its recovery path; the human `tesselate status` view names the condition, actor, and supported operation. Status also carries an authoritative `attention_cursor` captured before the snapshot, and `timeline.head`/`timeline.wait` provide a bounded, authenticated, run-scoped blocking read over the existing immutable event history. Event projections distinguish decisions, approvals, retries, stalls, exhaustion, stopped runs, completion, requests, candidates, evidence, and lifecycle; they name the blocked object, attributed actor, `unblocked_by`, remedies, and evidence links without copying payload evidence, questions, credentials, or logs. Duplicate delivery replays stable `event_id`/`sequence`, unknown cursors fail explicitly, and access is denied outside the attached Driver's run | `omp/tests/status-signal.test.ts`, `omp/tests/attention-stream.test.ts`, `omp/tests/intake-guidance.test.ts`, `omp/tests/credential-status.test.ts`, `omp/tests/run-state.test.ts`, `src/status.rs`, `src/coordination/application/tests.rs`, `freehand/smoke.py` |
 | W6 | reviewer timeout/cancellation retains a valid explicit partial as incomplete, states none provided without one, never submits a vote, and passes the incomplete evidence to a replacement for re-verification | `omp/tests/timeout-handoff.test.ts`, `node scripts/check-recovery.mjs timeout-handoff` |
 | W7 | a timed-out coder checkout is checkpointed into a private hash-verified ref and inventory before release/reuse; policy paths are omitted, failed capture leaves the checkout intact and blocks replacement, restore refuses mismatched HEAD or conflicts, and WIP is never submitted | `omp/tests/timeout-handoff.test.ts`, `node scripts/check-recovery.mjs timeout-handoff` |
+| #45 | one continuous Bitwars-scale run keeps one run ID, history and budget ledger across the oversized rejection, Foundation history, timeout/stall/deadline recovery, scoped recheck, Movers 16-entry incident with a durable-admission restart, a real revision and readiness; the independent oracle, validation and fresh reviews name the delivered SHA, all 39 findings carry a disposition and basis, and a second resume is inert | `node scripts/check-recovery.mjs bitwars-scale`, `docs/bitwars-scale-run.md` |
 
-Known limits: cursor rows and event history are retained for the coordinator
+Known limits for the continuous run: its Foundation/Movers history is
+deterministic and synthetic; the controlled clock and the in-memory scoped-round
+adoption are harness seams, not production operations; and the build-failure
+rule is still checked by `probe-build-failure` rather than repeated as a second
+correction cycle in the continuous trace. Other known limits: cursor rows and
+event history are retained for the coordinator
 database lifetime with no automatic pruning; a lost or replaced coordinator
 database makes old cursors unknown, and resynchronization is an explicit status
 read that intentionally does not replay the gap. Notifications are at-least-once,

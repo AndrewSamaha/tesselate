@@ -400,7 +400,18 @@ function save(record: RunRecord, config: Config): void {
   } catch { /* First write, or a record that cannot be read yet. */ }
   record.controller_revision = observedRevision + 1;
   if(record.spec.supervision?.enabled && record.supervision_revision) {
-    execFileSync(config.binary,["--state-dir",config.state_dir,"--credential-file",config.supervisor_credential_file,"call","tesselate.v1.supervision.command","--params",JSON.stringify({run_id:record.run_id,expected_version:0,command:{kind:"record_projection",record}}),"--idempotency-key",`projection:${createHash("sha256").update(JSON.stringify(record)).digest("hex")}`],{encoding:"utf8",maxBuffer:16*1024*1024});
+    const text = JSON.stringify({run_id:record.run_id,expected_version:0,command:{kind:"record_projection",record}});
+    const base = ["--state-dir",config.state_dir,"--credential-file",config.supervisor_credential_file,"call","tesselate.v1.supervision.command"];
+    let paramsFile: string | undefined;
+    if (Buffer.byteLength(text) > 64 * 1024) {
+      paramsFile = join(config.state_dir, "omp-runs", `.params-${randomUUID()}.json`);
+      mkdirSync(dirname(paramsFile), { recursive: true });
+      writeFileSync(paramsFile, text, { mode: 0o600 });
+      base.push("--params-file", paramsFile);
+    } else base.push("--params", text);
+    base.push("--idempotency-key", `projection:${createHash("sha256").update(text).digest("hex")}`);
+    try { execFileSync(config.binary, base, {encoding:"utf8",maxBuffer:16*1024*1024}); }
+    finally { if (paramsFile) try { unlinkSync(paramsFile); } catch { /* best-effort private cleanup */ } }
   }
   const dir = join(config.state_dir, "omp-runs", record.run_id);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -531,13 +542,26 @@ async function git(repo: string, ...args: string[]): Promise<string> {
 let cliTail: Promise<unknown> = Promise.resolve();
 async function cli<T = Record<string, unknown>>(config: Config, credential: string, command: string[], params?: unknown, key?: string, signal?: AbortSignal): Promise<T> {
   const args = ["--state-dir", config.state_dir, "--credential-file", credential, ...command];
-  if (params !== undefined) args.push("--params", JSON.stringify(params));
+  let paramsFile: string | undefined;
+  if (params !== undefined) {
+    const text = JSON.stringify(params);
+    // Linux caps one argument at 128 KiB. Accumulated review history can exceed
+    // that; a private params file carries the same contract without the limit.
+    if (Buffer.byteLength(text) > 64 * 1024) {
+      paramsFile = join(config.state_dir, "omp-runs", `.params-${randomUUID()}.json`);
+      mkdirSync(dirname(paramsFile), { recursive: true });
+      writeFileSync(paramsFile, text, { mode: 0o600 });
+      args.push("--params-file", paramsFile);
+    } else args.push("--params", text);
+  }
   if (key !== undefined) args.push("--idempotency-key", key);
   // A bounded wait must not sit in the mutation queue: another driver read has to
   // remain possible while it blocks, and abort must kill only this child.
   const pending = signal ? runProcess(config.binary, args, undefined, undefined, signal) : cliTail.then(() => runProcess(config.binary, args));
   if (!signal) cliTail = pending.catch(() => undefined);
-  const response: unknown = JSON.parse(await pending);
+  let response: unknown;
+  try { response = JSON.parse(await pending); }
+  finally { if (paramsFile) try { unlinkSync(paramsFile); } catch { /* best-effort private cleanup */ } }
   if (response === null) return response as T;
   if (typeof response !== "object") throw new Error("Unexpected Tesselate CLI response.");
   // Credential issuance prints the secret as well as the private file path. Do not retain or log it.
@@ -1431,7 +1455,7 @@ export function livenessSummary(assessment: AttemptLivenessAssessment): string {
   if (assessment.liveness.alive) return assessment.liveness.last_tool ? `${assessment.liveness.last_tool} activity · ${assessment.liveness.last_activity_age_seconds ?? 0}s ago` : "process observed · no progress evidence yet";
   return "no verified live process";
 }
-export function livenessStatus(record: RunRecord, now = Date.now()) {
+export function livenessStatus(record: RunRecord, now = clockNow()) {
   const attempts = Object.entries(record.workers).flatMap(([label, worker]) => {
     if (!worker.attempt) return [];
     const assessment = attemptLivenessAssessment(record, label, worker, now);
@@ -2651,6 +2675,15 @@ async function finishAttempt(config: Config, record: RunRecord, label: string, w
   await recordAttemptResult(config, record, label, worker);
 }
 
+// The simulation harness may advance only its own read-side clock through this
+// explicit test boundary. Production paths never set the variable, and the host
+// clock is never changed.
+function clockNow(): number {
+  const offset = Number(process.env.TESSELATE_TEST_CLOCK_OFFSET_SECONDS ?? 0);
+  return process.env.TESSELATE_TEST_CLOCK_OFFSET_SECONDS !== undefined && Number.isFinite(offset)
+    ? Date.now() + offset * 1000 : Date.now();
+}
+
 export function effectiveRunDeadline(run?: Pick<RunSummary, "started_at" | "limits" | "deadline_extensions">): number {
   if (!run?.started_at) return Infinity;
   const hours = (run.limits?.max_duration_hours ?? 1) + (run.deadline_extensions ?? []).reduce((sum, extension) => sum + extension.hours, 0);
@@ -2662,7 +2695,7 @@ function effectiveDeadlineAt(run?: RunSummary): string | undefined {
   return Number.isFinite(deadline) && Math.abs(deadline) <= 8.64e15 ? new Date(deadline).toISOString() : undefined;
 }
 
-export function deadlineExtensionNeeded(run?: RunSummary, now = Date.now()): boolean {
+export function deadlineExtensionNeeded(run?: RunSummary, now = clockNow()): boolean {
   return run?.status === "active" && effectiveRunDeadline(run) <= now
     || run?.status === "stopped" && run.outcome?.reason === "run duration limit reached";
 }
@@ -2885,7 +2918,7 @@ export type DeadlineStatus = {
 // Driver-facing facts use the same derivation as dispatch. Stored attempt
 // budgets are authoritative for an in-flight invocation; `prospective` names
 // only what a new invocation would receive.
-export function deadlineStatus(record: RunRecord, run: RunSummary | undefined, now = Date.now()): DeadlineStatus {
+export function deadlineStatus(record: RunRecord, run: RunSummary | undefined, now = clockNow()): DeadlineStatus {
   const input = (role: string, started_at: string) => attemptBudget({ role, started_at,
     supervision: record.spec.supervision, run,
     review_seconds_override: record.review_seconds_override,
@@ -7100,7 +7133,7 @@ async function workflowStatusFromCoordinator(config: Config, repo: string, id?: 
     const corrections = state?.review_corrections ?? [];
     const status = runs[0].status;
     const mayRepair = !deadlineBlocked && status?.state === "stopped" && !runs[0].waiting && !prompt && runs[0].driver_attached
-      && !status.running.length && config.driver_credential_file && effectiveRunDeadline(canonical.get(id)) > Date.now();
+      && !status.running.length && config.driver_credential_file && effectiveRunDeadline(canonical.get(id)) > clockNow();
     const lanes = usesReviewCorrection(record)
       ? [record, ...Object.values(record.graph?.lanes ?? {}), ...(record.comparison?.lanes ?? [])].filter(lane => lane.round_id)
       : [];

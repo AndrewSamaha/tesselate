@@ -34,9 +34,13 @@ selection is computed from `git diff base...head`, not from a successful
 process exit. An unresolvable base or head fails the job instead of falling
 back to quick.
 
-The full extended selection has fourteen cases in ten groups, including the
-`checkpoint-overflow` regression for the Movers incident and the
-`timeout-handoff` two-timeout coder/reviewer recovery. Intentional stops
+The full extended selection has fifteen cases in eleven groups. It includes the
+`checkpoint-overflow` regression for the Movers incident, the `timeout-handoff`
+two-timeout coder/reviewer recovery and the `bitwars-scale` continuous run. The
+continuous run is one durable run ID across the oversized intake rejection, five
+Foundation rounds and 23 findings, timeout/stall/deadline recovery, the scoped
+recheck, the Movers 16-entry incident with a durable-admission restart, a real
+revision and readiness. It has its own 150-second watchdog. Intentional stops
 remain expected results: `verdict-unrepairable` and `response-bound` stop,
 `verdict-truncated` idles, `probe-build-failure` stays in `coding` and
 `oracle-validation-blocks` stays in `integrating`. `oracle-missed-defect` stays
@@ -54,7 +58,8 @@ false-readiness control, not a candidate improvement.
    during the build; simulations do not call live models or reach the network
    beyond loopback.
 3. `node scripts/check-recovery.mjs [--extended] --json > cases.jsonl`, followed
-   by `--validate-report cases.jsonl`.
+   by `--validate-report cases.jsonl`. The continuous run is selected by
+   `--extended bitwars-scale` for a faster local reproduction.
 4. `node scripts/compare-recovery.mjs --baseline . --candidate . [--extended]
    --json > pairs.jsonl` for the same-target paired path.
 5. `node scripts/ci-recovery.mjs validate` for exact expected-case coverage,

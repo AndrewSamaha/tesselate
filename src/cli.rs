@@ -126,8 +126,12 @@ pub enum Command {
     /// Invoke any versioned coordination operation using its JSON params contract.
     Call {
         tool: String,
-        #[arg(long, default_value = "{}")]
-        params: String,
+        /// Inline JSON params. Prefer --params-file for large packets.
+        #[arg(long)]
+        params: Option<String>,
+        /// Read JSON params from a file; avoids the OS argument-size limit.
+        #[arg(long, value_name = "PATH", conflicts_with = "params")]
+        params_file: Option<PathBuf>,
         #[arg(long)]
         idempotency_key: Option<String>,
     },
@@ -588,6 +592,7 @@ pub fn execute(
         Command::Call {
             tool,
             params,
+            params_file,
             idempotency_key,
         } => {
             let ctx = authenticated_context(app, credential_file)?;
@@ -596,6 +601,17 @@ pub fn execute(
                     CoreError::Invalid(format!("unknown coordination tool {tool:?}")).into(),
                 );
             }
+            let params = match (params, params_file) {
+                (Some(_), Some(_)) => {
+                    return Err(CoreError::Invalid(
+                        "pass --params or --params-file, not both".into(),
+                    )
+                    .into())
+                }
+                (None, Some(path)) => fs::read_to_string(path)?,
+                (Some(params), None) => params,
+                (None, None) => "{}".into(),
+            };
             let params: Value = serde_json::from_str(&params)?;
             dispatch(
                 app,
@@ -1110,7 +1126,8 @@ completion_approval = {completion_gate}
             Some(&credential),
             Command::Call {
                 tool: "tesselate.v1.runs.create".into(),
-                params: json!({"project_id":project_id,"goal":"test gate"}).to_string(),
+                params: Some(json!({"project_id":project_id,"goal":"test gate"}).to_string()),
+                params_file: None,
                 idempotency_key: Some("create-run".into()),
             },
         )
@@ -1118,7 +1135,8 @@ completion_approval = {completion_gate}
         let run_id: RunId = serde_json::from_value(run["value"]["id"].clone()).unwrap();
         let completion = || Command::Call {
             tool: "tesselate.v1.runs.complete".into(),
-            params: json!({"run_id":run_id,"outstanding_integration_steps":[]}).to_string(),
+            params: Some(json!({"run_id":run_id,"outstanding_integration_steps":[]}).to_string()),
+            params_file: None,
             idempotency_key: Some("complete-run".into()),
         };
         assert!(matches!(

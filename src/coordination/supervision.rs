@@ -26,6 +26,17 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// The simulation harness may advance only this supervision boundary through an
+/// explicit environment offset. Nothing sets it in production and the host clock is
+/// never changed; without the variable this is exactly `Utc::now()`.
+fn clock_now() -> DateTime<Utc> {
+    std::env::var("TESSELATE_TEST_CLOCK_OFFSET_SECONDS")
+        .ok()
+        .and_then(|value| value.parse::<i64>().ok())
+        .map(|seconds| Utc::now() + chrono::Duration::seconds(seconds))
+        .unwrap_or_else(Utc::now)
+}
+
 pub const MAX_PACKET_BYTES: usize = 32 * 1024;
 const MAX_STATE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -995,7 +1006,7 @@ pub fn execute(
             })
             .map_err(storage);
     }
-    let deadline_elapsed = Utc::now() >= run.effective_deadline();
+    let deadline_elapsed = clock_now() >= run.effective_deadline();
     let stopped_for_duration = run.stopped_for_duration();
     let recover_deadline = (deadline_elapsed || stopped_for_duration)
         && (run.status == RunStatus::Active || stopped_for_duration)
@@ -1211,7 +1222,7 @@ pub fn execute(
         Command::ExtendPolicy { policy } => {
             driver::apply_delegated(ctx, &mut run, &mut state, policy, mutation_event)?;
             if recover_deadline {
-                if run.effective_deadline() <= Utc::now() {
+                if run.effective_deadline() <= clock_now() {
                     return Err(invalid("extension must move the expired run deadline into the future"));
                 }
                 if stopped_for_duration {

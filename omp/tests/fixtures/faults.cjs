@@ -30,6 +30,7 @@ const faultScenarios = Object.freeze({
   "crash-validation": { point: "after-validation-evidence" },
   "crash-complete": { point: "after-run-completion" },
   "global-stop": { point: "after-attempt-reservation:coder" },
+  "bitwars-scale-restart": { point: "after-decision-apply" },
   "stock-unknown": { point: "after-terminal-receipt:coder" },
 });
 const faultPoints = Object.freeze(Object.fromEntries(
